@@ -49,27 +49,37 @@ public struct ReadingRecordCatalog: Sendable {
         }
         let pdf = project.originalName.lowercased().hasSuffix(".pdf")
         func chapter(_ ids: [String]) -> (String, String, Int) {
-            let values = Set(ids).compactMap { id -> (String, String, Int)? in
-                guard let unit = units[id] else { return nil }
-                if let value = chapterByUnit[id] { return (value.key, value.title, value.order) }
-                if pdf, let page = unit.page { return ("@page:\(page)", "第 \(page) 页", unit.order) }
-                let title = unit.chapter.trimmingCharacters(in: .whitespacesAndNewlines)
-                return title.isEmpty ? nil : ("@chapter:" + title, title, unit.order)
+            var first: (String, String, Int)?
+            for id in ids {
+                guard let unit = units[id] else { continue }
+                let value: (String, String, Int)
+                if let chapter = chapterByUnit[id] { value = (chapter.key, chapter.title, chapter.order) }
+                else if pdf, let page = unit.page { value = ("@page:\(page)", "第 \(page) 页", unit.order) }
+                else {
+                    let title = unit.chapter.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !title.isEmpty else { continue }
+                    value = ("@chapter:" + title, title, unit.order)
+                }
+                // Two distinct groups prove the same mixed result regardless
+                // of later IDs. Repeated IDs cannot change the minimum order.
+                if let old = first, old.0 != value.0 { return ("@multiple", "跨章节或页面", Int.max - 1) }
+                if first == nil || value.2 < first!.2 { first = value }
             }
-            guard let first = values.min(by: { $0.2 < $1.2 }) else { return ("@unbound", "未关联章节", Int.max) }
-            guard Set(values.map { $0.0 }).count == 1 else { return ("@multiple", "跨章节或页面", Int.max - 1) }
-            return first
+            return first ?? ("@unbound", "未关联章节", Int.max)
         }
         var result: [String: ReadingRecordDescriptor] = [:]
         var encountered = Set<String>()
-        func add(_ id: String, _ title: String, _ date: Date?, _ sourceIDs: [String], body: String = "") throws {
+        func includes(_ id: String) throws -> Bool {
             try Task.checkCancellation()
             if let recordIDs {
                 guard encountered.insert(id).inserted else { throw ReadingError.invalid("记录身份重复，未合并或丢弃原内容。") }
-                guard recordIDs.contains(id) else { return }
+                return recordIDs.contains(id)
             } else {
                 guard result[id] == nil else { throw ReadingError.invalid("记录身份重复，未合并或丢弃原内容。") }
+                return true
             }
+        }
+        func add(_ id: String, _ title: String, _ date: Date?, _ sourceIDs: [String], body: String = "") {
             let scope = chapter(sourceIDs)
             result[id] = .init(id: id, title: title.isEmpty ? "未命名记录" : title, date: date,
                                chapterKey: scope.0, chapterTitle: scope.1, chapterOrder: scope.2,
@@ -77,22 +87,34 @@ public struct ReadingRecordCatalog: Sendable {
                                deferredPreview: deferredPreviews && !body.isEmpty ? .init(markdown: body, title: title) : nil)
         }
         for document in project.activeDocuments {
-            try Task.checkCancellation()
+            let id = "note:" + document.id
+            guard try includes(id) else { continue }
             let placement = project.readerCollections?.notePlacements?[document.id]
             let ids = (placement?.matches(project) == true ? [placement!.unitID] : []) + document.evidence.map(\.unitID)
-            try add("note:" + document.id, document.title, document.updatedAt, ids)
+            add(id, document.title, document.updatedAt, ids)
         }
         var question = ""
         for message in project.chats {
-            try Task.checkCancellation()
-            if message.role == "user" { question = String(message.content.prefix(120)) }
-            let title = message.role == "assistant" ? (question.isEmpty ? String(message.content.prefix(120)) : question) : String(message.content.prefix(120))
+            // A skipped question still names later answers, but its title and
+            // potentially book-wide source IDs need no display projection.
+            if message.role == "user" { question = message.content }
+            let id = "chat:" + message.id
+            guard try includes(id) else { continue }
+            let title = String((message.role == "assistant" && !question.isEmpty ? question : message.content).prefix(120))
             let contextual = message.readingContext?.sourceHash == project.sourceHash ? message.readingContext?.unitIDs ?? [] : []
-            try add("chat:" + message.id, (message.role == "assistant" ? "回答：" : "提问：") + title, message.createdAt, contextual + message.evidence.map(\.unitID), body: message.content)
+            add(id, (message.role == "assistant" ? "回答：" : "提问：") + title, message.createdAt, contextual + message.evidence.map(\.unitID), body: message.content)
         }
         let anchors = Dictionary((project.readingExperience?.anchors ?? []).map { ($0.id, $0.unitID) }, uniquingKeysWith: { first, _ in first })
-        for layer in project.readingExperience?.layers ?? [] { try add("layer:" + layer.id, layer.title, nil, layer.sourceAnchorIDs.compactMap { anchors[$0] }, body: layer.markdown) }
-        for alignment in project.readingExperience?.alignments ?? [] { try add("alignment:" + alignment.id, alignment.title, nil, alignment.sourceAnchorIDs.compactMap { anchors[$0] }, body: alignment.markdown) }
+        for layer in project.readingExperience?.layers ?? [] {
+            let id = "layer:" + layer.id
+            guard try includes(id) else { continue }
+            add(id, layer.title, nil, layer.sourceAnchorIDs.compactMap { anchors[$0] }, body: layer.markdown)
+        }
+        for alignment in project.readingExperience?.alignments ?? [] {
+            let id = "alignment:" + alignment.id
+            guard try includes(id) else { continue }
+            add(id, alignment.title, nil, alignment.sourceAnchorIDs.compactMap { anchors[$0] }, body: alignment.markdown)
+        }
         return .init(records: result)
     }
     public func groups(ids: [String], by mode: ReadingRecordGrouping, calendar: Calendar = .current) -> [ReadingRecordGroup] {

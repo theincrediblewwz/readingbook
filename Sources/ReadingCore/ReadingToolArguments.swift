@@ -10,6 +10,16 @@ struct ReadingToolArgumentError: LocalizedError {
 }
 
 enum ReadingToolArguments {
+    static func parseReview(_ raw: String, maximumBytes: Int) throws -> [String: Any] {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = text.firstIndex(where: \.isNewline), let last = text.lastIndex(where: \.isNewline), first < last,
+           ["```", "```json"].contains(text[..<first].trimmingCharacters(in: .whitespaces).lowercased()),
+           text[text.index(after: last)...] == "```" {
+            return try parse(Data(text[text.index(after: first)..<last].utf8), maximumBytes: maximumBytes)
+        }
+        return try parse(Data(text.utf8), maximumBytes: maximumBytes)
+    }
+
     static func parse(_ data: Data, maximumBytes: Int) throws -> [String: Any] {
         guard data.count <= maximumBytes else { throw ReadingError.invalid("工具参数超过大小上限，未执行。") }
         let value: Any

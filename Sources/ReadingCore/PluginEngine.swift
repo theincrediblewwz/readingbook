@@ -60,10 +60,13 @@ public enum PluginEngine {
         }
     }
 
+    static let standardLocationType = EntityType(id: "place", name: "地点", icon: "mappin.and.ellipse",
+        fields: [TypeField(key: "region", label: "地区"), TypeField(key: "historicalName", label: "历史地名")])
+
     public static func seed(_ project: inout BookProject) {
         let defaults: [EntityType] = [
             EntityType(id: "person", name: "人物", icon: "person.crop.rectangle", fields: [TypeField(key: "role", label: "身份"), TypeField(key: "affiliation", label: "所属"), TypeField(key: "description", label: "原文描述")]),
-            EntityType(id: "place", name: "地点", icon: "mappin.and.ellipse", fields: [TypeField(key: "region", label: "地区"), TypeField(key: "historicalName", label: "历史地名")]),
+            standardLocationType,
             EntityType(id: "organization", name: "组织", icon: "person.3", fields: [TypeField(key: "purpose", label: "目的")]),
             EntityType(id: "concept", name: "概念", icon: "lightbulb", fields: [TypeField(key: "definition", label: "定义"), TypeField(key: "examples", label: "例子")]),
             EntityType(id: "definition", name: "定义", icon: "text.book.closed", fields: [TypeField(key: "statement", label: "定义内容"), TypeField(key: "scope", label: "适用范围")]),
@@ -158,8 +161,9 @@ public enum PluginEngine {
         try registry.apply(name: name, arguments: arguments, to: &project, allowedUnitIDs: allowedUnitIDs, phase: phase)
     }
 
-    public static func install(_ manifest: PluginManifest, into project: inout BookProject) throws {
-        guard try JSONEncoder().encode(manifest).count <= maximumPayloadBytes else { throw invalid("插件声明包超过 256 KiB。") }
+    public static func install(_ declaration: PluginManifest, into project: inout BookProject) throws {
+        guard try JSONEncoder().encode(declaration).count <= maximumPayloadBytes else { throw invalid("插件声明包超过 256 KiB。") }
+        let manifest = try WorkbenchPack.resolve(declaration, in: project, choices: [:]).pack
         try validateID(manifest.id)
         guard !manifest.id.hasPrefix("builtin.") else { throw invalid("builtin.为内置插件保留标识。") }
         try nonempty(manifest.name, field: "插件名称", maximum: 400)
@@ -388,6 +392,21 @@ public enum PluginEngine {
         else { candidate.disabledPluginIDs.append(pluginID) }
         candidate.audit.append(ToolAudit(name: enabled ? "plugin_enable" : "plugin_disable", summary: "\(enabled ? "启用" : "停用")声明包 \(plugin.name)；已有知识及类型保留。"))
         project = candidate
+    }
+
+    /// Unregister the display declarations this pack still owns. A reader's
+    /// edited view and declarations shared by another installed pack stay local.
+    public static func uninstallDisplayPlugin(_ pluginID: String, in project: inout BookProject) throws {
+        guard let plugin = project.plugins.first(where: { $0.id == pluginID }), plugin.isDisplayOnly else {
+            throw invalid("本书没有这个可卸载的纯显示声明包。")
+        }
+        guard project.bookSchemes?.pending == nil else { throw invalid("请先处理待确认的书本方案，再卸载声明包。") }
+        let shared = Set(project.plugins.filter { $0.id != pluginID }.flatMap { $0.views.map(\.id) })
+        let declarations = Set(plugin.views)
+        project.views.removeAll { !shared.contains($0.id) && declarations.contains($0) }
+        project.disabledPluginIDs.removeAll { $0 == pluginID }
+        project.plugins.removeAll { $0.id == pluginID }
+        project.audit.append(ToolAudit(name: "plugin_uninstall", summary: "卸载显示声明包 \(plugin.name)；保留阅读成果及已编辑或共享的视图。"))
     }
 
     private struct BuiltInPlugin: ReadingToolPlugin {
@@ -858,7 +877,7 @@ public enum PluginEngine {
         guard project.types.count <= 512, project.methods.count <= 128, project.views.count <= 128 else { throw invalid("工作区声明数量达到上限。") }
     }
 
-    private static func isDisabledType(_ id: String, in project: BookProject) -> Bool {
+    static func isDisabledType(_ id: String, in project: BookProject) -> Bool {
         project.plugins.contains { plugin in
             project.disabledPluginIDs.contains(plugin.id) && plugin.types.contains { $0.id == id }
         }
@@ -870,10 +889,15 @@ public enum PluginEngine {
         }
     }
 
+    public static func disabledViewIDs(in project: BookProject) -> Set<String> {
+        guard !project.disabledPluginIDs.isEmpty else { return [] }
+        let disabled = Set(project.disabledPluginIDs)
+        let visible = Set(project.plugins.filter { !disabled.contains($0.id) }.flatMap { $0.views.map(\.id) })
+        return Set(project.plugins.filter { disabled.contains($0.id) }.flatMap { $0.views.map(\.id) }).subtracting(visible)
+    }
+
     private static func isDisabledView(_ id: String, in project: BookProject) -> Bool {
-        project.plugins.contains { plugin in
-            project.disabledPluginIDs.contains(plugin.id) && plugin.views.contains { $0.id == id }
-        }
+        disabledViewIDs(in: project).contains(id)
     }
 
     private static func requiredFields(_ type: EntityType, properties: [String: String]) throws {

@@ -426,7 +426,7 @@ private final class HistoryBindingReceipts: @unchecked Sendable {
             host.bounds.width > 500 && host.bounds.height > 500 && views(host, WKWebView.self).isEmpty }
         try check(name + ".parent-does-not-prewarm-history", store.currentQueryHistory.isEmpty && sheet(of: parent) == nil)
         let message = project.chats[index]
-        let prepared = MarkdownReferenceLinks.render(message.content, bookID: project.id, project: project)
+        let prepared = ChatMarkdownBody.prepare(message.content, bookID: project.id, project: project)
         do {
         await store.openInternalURL(URL(string: "readingbook://book/\(project.id)/message/\(message.id)")!)
         let (web, modal, proof, viewport) = try await target(parent: parent, message: message, expected: prepared, fontSize: 18)

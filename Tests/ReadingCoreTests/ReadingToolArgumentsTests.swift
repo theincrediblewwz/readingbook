@@ -148,14 +148,14 @@ final class ReadingToolArgumentsTests: XCTestCase {
         var denied = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: book)
         let raw = Data(#"{"viewID":"wrong","rows":[1}"#.utf8)
         denied.retainRejectedRawDraft(name: "component_show", arguments: raw)
-        XCTAssertNil(denied.rejectedToolDraft)
+        XCTAssertNil(denied.rejectedComponentDraft)
         let host = ReadingHostToolAccess(viewActions: ["component_show"], performViewAction: { _, _ in Data() })
         var session = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: book, hostTools: host)
         session.retainRejectedRawDraft(name: "component_show", arguments: raw)
-        let first = try XCTUnwrap(session.rejectedToolDraft)
+        let first = try XCTUnwrap(session.rejectedComponentDraft)
         XCTAssertThrowsError(try session.resolveToolDraft(name: "tool_draft_repair", arguments: ["draftID": first.id,
             "textEdits": [["before": "wrong", "after": "view-a"]]]))
-        let second = try XCTUnwrap(session.rejectedToolDraft)
+        let second = try XCTUnwrap(session.rejectedComponentDraft)
         XCTAssertNotEqual(first.id, second.id)
         XCTAssertTrue(String(decoding: second.arguments, as: UTF8.self).contains("view-a"))
         let (_, arguments) = try session.resolveToolDraft(name: "tool_draft_repair", arguments: ["draftID": second.id,

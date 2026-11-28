@@ -4,7 +4,7 @@ extension ReadingQuerySession {
     /// Present one successful on-demand read as book text, while retaining the
     /// canonical JSON result for host validation and diagnostics. References
     /// bind only the exact returned fragment, never an unread full page.
-    mutating func modelSourceReadText(_ payload: String) throws -> String {
+    mutating func modelSourceReadText(_ payload: String, showsNeighbors: Bool = true) throws -> String {
         if let batch = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
            batch["ok"] as? Bool == true, let rows = batch["items"] as? [[String: Any]], !rows.isEmpty {
             // Stage all reference changes: an inconsistent row must not issue
@@ -22,12 +22,20 @@ extension ReadingQuerySession {
                     }
                     sections.append("【原文 [unit:\(id)]｜空白单元】")
                 }
-                else { sections.append(try staged.modelSourceReadText(json(row))) }
+                else { sections.append(try staged.modelSourceReadText(json(row), showsNeighbors: false)) }
             }
             if let remaining = batch["remainingIDs"] as? [String], !remaining.isEmpty {
                 sections.append("尚未读取的单元：" + remaining.joined(separator: "、") + "（可用source_read的ids继续）。")
             }
-            let text = sections.joined(separator: "\n\n")
+            var text = sections.joined(separator: "\n\n")
+            let displayed = rows.compactMap { row -> Evidence? in
+                guard row["offset"] as? Int == 0, row["nextOffset"] as? Int == nil,
+                      let id = row["id"] as? String, let text = row["text"] as? String, !text.isEmpty else { return nil }
+                return Evidence(unitID: id, quote: text)
+            }
+            if let note = staged.continuityNotice(for: displayed, includingRecent: showsNeighbors, maximumBytes: payload.utf8.count - text.utf8.count) {
+                text += note
+            }
             guard text.utf8.count <= payload.utf8.count else { throw invalid("批读正文排版超过已核对预算，未发送正文。") }
             sourceReferences = staged.sourceReferences
             return text
@@ -50,6 +58,10 @@ extension ReadingQuerySession {
             "fragmentTruncated": offset != 0 || next != nil, "sourceRef": reference]
         var result = try modelSourceText(json(["actualReadFragments": [row]]))
         if let next { result += "\n\n后续起点：\(next)（source_read 的 offset）。" }
+        if showsNeighbors, offset == 0, next == nil,
+           let note = continuityNotice(for: [evidence], includingRecent: true, maximumBytes: payload.utf8.count - result.utf8.count) {
+            result += note
+        }
         guard result.utf8.count <= payload.utf8.count else { throw invalid("按需原文排版超过已核对预算，未发送正文。") }
         return result
     }
@@ -64,7 +76,7 @@ extension ReadingQuerySession {
         }
         var sections: [String] = []
         if let receipts = value["hostToolReceipts"] as? [[String: Any]], !receipts.isEmpty {
-            sections.append("软件回执（非正文）：\n" + (try json(receipts)))
+            sections.append("本次提问的软件回执（非正文）：\n" + (try json(receipts)))
         }
         if let objects = value["retainedReadObjects"] as? [[String: Any]], !objects.isEmpty {
             let locations = Dictionary(snapshot.sources.map { ($0.unitID, $0.locator) }, uniquingKeysWith: { first, _ in first })
@@ -88,14 +100,33 @@ extension ReadingQuerySession {
             let jsonRows = try json(objects)
             sections.append("已查看资料目录（已有分析，非原文证据；\(value["readDirectoryPartial"] as? Bool == true ? "部分保留" : "保留的返回项")）：\n" + (lines.utf8.count <= jsonRows.utf8.count ? lines : jsonRows))
         }
-        for row in rows {
+        // Fit evidence by existing priority first. For reading, put the
+        // complete source units back in original order and keep short
+        // quotations separate from the continuous bodies.
+        func fullOriginal(_ row: [String: Any]) -> Evidence? {
+            guard row["kind"] as? String == "unit", row["fragmentTruncated"] as? Bool == false,
+                  let id = row["id"] as? String, let text = row["text"] as? String, !text.isEmpty,
+                  snapshot.sourceSlice(id: id)?.text.utf8.elementsEqual(text.utf8) == true else { return nil }
+            return Evidence(unitID: id, quote: text)
+        }
+        let full = rows.enumerated().compactMap { index, row in fullOriginal(row).map { (index, row, $0) } }
+            .sorted { (($0.1["order"] as? Int) ?? Int.max, $0.0) < (($1.1["order"] as? Int) ?? Int.max, $1.0) }
+        let fullIndices = Set(full.map { $0.0 })
+        let ordered = full.map { $0.1 } + rows.enumerated().filter { !fullIndices.contains($0.offset) }.map(\.element)
+        for row in ordered {
             guard let kind = row["kind"] as? String, ["unit", "doc", "message"].contains(kind),
                   let id = row["id"] as? String, !id.contains("\n"), !id.contains("\r"),
                   let text = row["text"] as? String, let partial = row["fragmentTruncated"] as? Bool else {
                 throw invalid("阅读片段的内部身份不完整，未发送正文。")
             }
             let label = kind == "unit" ? "原文" : kind == "doc" ? "已分享笔记" : "旧问答"
-            var heading = "【\(label) [\(kind):\(id)]｜\(partial ? "节选" : "本范围完整")】"
+            let complete = !partial && (kind != "unit" || fullOriginal(row) != nil)
+            let status = text.isEmpty && kind == "unit" ? "所在单元无提取文字" : complete ? "本范围完整" : "节选"
+            var heading = "【\(label) [\(kind):\(id)]｜\(status)】"
+            if kind == "doc", let title = row["title"] as? String {
+                heading += "\n" + String(title.prefix(200)).components(separatedBy: .newlines).joined(separator: " ")
+            }
+            if let quote = row["answerQuote"] as? String { heading += "\n答复可用原句：" + quote }
             let reference = row["sourceRef"] as? String ?? (try? sourceReferenceID(unitID: id, text: text))
             if kind == "unit", text.count <= 32_768,
                sourceReferences[id] != Evidence(unitID: id, quote: text),
@@ -106,9 +137,35 @@ extension ReadingQuerySession {
             }
             sections.append(heading + "\n" + text)
         }
-        let text = sections.joined(separator: "\n\n")
+        var text = sections.joined(separator: "\n\n")
+        if let note = continuityNotice(for: full.map { $0.2 }, includingRecent: false, maximumBytes: payload.utf8.count - text.utf8.count) {
+            text += note
+        }
         guard text.utf8.count <= payload.utf8.count else { throw invalid("阅读资料排版超过已核对预算，未发送正文。") }
         return text
+    }
+
+    private func continuityNotice(for displayed: [Evidence], includingRecent: Bool, maximumBytes: Int) -> String? {
+        guard let project, !displayed.isEmpty, maximumBytes >= 110 else { return nil }
+        let freshIDs = Set(displayed.map(\.unitID))
+        let recent = includingRecent ? sourceExcerpts.suffix(16).compactMap { id, text -> Evidence? in
+            guard !freshIDs.contains(id), snapshot.sourceSlice(id: id)?.text.utf8.elementsEqual(text.utf8) == true else { return nil }
+            return .init(unitID: id, quote: text)
+        } : []
+        let byID = Dictionary((displayed + recent).map { ($0.unitID, $0) }, uniquingKeysWith: { first, _ in first })
+        guard byID.count >= 2 else { return nil }
+        let ordered = project.units.filter { byID[$0.id] != nil }.sorted { $0.order < $1.order }
+        let format = URL(fileURLWithPath: project.originalName).pathExtension.lowercased()
+        let title = "\n\n软件核对的原文衔接（正文标题和节选边界是显示信息）："
+        var note = title
+        for (first, second) in zip(ordered, ordered.dropFirst()) {
+            guard freshIDs.contains(first.id) || freshIDs.contains(second.id), let left = byID[first.id], let right = byID[second.id],
+                  let join = ReadingSourceContinuity.between(left, in: first, and: right, in: second, format: format) else { continue }
+            let row = "\n[unit:\(first.id)] → [unit:\(second.id)] \(join.modelLabel)"
+            guard note.utf8.count + row.utf8.count <= min(1_350, maximumBytes) else { break }
+            note += row
+        }
+        return note == title ? nil : note
     }
 
     /// A short reference means the exact initial fragment, not the entire

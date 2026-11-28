@@ -165,6 +165,9 @@ enum WorkspaceAuxiliaryNavigationAdmission: Equatable {
         if let scope = readingComponentView, scope.route != value {
             readingComponentView = nil; readingContextCacheKey = nil
         }
+        if value != "reader", let visit = workbenchEvidenceReturn, !visit.restoring || value != visit.rendererID {
+            workbenchEvidenceReturn = nil
+        }
         baseWorkspaceRoute = value
         if value != "query" { queryAllowsOrganizing = false }
         rememberWorkspaceNavigation()

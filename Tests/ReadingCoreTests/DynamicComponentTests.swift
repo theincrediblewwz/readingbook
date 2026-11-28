@@ -206,7 +206,7 @@ final class DynamicComponentTests: XCTestCase {
         let arguments = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as! [String: Any]
         do { _ = try await session.execute(name: "component_show", arguments: arguments, maximumBytes: 16_000); XCTFail("scope escalation") } catch {}
     }
-    func testReadingModeExposesOnlyComponentPresentationAndKeepsQuestionExact() async throws {
+    func testReadingModeExposesSupportedDisplayActionsWithoutWritesAndKeepsQuestionExact() async throws {
         actor Trace { var names: [String] = []; func add(_ value: String) { names.append(value) } }
         let trace = Trace(), book = project(), question = "我记不太清了，帮我理一理这些人物剧情的关系。"
         let host = ReadingHostToolAccess(viewActions: ["components_list", "component_show", "view_select"], performViewAction: { name, _ in
@@ -219,7 +219,9 @@ final class DynamicComponentTests: XCTestCase {
             hostTools: host) { messages, tools, _, _ in
                 let names = Set(tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
                 XCTAssertTrue(names.contains("components_list") && names.contains("component_show"))
-                XCTAssertFalse(names.contains("view_select") || names.contains("knowledge_changes_propose"))
+                XCTAssertTrue(names.contains("view_select"))
+                XCTAssertFalse(names.contains("view_show_event"), "The host did not offer this display action")
+                XCTAssertTrue(names.isDisjoint(with: ReadingQueryToolCatalog.proposalNames))
                 XCTAssertEqual(messages.last { $0["role"] as? String == "user" }?["content"] as? String, question)
                 let calls = messages.filter { $0["role"] as? String == "tool" }.count
                 if calls >= 2 { return .init(message: .init(role: "assistant", content: "已打开关系图谱，显示已有资料。", refusal: nil, tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20) }

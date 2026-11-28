@@ -23,6 +23,8 @@ enum FloatingPanelPointerStyle: Equatable {
 struct FloatingPanelPointerInput: NSViewRepresentable {
     var epoch: Int
     var style: FloatingPanelPointerStyle = .move
+    var docksWindow = false
+    @Environment(\.workspaceWindowDock) private var dock
     var begin: () -> Void
     var drag: (CGSize, Bool) -> Void
     var cancel: () -> Void
@@ -32,6 +34,7 @@ struct FloatingPanelPointerInput: NSViewRepresentable {
         if view.epoch != epoch { view.stopTracking(); view.epoch = epoch }
         if view.style != style { view.style = style; view.window?.invalidateCursorRects(for: view) }
         view.begin = begin; view.drag = drag; view.cancel = cancel
+        view.dock = docksWindow && style == .move ? dock : nil
     }
 
     final class PointerView: NSView {
@@ -40,6 +43,7 @@ struct FloatingPanelPointerInput: NSViewRepresentable {
         var begin: (() -> Void)?
         var drag: ((CGSize, Bool) -> Void)?
         var cancel: (() -> Void)?
+        var dock: WorkspaceWindowDockContext?
         private var origin: CGPoint?
         private var didDrag = false
         private var escapeMonitor: Any?
@@ -53,7 +57,7 @@ struct FloatingPanelPointerInput: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func resetCursorRects() { addCursorRect(bounds, cursor: currentCursor) }
         override func mouseDown(with event: NSEvent) {
-            stopTracking(); origin = event.locationInWindow; begin?()
+            stopTracking(); origin = event.locationInWindow; dock?.beginDrag(); begin?()
             (style == .move ? NSCursor.closedHand : currentCursor).set()
             escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard event.keyCode == 53, let self, self.origin != nil,
@@ -73,17 +77,18 @@ struct FloatingPanelPointerInput: NSViewRepresentable {
             guard let origin else { return }
             let delta = CGSize(width: event.locationInWindow.x - origin.x, height: origin.y - event.locationInWindow.y)
             guard didDrag || hypot(delta.width, delta.height) >= 4 else { return }
-            didDrag = true; drag?(delta, false)
+            didDrag = true; drag?(delta, false); dock?.drag(delta, ended: false)
         }
         override func mouseUp(with event: NSEvent) {
             guard let origin else { return }
             let moved = didDrag
             let delta = CGSize(width: event.locationInWindow.x - origin.x, height: origin.y - event.locationInWindow.y)
-            stopTracking()
-            if moved { drag?(delta, true) } else { cancel?() }
+            stopTracking(cancelDock: false)
+            if moved { drag?(delta, true); dock?.drag(delta, ended: true) } else { cancel?(); dock?.cancelDrag() }
         }
-        func stopTracking() {
+        func stopTracking(cancelDock: Bool = true) {
             let wasTracking = origin != nil
+            if wasTracking && cancelDock { dock?.cancelDrag() }
             origin = nil; didDrag = false
             if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor); self.escapeMonitor = nil }
             for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }

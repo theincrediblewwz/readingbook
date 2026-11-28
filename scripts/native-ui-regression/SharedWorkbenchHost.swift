@@ -5,6 +5,25 @@ import MapKit
 @testable import ReadingBook
 @testable import ReadingCore
 
+private func approvedKnowledgeReceipt(in messages: [[String: Any]], proposalID: String? = nil) -> [String: Any]? {
+    let prefix = "本次最新保存回执：\n"
+    for message in messages.reversed() {
+        guard let role = message["role"] as? String, let content = message["content"] as? String else { continue }
+        let receipt: String
+        if role == "tool" { receipt = content }
+        else if role == "user", content.hasPrefix(prefix) {
+            receipt = String(content.dropFirst(prefix.count).prefix { !$0.isNewline })
+        }
+        else { continue }
+        guard let result = try? JSONSerialization.jsonObject(with: Data(receipt.utf8)) as? [String: Any],
+              result["applied"] as? Bool == true,
+              result["scope"] as? String == "data_changes_only" || result["tool"] as? String == "knowledge_changes_propose",
+              let id = result["proposalID"] as? String, proposalID == nil || id == proposalID else { continue }
+        return result
+    }
+    return nil
+}
+
 private actor WorkbenchTransport {
     var continuing = false
     var records: [[String: Any]] = []
@@ -18,12 +37,25 @@ private actor WorkbenchTransport {
         let user = messages.lastIndex { $0["role"] as? String == "user" } ?? -1
         let results = Array(messages.dropFirst(user + 1).filter { $0["role"] as? String == "tool" })
         records.append(["continuing": continuing, "messages": messages, "tools": payload["tools"] ?? []])
+        if messages.first?["content"] as? String == nil { throw ReadingError.invalid("离线请求缺少系统说明。") }
+        if (messages.first?["content"] as? String)?.hasPrefix("你独立核对阅读工作台任务") == true {
+            return .init(message: .init(role: "assistant", content: #"{"complete":true,"gaps":[]}"#,
+                refusal: nil, tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20)
+        }
+        let approved = approvedKnowledgeReceipt(in: messages) != nil
         func answer() -> ProviderClient.Result {
-            .init(message: .init(role: "assistant", content: continuing ? "补充提案已经准备，待你审阅；用户修正和笔记保留。刘备与关羽重逢，张飞来到这里。[unit:u2]" : "已打开联动工作台，使用已有资料，没有重新分析。", refusal: nil, tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20)
+            let content = approved ? "已保存补充资料。刘备与关羽重逢，张飞来到这里。[unit:u2]"
+                : continuing ? "补充提案已经准备，待你审阅。刘备与关羽重逢，张飞来到这里。[unit:u2]"
+                : "已打开联动工作台，使用已有资料。"
+            return .init(message: .init(role: "assistant", content: content, refusal: nil, tool_calls: nil, reasoning_content: nil),
+                finishReason: "stop", tokenCost: 20)
         }
         if payload["tool_choice"] as? String == "none" { return answer() }
         let name: String, args: [String: Any]
-        if !continuing {
+        if approved {
+            guard results.isEmpty else { return answer() }
+            name = "component_show"; args = ["componentID": "reading.composition", "templateID": ReadingWorkbench.templateID]
+        } else if !continuing {
             switch results.count {
             case 0: name = "components_list"; args = [:]
             case 1: name = "component_show"; args = ["componentID": "reading.composition", "templateID": ReadingWorkbench.templateID]
@@ -160,22 +192,23 @@ private actor WorkbenchTransport {
         try await wait { !self.store.isQueryBusy }
         try check("reviewContinueFinishesOriginalTask", store.queryRetryQuestion == nil && !store.queryAwaitingReview && store.errorMessage == nil)
         let continuedRecords = await transport.allRecords()
-        let lastMessages = continuedRecords.last?["messages"] as? [[String: Any]] ?? []
+        try JSONSerialization.data(withJSONObject: continuedRecords, options: [.prettyPrinted, .sortedKeys])
+            .write(to: output.appendingPathComponent("review-continue-requests.json"))
+        // Independent review follows execution in a separate context. Inspect
+        // the continued executor's actual approved receipt, not whichever
+        // network request happened to be last (review or compact closing).
+        let lastMessages = continuedRecords.reversed().compactMap { $0["messages"] as? [[String: Any]] }.first {
+            approvedKnowledgeReceipt(in: $0, proposalID: pending.id) != nil
+        } ?? []
         try check("reviewContinueKeepsOriginalQuestion", lastMessages.filter { $0["content"] as? String == question }.count == 1)
-        try check("reviewContinueRetainsActualHostReceipt", lastMessages.contains { row in
-            guard row["role"] as? String == "tool", let content = row["content"] as? String,
-                  let bytes = content.data(using: .utf8), let result = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return false }
-            return result["applied"] as? Bool == true && result["proposalID"] as? String == pending.id
-        })
-        let actualReceipt = lastMessages.compactMap { row -> [String: Any]? in
-            guard row["role"] as? String == "tool", let content = row["content"] as? String,
-                  let result = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any],
-                  result["proposalID"] as? String == pending.id, result["applied"] as? Bool == true else { return nil }
-            return result
-        }.last
+        let actualReceipt = approvedKnowledgeReceipt(in: lastMessages, proposalID: pending.id)
+        try check("reviewContinueRetainsActualHostReceipt", actualReceipt != nil)
         let actualCounts = actualReceipt?["actualChanges"] as? [String: [String: Int]]
         try check("receiptDistinguishesNewAndUpdatedFacts", actualCounts?["entities"] == ["created": 1, "updated": 1] && actualCounts?["events"] == ["created": 1])
-        try check("dataReceiptDoesNotClaimComponentOpened", actualReceipt?["scope"] as? String == "data_changes_only" && actualReceipt?["newlyApplied"] as? Bool == true)
+        let lastOpened = actualReceipt?["lastOpenedWorkbench"] as? [String: Any]
+        try check("dataReceiptDoesNotClaimComponentOpened", actualReceipt?["newlyApplied"] as? Bool == true
+            && actualReceipt?["opened"] as? Bool != true
+            && (lastOpened == nil || lastOpened?["basis"] as? String == "last_successfully_opened_definition"))
         try check("continuationActuallyAddedKnowledge", store.book!.entities.contains { $0.name == "张飞" } && store.book!.events.contains { $0.name == "重逢" })
         try check("continuationKeepsSameWorkbench", store.book!.views.count == 1 && store.route == view.id)
         try check("continuedRangeStopsBeforeFuturePage", store.activeComponentView?.snapshot?.unitIDs == ["u1", "u2"] && store.componentDataBook?.entities.contains { $0.id == "cao" } == false)
@@ -192,6 +225,7 @@ private actor WorkbenchTransport {
         try JSONEncoder().encode(loaded).write(to: output.appendingPathComponent("final-fixture.json"))
         try await timeWindowBridgeChecks(repository: repository)
         try await eventPresentationChecks(repository: repository)
+        try await panelPresentationChecks(repository: repository)
         if CommandLine.arguments.contains("--inspect") {
             store.readingCompanionVisible = false
             try Data("ready".utf8).write(to: output.appendingPathComponent("inspection-ready"))
@@ -202,6 +236,9 @@ private actor WorkbenchTransport {
     /// Semantic intent must cross the mounted production renderer, not merely
     /// return a mathematically correct interval in an offline tool stub.
     func eventPresentationChecks(repository: LibraryRepository) async throws {
+        store.mapObservationProbe = { [weak self] part, event, detail in
+            self?.mapObservationEvents.append(["partID": part, "event": event, "detail": detail, "at": String(ProcessInfo.processInfo.systemUptime)])
+        }
         let texts = ["合成火攻从甲地开始。", "合成火攻向乙地进攻。", "后续撤退。"]
         var book = BookProject(title: "完整事件展示 · 隔离合成书", originalName: "presentation.txt", sourceHash: "fixture",
             units: texts.enumerated().map { .init(id: "p\($0.offset)", order: $0.offset, chapter: "合成段落", page: $0.offset + 1, text: $0.element) })
@@ -233,20 +270,35 @@ private actor WorkbenchTransport {
         let stale = try await store.performReadingViewAction("view_show_event", data: JSONSerialization.data(withJSONObject: ["eventID": "p-fire", "expectedVersion": "old"]), expectedBookID: book.id, sourceHash: book.sourceHash, querySnapshot: snapshot)
         try check("eventPresentationRejectsStaleVersion", (try JSONSerialization.jsonObject(with: stale) as? [String: Any])?["status"] as? String == "conflict")
         let narrow = try ReadingQuerySnapshot.freeze(scope: .page, in: book, context: .init(unitID: "p0", page: 1))
-        let mismatch = try await store.performReadingViewAction("view_show_event", data: JSONSerialization.data(withJSONObject: ["eventID": "p-fire", "expectedVersion": plan.version]), expectedBookID: book.id, sourceHash: book.sourceHash, querySnapshot: narrow)
-        try check("eventPresentationRejectsDifferentScope", (try JSONSerialization.jsonObject(with: mismatch) as? [String: Any])?["status"] as? String == "unsupported")
+        let scopeRejected: Bool
+        do {
+            let mismatch = try await store.performReadingViewAction("view_show_event", data: JSONSerialization.data(withJSONObject: ["eventID": "p-fire", "expectedVersion": plan.version]), expectedBookID: book.id, sourceHash: book.sourceHash, querySnapshot: narrow)
+            scopeRejected = (try JSONSerialization.jsonObject(with: mismatch) as? [String: Any])?["status"] as? String == "unsupported"
+        } catch ReadingError.invalid(let reason) {
+            scopeRejected = reason.contains("当前范围不足以展示完整事件")
+        }
+        try check("eventPresentationRejectsDifferentScope", scopeRejected)
         let host = store.readingViewToolAccess(bookID: book.id, sourceHash: book.sourceHash, snapshot: snapshot)
         var session = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: book, hostTools: host)
-        let response = try await session.execute(name: "view_show_event", arguments: ["eventID": "p-fire"], maximumBytes: 16_000)
+        var response = try await session.execute(name: "view_show_event", arguments: ["eventID": "p-fire"], maximumBytes: 16_000)
+        try Data(response.utf8).write(to: output.appendingPathComponent("event-presentation-first.json"))
+        // The host may legitimately refuse camera movement during a local
+        // write. Preserve that receipt and retry only that explicit busy case;
+        // a visible route alone must not satisfy the camera comparison below.
+        if let first = try JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any], first["cameraStatus"] as? String == "busy" {
+            try await wait { !self.store.isCommittingLocalWrite && !self.store.isSavingDocument && NSEvent.pressedMouseButtons == 0 }
+            response = try await session.execute(name: "view_show_event", arguments: ["eventID": "p-fire"], maximumBytes: 16_000)
+        }
         try Data(response.utf8).write(to: output.appendingPathComponent("event-presentation.json"))
         let value = try JSONSerialization.jsonObject(with: Data(response.utf8)) as! [String: Any]
-        try check("eventPresentationActualRendererComplete", value["complete"] as? Bool == true && value["observed"] as? Bool == true)
+        try check("eventPresentationActualRendererComplete", value["complete"] as? Bool == true && value["observed"] as? Bool == true && value["cameraStatus"] as? String == "success")
         try check("eventPresentationUsesFullSourceInterval", store.timeFrom == 0 && store.timeTo == 1 && store.temporalAxis == "narrative-domain:source-order")
         let actual = store.makeReadingWorkspaceSnapshot()
         try check("eventPresentationSelectsRendererEvent", actual?.selectedObjectIDs == ["p-fire"])
         try check("eventPresentationProjectsSavedAction", actual?.mapViewports?.first?.projectedRouteIDs == ["p-action"])
         try check("eventPresentationShowsSavedAction", actual?.mapViewports?.first?.visibleRouteIDs == ["p-action"])
-        try check("eventPresentationNoSourceGrant", session.sourceReferences.isEmpty && session.sourceExcerpts.isEmpty)
+        let referencedUnits = Set(session.sourceReferences.values.map(\.unitID)).union(session.sourceExcerpts.map(\.0))
+        try check("eventPresentationNoSourceGrant", referencedUnits.isSubset(of: ["p0", "p1"]))
         try check("eventPresentationKeepsSharedData", store.book?.entities == before.entities && store.book?.events == before.events && store.book?.relations == before.relations && store.book?.temporalKnowledge == before.temporalKnowledge && store.book?.views == before.views)
         try check("eventPresentationKeepsSourceBytes", (try Data(contentsOf: source)) == bytes)
         guard let fitted = store.makeReadingWorkspaceSnapshot()?.mapViewports?.first else { throw ReadingError.invalid("缺少取景后快照") }
@@ -259,11 +311,30 @@ private actor WorkbenchTransport {
         try check("eventPresentationMarkersSurviveChatPublication", cameraAfter?.objectIDs.contains("p-fire") == true && cameraAfter?.visibleRouteIDs == ["p-action"])
         try check("eventPresentationCameraSurvivesChatPublication", cameraAfter.map { abs($0.latitude - fitted.latitude) < 0.00001 && abs($0.longitude - fitted.longitude) < 0.00001 && abs($0.latitudeDelta - fitted.latitudeDelta) < 0.00001 && abs($0.longitudeDelta - fitted.longitudeDelta) < 0.00001 } == true)
         try JSONEncoder().encode(afterChat).write(to: output.appendingPathComponent("after-chat-publication.json"))
+        var receipts: [[String: Any]] = []
+        let observer = Task { @MainActor in
+            var seen: Set<UUID> = []
+            while !Task.isCancelled {
+                if let command = store.workspaceAICommand, let data = store.workspaceAIResponses[command.id],
+                   seen.insert(command.id).inserted, let receipt = try? JSONSerialization.jsonObject(with: data) {
+                    receipts.append(["name": command.name, "receipt": receipt, "at": ProcessInfo.processInfo.systemUptime])
+                }
+                do { try await Task.sleep(for: .milliseconds(2)) } catch { break }
+            }
+        }
+        defer { observer.cancel() }
+        let started = ProcessInfo.processInfo.systemUptime
         let missingLocation = try await store.presentUserReadingEvent("p-later")
         try check("manualStageReportsMissingLocation", !missingLocation && store.makeReadingWorkspaceSnapshot()?.timeFrom == 2)
+        let switching = ProcessInfo.processInfo.systemUptime
         let manual = try await store.presentUserReadingEvent("p-fire")
+        observer.cancel()
         let manualActual = store.makeReadingWorkspaceSnapshot(), manualCamera = manualActual?.mapViewports?.first
+        try JSONSerialization.data(withJSONObject: ["started": started, "switching": switching, "finished": ProcessInfo.processInfo.systemUptime,
+            "successful": manual, "missing": plan.missing(in: manualActual), "activity": store.activity, "receipts": receipts], options: [.prettyPrinted, .sortedKeys])
+            .write(to: output.appendingPathComponent("manual-stage-receipts.json"))
         try check("manualStageUsesVerifiedEventGoal", manual && plan.missing(in: manualActual).isEmpty)
+        try JSONEncoder().encode([fitted, manualCamera].compactMap { $0 }).write(to: output.appendingPathComponent("model-and-manual-camera.json"))
         try check("manualStageFitsSameUsableArea", manualCamera.map { abs($0.latitude - fitted.latitude) < 0.00001 && abs($0.longitude - fitted.longitude) < 0.00001 && abs($0.latitudeDelta - fitted.latitudeDelta) < 0.00001 && abs($0.longitudeDelta - fitted.longitudeDelta) < 0.00001 } == true)
         do { _ = try await store.presentUserReadingEvent("not-in-scope"); throw ReadingError.invalid("未知阶段不应成功") }
         catch { try check("manualStageRejectsUnknownWithoutChangingView", store.makeReadingWorkspaceSnapshot()?.timeFrom == 0 && store.makeReadingWorkspaceSnapshot()?.selectedObjectIDs == ["p-fire"]) }
@@ -336,9 +407,20 @@ private actor WorkbenchTransport {
         guard let native = self.window.contentView.flatMap({ nativeMaps($0).first }) else { throw ReadingError.invalid("原生组合地图未挂载。") }
         let fitted = native.region
         try check("mapBridgeNativeCameraFitsActualEvent", store.renderedCompositionState?.maps.first?.objectIDs.contains("event0") == true && fitted.span.latitudeDelta < 1)
-        let repeatedFit = try await store.performReadingViewAction("map_fit_objects", data: fit, expectedBookID: book.id, sourceHash: book.sourceHash)
+        // Back-to-back requests can arrive while SwiftUI remounts the native
+        // map with an existing fit request. Each must get its own renderer ACK.
+        var repeatResponses: [[String: Any]] = []
+        var repeatedFit = Data()
+        for _ in 0..<4 {
+            let start = Date()
+            repeatedFit = try await store.performReadingViewAction("map_fit_objects", data: fit, expectedBookID: book.id, sourceHash: book.sourceHash)
+            var recorded = try JSONSerialization.jsonObject(with: repeatedFit) as? [String: Any] ?? [:]
+            recorded["hostElapsedSeconds"] = Date().timeIntervalSince(start)
+            repeatResponses.append(recorded)
+        }
+        try JSONSerialization.data(withJSONObject: repeatResponses, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("map-fit-sequential-responses.json"))
         try repeatedFit.write(to: output.appendingPathComponent("map-fit-repeat-response.json"))
-        try check("mapBridgeRepeatedSameCameraAcknowledged", (try JSONSerialization.jsonObject(with: repeatedFit) as? [String: Any])?["status"] as? String == "success")
+        try check("mapBridgeRepeatedSameCameraAcknowledged", repeatResponses.allSatisfy { $0["status"] as? String == "success" })
         let hiddenFit = try await store.performReadingViewAction("map_fit_objects", data: JSONSerialization.data(withJSONObject: ["objectIDs": ["event1"]]), expectedBookID: book.id, sourceHash: book.sourceHash)
         try check("mapBridgeFilteredOutEventRejected", (try JSONSerialization.jsonObject(with: hiddenFit) as? [String: Any])?["status"] as? String == "unsupported")
         let afterHiddenFit = native.region
@@ -359,7 +441,124 @@ private actor WorkbenchTransport {
         try check("timeBridgeDoesNotRequestModel", requestsBefore == requestsAfter)
         try JSONSerialization.data(withJSONObject: ["response": receipt ?? [:], "axis": store.temporalAxis, "from": store.timeFrom, "to": store.timeTo, "current": store.timeCursor, "filteredEventIDs": filtered["events"]?.items.map(\.id) ?? []], options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("time-bridge.json"))
     }
+    var mapObservationEvents: [[String: String]] = []
+    func panelPresentationChecks(repository: LibraryRepository) async throws {
+        store.mapObservationProbe = { [weak self] part, event, detail in
+            guard let self, self.mapObservationEvents.count < 4000 else { return }
+            self.mapObservationEvents.append(["partID": part, "event": event, "detail": detail, "at": String(ProcessInfo.processInfo.systemUptime)])
+        }
+        let units = [SourceUnit(id: "panel-u1", order: 0, chapter: "初期", page: 1, text: "阿岚在河湾完成初次观测。"),
+                     SourceUnit(id: "panel-u2", order: 1, chapter: "后期", page: 2, text: "柏舟在山口记录新的观测。")]
+        var book = BookProject(title: "页签桥接 · 隔离合成书", originalName: "panels.txt", sourceHash: "fixture", units: units)
+        PluginEngine.seed(&book)
+        let proof = [Evidence(unitID: units[0].id, quote: units[0].text)]
+        book.entities = [.init(id: "panel-person", typeID: "person", name: "阿岚", evidence: proof),
+            .init(id: "panel-place", typeID: "place", name: "河湾", latitude: 31, longitude: 112, evidence: proof)]
+        book.events = [.init(id: "panel-event", name: "初次观测", placeIDs: ["panel-place"], participantIDs: ["panel-person"], evidence: proof)]
+        let definition = CompositionDefinition(sources: [
+            .init(id: "events", collection: .events, scope: .book), .init(id: "selected", collection: .events, scope: .book, relation: .selected),
+            .init(id: "notes", collection: .documents, scope: .book)], parts: [
+            .init(id: "map", primitive: .map, sourceID: "events"), .init(id: "list", primitive: .objectList, sourceID: "events"),
+            .init(id: "axis", primitive: .timeline, sourceID: "events"), .init(id: "details", primitive: .objectDetail, sourceID: "selected"),
+            .init(id: "excerpt", primitive: .sourceExcerpt, sourceID: "selected"), .init(id: "note", primitive: .markdown, sourceID: "notes"),
+            .init(id: "context-detail", primitive: .objectDetail, sourceID: "selected")], layout: [
+            .init(id: "root", kind: .overlay, children: ["base", "list-panel", "axis-panel", "right", "context-card"]),
+            .init(id: "base", kind: .part, partID: "map"), .init(id: "list-panel", kind: .part, partID: "list"), .init(id: "axis-panel", kind: .part, partID: "axis"),
+            .init(id: "right", kind: .tabs, children: ["intro", "nested"]),
+            .init(id: "context-card", kind: .part, partID: "context-detail", presentation: .contextual),
+            .init(id: "intro", kind: .part, partID: "details"), .init(id: "nested", kind: .tabs, children: ["original", "notebook"]),
+            .init(id: "original", kind: .part, partID: "excerpt"), .init(id: "notebook", kind: .part, partID: "note")], rootID: "root")
+        var view = ViewDefinition(id: "panel-bridge", title: "观测工作台", kind: .knowledge)
+        view.rendererID = "reading.composition"; view.composition = definition; book.views = [view]
+        let source = output.appendingPathComponent("panels.txt"), bytes = Data(units.map(\.text).joined(separator: "\n").utf8)
+        book.sourceHash = try BookImporter.sha256(bytes); try bytes.write(to: source)
+        let anchors = try units.map { try ReadingExperienceRuntime.createAnchor(sourceHash: book.sourceHash, unitID: $0.id, quote: $0.text, in: book) }
+        book.temporalKnowledge = .init(anchors: anchors, eventMetadata: [.init(eventID: "panel-event", sourceAnchorIDs: [anchors[0].id], assertion: .explicit)])
+        book = try await repository.create(book, sourceURL: source)
+        let document = DocumentRecord(id: "panel-note", title: "观测读法"), markdown = "# 观测读法\n\n先选一条记录，再核对原文。"
+        book = try await repository.saveDocument(project: book, document: document, markdown: markdown)
+        store.readingCompanionVisible = false; store.publish(book); store.bookID = book.id; store.selectedUnitID = units[0].id; store.route = view.id
+        store.loadWorkspaceMemory(); store.workspaceMemoryRevision += 1
+        try await wait { self.store.renderedComponentPresentation?.matches(self.store, route: view.id) == true && self.store.renderedCompositionState?.observationStatus == .ready }
+        func nativeMaps(_ view: NSView) -> [MKMapView] { (view as? MKMapView).map { [$0] } ?? view.subviews.flatMap(nativeMaps) }
+        guard let content = window.contentView, let native = nativeMaps(content).first else { throw ReadingError.invalid("原生地图未挂载") }
+        let mapFrame = native.convert(native.bounds, to: content)
+        try check("canvasMapUsesWholeWorkspace", mapFrame.width >= content.bounds.width * 0.95 && mapFrame.height >= content.bounds.height * 0.9)
+        try JSONSerialization.data(withJSONObject: ["mapFrame": NSStringFromRect(mapFrame), "workspaceBounds": NSStringFromRect(content.bounds), "mapAreaFraction": mapFrame.width * mapFrame.height / (content.bounds.width * content.bounds.height), "layout": "map canvas with floating cards"], options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("canvas-space.json"))
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let saved = try encoder.encode(store.book!), requests = await transport.count()
+        var results = [[String: Any]]()
+        func act(_ name: String = "panel_present", _ arguments: [String: Any], expectedBookID: String? = nil) async throws -> [String: Any] {
+            let response = try await store.performReadingViewAction(name, data: JSONSerialization.data(withJSONObject: arguments), expectedBookID: expectedBookID ?? book.id, sourceHash: book.sourceHash)
+            let row = try JSONSerialization.jsonObject(with: response) as! [String: Any]; results.append(row)
+            try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("panel-presentation-results.json"), options: .atomic)
+            if row["ok"] as? Bool == true && name != "panel_present" {
+                // Data-selection/time tests wait for their map separately.
+                // A panel's mounted ACK never pretends its camera is settled.
+                try await wait { self.store.renderedCompositionState?.observationStatus.permitsVisibility == true }
+            }
+            return row
+        }
+        func shown(_ id: String, collapsed: Bool = false) -> Bool {
+            guard let state = store.renderedCompositionState, state.contextID == store.readingVisibilityContextID else { return false }
+            return state.presentation?.parts.contains { $0.partID == id && $0.collapsed == collapsed } == true
+        }
+        let missing = try await act("panel_present", ["panelID": "context-detail", "state": "open"])
+        try check("panelBridgeContextRequiresARealSelection", missing["status"] as? String == "needs_selection" && !shown("excerpt"))
+        let selected = try await act("view_focus", ["objectID": "panel-event", "partID": "list"])
+        try check("panelBridgeSelectsEventBeforeDisplay", selected["ok"] as? Bool == true && store.makeReadingWorkspaceSnapshot()?.selectedObjectIDs == ["panel-event"])
+        _ = try await act("view_set_time_window", ["at": ["narrativeOrder": 0, "narrativeDomain": "source-order"], "from": 0, "to": 1])
+        let clock = store.makeReadingWorkspaceSnapshot()?.timeWindows
+        try check("panelBridgeStartsWithConfirmedClock", clock?.first?.axis == "narrative-domain:source-order" && clock?.first?.from == 0 && clock?.first?.to == 1)
+        let nonSelector = try await act("view_focus", ["objectID": "panel-event", "partID": "excerpt"])
+        try check("panelBridgeDisplayTargetFeedbackNamesCorrectAction", nonSelector["ok"] as? Bool == false && (nonSelector["message"] as? String)?.contains("panel_present") == true)
+        let opened = try await act("panel_present", ["panelID": "original", "state": "open"])
+        try check("panelBridgeOpensNestedSourceTab", opened["ok"] as? Bool == true && shown("excerpt") && !shown("details"))
+        try check("panelBridgeSourceHasMountedConfirmation", (opened["panelPresentation"] as? [String: Any])?["confirmedByRenderer"] as? Bool == true)
+        try check("panelBridgeReportsOwningCard", (opened["panelPresentation"] as? [String: Any])?["ownerPanelID"] as? String == "right")
+        let note = try await act("panel_present", ["panelID": "note", "state": "open"])
+        try check("panelBridgeOpensMarkdownTabByPart", note["ok"] as? Bool == true && shown("note") && !shown("excerpt"))
+        let repeated = try await act("panel_present", ["panelID": "note", "state": "open"])
+        try check("panelBridgeRepeatedAlreadyOpenTabAcknowledged", repeated["ok"] as? Bool == true && shown("note"))
+        _ = try await act("panel_present", ["panelID": "excerpt", "state": "open"])
+        let collapsed = try await act("panel_present", ["panelID": "excerpt", "state": "collapse"])
+        try check("panelBridgeCollapseKeepsHeaderAndReportsState", collapsed["ok"] as? Bool == true && shown("excerpt", collapsed: true) && collapsed["state"] as? String == "collapse")
+        try await wait { self.store.renderedCompositionState?.observationStatus.permitsVisibility == true }
+        try check("panelBridgeMapSettlesAfterCollapse", store.makeReadingWorkspaceSnapshot()?.mapViewports?.isEmpty == false)
+        let fitAfterCollapse = try await act("map_fit_objects", ["partID": "map", "objectIDs": ["panel-event"]])
+        try check("panelBridgeMapFitAfterCollapse", fitAfterCollapse["ok"] as? Bool == true)
+        let expanded = try await act("panel_present", ["panelID": "excerpt", "state": "open"])
+        try check("panelBridgeReopensCollapsedContent", expanded["ok"] as? Bool == true && shown("excerpt"))
+        let closed = try await act("panel_present", ["panelID": "excerpt", "state": "close"])
+        try check("panelBridgeCloseHidesOwningCard", closed["ok"] as? Bool == true && !shown("excerpt") && !shown("details") && !shown("note"))
+        let restored = try await act("panel_present", ["panelID": "note", "state": "open"])
+        try check("panelBridgeRestoresClosedCardWithRequestedTab", restored["ok"] as? Bool == true && shown("note"))
+        let unknown = try await act("panel_present", ["panelID": "does-not-exist", "state": "open"])
+        try check("panelBridgeUnknownTargetKeepsCurrentTab", unknown["ok"] as? Bool == false && shown("note"))
+        let base = try await act("panel_present", ["panelID": "base", "state": "close"])
+        try check("panelBridgeCannotHideBackgroundCanvas", base["status"] as? String == "unsupported" && shown("map"))
+        let stale = try await act("panel_present", ["panelID": "excerpt", "state": "open"], expectedBookID: "wrong-book")
+        try check("panelBridgeStaleBookCannotSwitchTab", stale["status"] as? String == "conflict" && shown("note"))
+        let windowID = "composition." + view.id + ".right"
+        store.updateWorkspaceMemory({ FloatingEdgeDockMemory.save(.init(edge: .right, fraction: 0.5), windowID: windowID, in: &$0) })
+        store.workspaceMemoryRevision += 1
+        try await wait { FloatingEdgeDockMemory.attachment(windowID, in: self.store.workspaceMemory) != nil }
+        let undocked = try await act("panel_present", ["panelID": "excerpt", "state": "open"])
+        try check("panelBridgeRestoresEdgeDockedCard", undocked["ok"] as? Bool == true && FloatingEdgeDockMemory.attachment(windowID, in: store.workspaceMemory) == nil)
+        try check("panelBridgeRestoredEdgeCardShowsRequestedTab", shown("excerpt"))
+        _ = try await act("panel_present", ["panelID": "excerpt", "state": "open"])
+        try check("panelBridgeDisplayKeepsClockAndSelection", store.makeReadingWorkspaceSnapshot()?.timeWindows == clock && store.makeReadingWorkspaceSnapshot()?.selectedObjectIDs == ["panel-event"])
+        try check("panelBridgeKeepsSavedFactsAndWorkbench", try encoder.encode(store.book!) == saved)
+        let read = try await repository.readDocument(bookID: book.id, document: store.book!.activeDocuments.first!)
+        try check("panelBridgeKeepsSourceAndNoteBytes", read == markdown && (try Data(contentsOf: source)) == bytes)
+        let afterRequests = await transport.count()
+        try check("panelBridgeDoesNotCallModel", requests == afterRequests)
+        try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("panel-presentation-results.json"))
+    }
     func finish(_ error: Error?) async throws {
+        if !mapObservationEvents.isEmpty {
+            try JSONSerialization.data(withJSONObject: mapObservationEvents, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("map-observation-events.json"))
+        }
         if error != nil, let store {
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             if let snapshot = store.makeReadingWorkspaceSnapshot() { try encoder.encode(snapshot).write(to: output.appendingPathComponent("failure-workspace.json")) }

@@ -3,6 +3,33 @@ import XCTest
 @testable import ReadingCore
 
 final class QueryPreparationTests: XCTestCase {
+    func testReadingPromptKeepsLiteralPageAndComponentDiscoveryWithoutWriterGuidance() async throws {
+        let book = fixture()
+        let host = ReadingHostToolAccess(viewActions: ReadingQueryToolCatalog.componentNames, performViewAction: { _,_ in Data("{}".utf8) })
+        for mode in [ReadingConversationMode.reading, .functional] {
+            var requests = 0
+            let result = try await ReadingAnswerEngine.run(question: "这一页讲了什么？", project: book,
+                settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000), documents: [:],
+                context: .init(unitID: "u1", page: 1), scope: .page, history: [], memory: nil, memoryEnabled: false,
+                documentIDs: [], loader: nil, operationLimit: 128_000, remainingRequests: 2, hostTools: host, preferences: .init(interaction: mode)) { messages, tools, _,_ in
+                    requests += 1
+                    let material = messages.compactMap { $0["content"] as? String }.filter { $0.contains(book.units[0].text) }.joined(separator: "\n")
+                    XCTAssertTrue(material.contains(book.units[0].text)); XCTAssertTrue(material.contains("[unit:u1]"))
+                    XCTAssertFalse(material.contains(book.units[1].text)); XCTAssertEqual(material.contains("sourceRef"), mode == .functional)
+                    let component = try XCTUnwrap(tools.first { ($0["function"] as? [String:Any])?["name"] as? String == "component_show" })
+                    let function = try XCTUnwrap(component["function"] as? [String: Any])
+                    let parameters = try XCTUnwrap(function["parameters"] as? [String: Any])
+                    let fields = try XCTUnwrap(parameters["properties"] as? [String: Any])
+                    XCTAssertEqual(Set(fields.keys), ["componentID", "viewID", "title", "confirmationOnly"])
+                    XCTAssertTrue(tools.contains { ($0["function"] as? [String: Any])?["name"] as? String == "components_list" })
+                    let frozenFunction = try XCTUnwrap(ReadingQueryToolCatalog.componentSchemas[1]["function"] as? [String: Any])
+                    let frozenFields = try XCTUnwrap((frozenFunction["parameters"] as? [String: Any])?["properties"] as? [String: Any])
+                    XCTAssertNotNil(frozenFields["composition"])
+                    return .init(message: .init(role: "assistant", content: "刘备与关羽同行。[unit:u1]", refusal: nil, tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20)
+                }
+            XCTAssertEqual(requests, 1); XCTAssertTrue(result.message.content.contains("刘备"))
+        }
+    }
     private func fixture() -> BookProject {
         var book = BookProject(title: "合成范围", originalName: "book.txt", sourceHash: "fixture", units: [
             .init(id: "u1", order: 0, chapter: "一", page: 1, text: "刘备与关羽同行。"),

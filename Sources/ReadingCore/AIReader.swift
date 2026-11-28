@@ -647,8 +647,8 @@ public actor AIReader {
             remainingRequests: max(0, settings.maxRequestsPerRun - requestCount), appendedDocumentIDs: appendedDocumentIDs,
             authorizedNodeIDs: authorizedNodeIDs, hostOperationContext: hostOperationContext, workspace: workspace,
             hostTools: hostTools, proposalAccess: proposalAccess, progress: progressHandler, preferences: preferences) { messages, tools, remaining, finalOnly in
-                try await self.queryRequest(messages: messages, tools: tools, settings: settings, apiKey: apiKey,
-                                            remainingTokens: remaining, finalOnly: finalOnly)
+                try await self.request(messages: messages, tools: tools, settings: settings, apiKey: apiKey,
+                                       remainingTokens: remaining, finalOnly: finalOnly)
             }
     }
 
@@ -668,29 +668,108 @@ public actor AIReader {
             authorizedNodeIDs: prepared.snapshot.authorizedNodeIDs, hostOperationContext: hostOperationContext, workspace: workspace,
             hostTools: hostTools, proposalAccess: proposalAccess, progress: progressHandler,
             preferences: prepared.preferences, prepared: prepared) { messages, tools, remaining, finalOnly in
-                try await self.queryRequest(messages: messages, tools: tools, settings: settings, apiKey: apiKey,
-                                            remainingTokens: remaining, finalOnly: finalOnly)
+                try await self.request(messages: messages, tools: tools, settings: settings, apiKey: apiKey,
+                                       remainingTokens: remaining, finalOnly: finalOnly)
             }
     }
 
-    /// Keep schemas stable in the final request, while disabling further calls.
-    /// This helper is query-only; plan/read/workflow transport remains unchanged.
-    private func queryRequest(messages: [[String: Any]], tools: [[String: Any]], settings: ProviderSettings,
-                              apiKey: String, remainingTokens: Int, finalOnly: Bool) async throws -> ProviderClient.Result {
-        guard finalOnly, !tools.isEmpty else {
-            return try await request(messages: messages, tools: tools, settings: settings, apiKey: apiKey, remainingTokens: remainingTokens)
+    public func completeWorkbenchReply(_ reply: ReadingWorkbenchReply, snapshot: ReadingQuerySnapshot,
+                                       settings: ProviderSettings, apiKey: String) async throws -> ChatMessage {
+        guard snapshot.scopeFingerprint == reply.scopeFingerprint else { throw ReadingError.invalid("这次续答的阅读范围已经变化。") }
+        try beginOperation(settings: settings)
+        defer { operationActive = false }
+        let response = try await request(messages: reply.messages, tools: [], settings: settings, apiKey: apiKey,
+                                         remainingTokens: operationTokenLimit)
+        guard response.tokenCost <= operationTokenLimit else { throw ReadingWorkflowBudgetPause(message: "续答超过本次模型额度，可以重试。") }
+        do { return try reply.answer(response, snapshot: snapshot, progress: progressHandler) }
+        catch {
+            try QueryBudget.propagateControl(error)
+            guard requestCount < settings.maxRequestsPerRun,
+                  let correction = try reply.citationCorrection(for: response, snapshot: snapshot) else { throw error }
+            let remaining = operationTokenLimit - response.tokenCost
+            let repaired = try await AITaskRequestPurpose.$current.withValue(.correction) {
+                try await request(messages: correction, tools: [], settings: settings, apiKey: apiKey, remainingTokens: remaining)
+            }
+            guard repaired.tokenCost <= remaining else { throw ReadingWorkflowBudgetPause(message: "续答校对超过本次模型额度，可以重试。") }
+            return try reply.answer(repaired, snapshot: snapshot, progress: progressHandler)
         }
-        try Task.checkCancellation()
-        let prepared = try ProviderClient.prepare(messages: messages, tools: tools, settings: settings, apiKey: apiKey, remainingTokens: remainingTokens, stream: progressHandler != nil)
-        var outgoing = prepared.request
-        guard let data = outgoing.httpBody, var body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ReadingError.invalid("只读问答请求编码失败。")
+    }
+
+    public func continueWorkbenchLayout(_ prepared: PreparedLayoutContinuation,
+                                        settings: ProviderSettings, apiKey: String) async throws -> String {
+        try beginOperation(settings: settings)
+        defer { operationActive = false }
+        let checkpoint = prepared.submittedVersion
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": "继续读者的同一条布局请求。软件已按实际保存版本核对了已完成项。只提交待办的小修，沿用已经完成的字段与原工作台。保存后由软件核对同一版本并更新原答复。"],
+            ["role": "user", "content": prepared.question.content],
+            ["role": "assistant", "content": checkpoint.partialAnswer],
+            ReadingQueryFeedback.correctionMessage(try checkpoint.modelState())
+        ]
+        var used = 0
+        for attempt in 0..<2 {
+            let remaining = operationTokenLimit - used
+            let result: ProviderClient.Result
+            do {
+                result = try await AITaskRequestPurpose.$current.withValue(.correction) {
+                    try await request(messages: messages, tools: [ReadingLayoutContinuation.tool], settings: settings,
+                                      apiKey: apiKey, remainingTokens: remaining)
+                }
+            } catch {
+                try Task.checkCancellation()
+                let cost = (error as? ProviderClient.IncompleteStream)?.tokenCost
+                    ?? (error as? ProviderClient.Interrupted)?.reservedTokens
+                guard attempt == 0, requestCount < settings.maxRequestsPerRun,
+                      let cost, cost > 0, cost < remaining else { throw error }
+                try ReadingTokenBudget.charge(cost, to: &used, limit: operationTokenLimit)
+                messages.append(ReadingQueryFeedback.correctionMessage("上一条流式返回未完整结束。请沿用同一版本与待办，再次提交完整的 component_show。"))
+                continue
+            }
+            try ReadingTokenBudget.charge(result.tokenCost, to: &used, limit: operationTokenLimit)
+            do {
+                guard result.finishReason == "tool_calls", result.message.refusal?.isEmpty != false,
+                      let calls = result.message.tool_calls, calls.count == 1, let call = calls.first,
+                      call.type == "function", call.function.name == "component_show" else {
+                    throw ReadingError.invalid("请用一次 component_show 提交待办操作。")
+                }
+                _ = try checkpoint.submission(call.function.arguments)
+                return call.function.arguments
+            } catch {
+                try QueryBudget.propagateControl(error)
+                guard attempt == 0, requestCount < settings.maxRequestsPerRun else {
+                    throw ReadingError.invalid("布局待办尚未通过校验。已保存的调整保留，可再次继续。")
+                }
+                messages.append(ReadingQueryFeedback.correctionMessage(error.localizedDescription
+                    + " 上一次提交尚未执行，请只修正这个字段或格式，按原待办再次提交。"))
+            }
         }
-        body["tool_choice"] = "none"
-        outgoing.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
-        guard requestCount < settings.maxRequestsPerRun else { throw ReadingError.invalid("本轮问答请求预算已用完。") }
-        requestCount += 1
-        return try await performRequest(ProviderClient.Prepared(request: outgoing, estimatedInputTokens: prepared.estimatedInputTokens))
+        throw ReadingError.invalid("布局待办仍可继续。")
+    }
+
+    public func reviewSavedWorkbenchAnswer(_ prepared: PreparedWorkbenchReview, settings: ProviderSettings,
+                                           apiKey: String) async throws -> WorkbenchReviewOutcome {
+        try beginOperation(settings: settings)
+        defer { operationActive = false }
+        let messages = prepared.messages
+        let response = try await AITaskRequestPurpose.$current.withValue(.review) {
+            try await request(messages: messages, tools: [], settings: settings, apiKey: apiKey,
+                              remainingTokens: operationTokenLimit)
+        }
+        guard response.tokenCost <= operationTokenLimit else { throw ReadingWorkflowBudgetPause(message: "续核超过本次模型额度，已保存内容仍可查看。") }
+        do { return try prepared.evaluate(response) }
+        catch {
+            try QueryBudget.propagateControl(error)
+            guard requestCount < settings.maxRequestsPerRun, response.finishReason == "stop", let draft = response.message.content else { throw error }
+            let repair = messages + [["role": "assistant", "content": String(draft.prefix(4_000))],
+                ReadingQueryFeedback.correctionMessage("续核结果未通过：" + String(error.localizedDescription.prefix(700))
+                    + "。只改这次核对的JSON和出处，沿用上面的原问题、保存回执和已读资料。")]
+            let remaining = operationTokenLimit - response.tokenCost
+            let checked = try await AITaskRequestPurpose.$current.withValue(.correction) {
+                try await request(messages: repair, tools: [], settings: settings, apiKey: apiKey, remainingTokens: remaining)
+            }
+            guard checked.tokenCost <= remaining else { throw ReadingWorkflowBudgetPause(message: "续核修正超过本次模型额度，已保存内容仍可查看。") }
+            return try prepared.evaluate(checked)
+        }
     }
 
     private func toolConversation(project: BookProject, messages initialMessages: [[String: Any]],
@@ -857,10 +936,11 @@ public actor AIReader {
     }
 
     private func request(messages: [[String: Any]], tools: [[String: Any]], settings: ProviderSettings,
-                         apiKey: String, remainingTokens: Int) async throws -> ProviderClient.Result {
+                         apiKey: String, remainingTokens: Int, finalOnly: Bool = false) async throws -> ProviderClient.Result {
         try Task.checkCancellation()
         let prepared = try ProviderClient.prepare(messages: messages, tools: tools, settings: settings,
-                                                   apiKey: apiKey, remainingTokens: remainingTokens, stream: progressHandler != nil)
+                                                   apiKey: apiKey, remainingTokens: remainingTokens, stream: progressHandler != nil,
+                                                   finalOnly: finalOnly)
         guard requestCount < settings.maxRequestsPerRun else {
             throw ReadingWorkflowBudgetPause(message: "已达到本轮 \(settings.maxRequestsPerRun) 次模型请求预算，阅读已暂停；已保存内容保留。")
         }
@@ -869,24 +949,53 @@ public actor AIReader {
     }
 
     private func performRequest(_ prepared: ProviderClient.Prepared) async throws -> ProviderClient.Result {
-        let handler = progressHandler, requestID = UUID(), number = requestCount
+        let handler = progressHandler, requestID = UUID(), number = requestCount, purpose = AITaskRequestPurpose.current
         let trace = handler == nil ? nil : AIRequestTrace.capture(prepared)
         currentRequestID = requestID
-        if coordinator == nil { handler?(AIProgressEvent(.waitingForResponse, requestID: requestID, requestNumber: number, requestTrace: trace)) }
+        let onStart: @Sendable (Int) -> Void = { sharedNumber in
+            handler?(AIProgressEvent(.waitingForResponse, requestID: requestID, requestNumber: sharedNumber, requestTrace: trace, requestPurpose: purpose))
+        }
+        handler?(AIProgressEvent(.waitingForSlot, requestID: requestID))
         let observer: (@Sendable (ProviderStreamSnapshot) -> Void)?
         if let callback = handler {
             observer = { value in callback(AIProgressEvent(value.phase, requestID: requestID, requestNumber: number,
                 reasoningCharacters: value.reasoningCharacters, answerCharacters: value.answerCharacters, receivedBytes: value.receivedBytes)) }
         } else { observer = nil }
-        let result: ProviderClient.Result
-        if let testTransport { result = try await testTransport(prepared) }
-        else if let coordinator { result = try await coordinator.perform(prepared, lane: lane, run: requestRun, progress: observer, onStart: { sharedNumber in
-            handler?(AIProgressEvent(.waitingForResponse, requestID: requestID, requestNumber: sharedNumber, requestTrace: trace))
-        }) }
-        else { result = try await ProviderClient.perform(prepared, progress: observer) }
+        var result: ProviderClient.Result
+        do {
+            if let testTransport {
+                onStart(number)
+                result = try await testTransport(prepared)
+            } else if let coordinator {
+                result = try await coordinator.perform(prepared, lane: lane, run: requestRun, progress: observer, onStart: onStart)
+            } else {
+                result = try await ProviderClient.perform(prepared, onTransportStart: { onStart(number) }, progress: observer)
+            }
+        } catch {
+            if !Task.isCancelled, let limited = error as? ProviderClient.OutputLimit {
+                handler?(AIProgressEvent(.requestCompleted, requestID: requestID, requestNumber: number,
+                    requestInterruption: limited.localizedDescription))
+                throw limited
+            }
+            if !Task.isCancelled, var incomplete = error as? ProviderClient.IncompleteStream {
+                if incomplete.tokenCost == nil { incomplete.tokenCost = try? prepared.budgetReservation() }
+                handler?(AIProgressEvent(.requestCompleted, requestID: requestID, requestNumber: number,
+                    requestInterruption: incomplete.localizedDescription))
+                throw incomplete
+            }
+            if !Task.isCancelled, var interrupted = ProviderClient.Interrupted.from(error) {
+                interrupted.reservedTokens = try? prepared.budgetReservation()
+                handler?(AIProgressEvent(.requestCompleted, requestID: requestID, requestNumber: number,
+                    requestInterruption: interrupted.localizedDescription))
+                throw interrupted
+            }
+            throw error
+        }
         try Task.checkCancellation()
+        result.requestID = requestID
+        let receivedAt = ProcessInfo.processInfo.systemUptime
         handler?(AIProgressEvent(.requestCompleted, requestID: requestID, requestNumber: number,
-            responseTrace: handler == nil ? nil : AIResponseTrace.capture(result)))
+            responseTrace: handler == nil ? nil : AIResponseTrace.capture(result), monotonicTime: receivedAt))
         return result
     }
 
@@ -917,8 +1026,8 @@ public actor AIReader {
         for plugin in project.plugins where project.disabledPluginIDs.contains(plugin.id) {
             result.types.formUnion(plugin.types.map(\.id))
             result.methods.formUnion(plugin.methods.map(\.id))
-            result.views.formUnion(plugin.views.map(\.id))
         }
+        result.views = PluginEngine.disabledViewIDs(in: project)
         return result
     }
 

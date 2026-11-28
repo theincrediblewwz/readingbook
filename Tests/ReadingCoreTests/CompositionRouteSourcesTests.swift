@@ -38,12 +38,57 @@ final class CompositionRouteSourcesTests: XCTestCase {
         XCTAssertNil(book.temporalKnowledge?.relationMetadata.first { $0.relationID == "retreat" }?.spatial?.eventID)
         XCTAssertEqual(try JSONDecoder().decode(CompositionDefinition.self, from: JSONEncoder().encode(value)), value)
     }
+
+    func testRouteDestinationsKeepOrdinaryQuotesAndExactOccurrences() throws {
+        var book = try fixture()
+        let unit = book.units[0]
+        // The same place appears in two different parts of the same page.
+        let anchors = try ["甲军从", "援军另由"].map { prefix in
+            try ReadingExperienceRuntime.createAnchor(sourceHash: book.sourceHash, unitID: unit.id, quote: "甲地", prefix: prefix, in: book)
+        }
+        let fullPage = book.relations[0].evidence[0]
+        let legacyQuote = Evidence(unitID: unit.id, quote: "援军另由甲地调往乙地")
+        book.relations[0].evidence += [.init(unitID: unit.id, quote: "甲地"), legacyQuote]
+        book.temporalKnowledge?.anchors.append(contentsOf: anchors)
+        book.temporalKnowledge?.relationMetadata[0].sourceAnchorIDs = anchors.reversed().map(\.id)
+        let projection = try CompositionRuntime.project(definition(), in: book)
+        let route = try XCTUnwrap(projection["actions"]?.mapRoutes.first { $0.relationID == "attack" })
+        XCTAssertEqual(route.sourceDestinations, anchors.map(ReadingEvidenceDestination.anchor) + [.quotation(fullPage), .quotation(legacyQuote)])
+        let secondPage = try ReadingQuerySnapshot.freeze(scope: .page, in: book, context: .init(unitID: "u2", page: 2))
+        let prepared = try CompositionRuntime.prepare(definition(), in: book, sourceSnapshot: secondPage)
+        let scoped = try CompositionRuntime.project(prepared)
+        XCTAssertFalse(scoped["actions"]?.mapRoutes.contains { $0.relationID == "attack" } ?? true)
+    }
     func testActionSourceHonorsOwnFilterEvenWhenUnmatchedRouteSharesBothEndpoints() throws {
         let book = try fixture(); var value = definition()
         value.sources[1].filters = [.init(field: "label", operation: .equals, value: "进攻")]
         let after = try CompositionRuntime.project(value, in: book)
         XCTAssertEqual(after["actions"]?.mapRoutes.map(\.relationID), ["attack"])
         XCTAssertEqual(after["actions"]?.edges.map(\.id), ["attack"])
+    }
+    func testOnlyDistinctLongRoutesGetTheCrossRegionDrawingLayer() throws {
+        let book = try fixture()
+        let routes = try SpatialKnowledgeRuntime.routes(in: book)
+        var long = try XCTUnwrap(routes.first)
+        long.relationID = "distant"
+        long.coordinates = [.init(latitude: 30, longitude: 110), .init(latitude: 32, longitude: 125), .init(latitude: 30, longitude: 111)]
+        XCTAssertTrue(SpatialRouteOverview.crossRegionIDs(in: routes).isEmpty)
+        XCTAssertEqual(SpatialRouteOverview.crossRegionIDs(in: [long] + routes), [long.relationID])
+        XCTAssertTrue(SpatialRouteOverview.crossRegionIDs(in: [long, long]).isEmpty)
+    }
+
+    func testMarkerGroupFindsScopedTimelineEventsBySavedPlaceOrRoute() throws {
+        let book = try fixture()
+        let projection = try CompositionRuntime.project(definition(), in: book)
+        let routes = try XCTUnwrap(projection["actions"]?.mapRoutes)
+        let timeline = try XCTUnwrap(projection["events"]?.items)
+        let place = SpatialMarkerSeed(id: "place", objectID: "b", title: "乙地", coordinate: .init(latitude: 30, longitude: 111), assetID: "place")
+        let route = SpatialMarkerSeed(id: "line", routeID: "attack", title: "进攻", coordinate: place.coordinate, assetID: "event")
+        XCTAssertEqual(SpatialMarkerSeeds.events(in: [place, route], routes: routes, timeline: timeline + timeline).map(\.id), ["battle"])
+        var unrelated = place
+        unrelated.objectID = "c"
+        XCTAssertTrue(SpatialMarkerSeeds.events(in: [unrelated], routes: routes, timeline: timeline).isEmpty)
+        XCTAssertTrue(SpatialMarkerSeeds.events(in: [place, route], routes: routes, timeline: []).isEmpty)
     }
     func testSharedTimeWindowFiltersDatedActionAndPreservesUnknownAction() throws {
         let book = try fixture(), value = definition()
@@ -59,6 +104,13 @@ final class CompositionRouteSourcesTests: XCTestCase {
         let prepared = try CompositionRuntime.prepare(definition(), in: book, context: context, sourceSnapshot: snapshot)
         let after = try CompositionRuntime.project(prepared)
         XCTAssertEqual(Set(after["actions"]?.mapRoutes.map(\.relationID) ?? []), ["attack", "reinforce"])
+        let receipt = try ReadingComponentManifest.boundContent(definition(), project: book, snapshot: snapshot)
+        let map = try XCTUnwrap((receipt["parts"] as? [[String: Any]])?.first)
+        let examples = try XCTUnwrap(map["routeExamples"] as? [[String: Any]])
+        XCTAssertEqual(map["routes"] as? Int, 2)
+        XCTAssertEqual(Set(examples.compactMap { $0["relationID"] as? String }), ["attack", "reinforce"])
+        XCTAssertTrue(examples.allSatisfy { $0["placesInOrder"] as? [String] == ["甲地", "乙地"] })
+        XCTAssertFalse(String(describing: receipt).contains("丙地"))
         XCTAssertFalse((after["actions"]?.items.map(\.id) ?? []).contains("c"))
     }
     func testRouteBindingMustUseExistingRelationSourceAndSameTimeAndSelectionGroups() throws {

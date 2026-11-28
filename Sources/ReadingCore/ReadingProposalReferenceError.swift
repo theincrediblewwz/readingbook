@@ -17,7 +17,7 @@ struct ReadingProposalReferenceError: LocalizedError {
     }
     let issues: [Issue]
     var errorDescription: String? {
-        "提案引用的对象ID未通过核验；请按referenceIssues核对。新增对象须在同批newEntityIDs/newEventIDs/clientID声明；抄写错误请核对候选后显式重交。候选不授予原文引用。整批未保存。"
+        "提案的对象编号未通过核验，请按referenceIssues核对。新增知识记录在该条填create:true。已有记录复用真实编号。整批未保存。"
     }
     var receiptIssues: [[String: Any]] {
         guard let data = try? JSONEncoder().encode(issues),
@@ -58,7 +58,7 @@ struct ReadingProposalReferenceError: LocalizedError {
             let rows = matches[reference.id] ?? []
             issues.append(Issue(path: String(reference.path.prefix(240)), id: String(reference.id.prefix(128)),
                 reason: outside ? "此ID不在本次冻结范围内；不能用相近对象替换或扩大范围。"
-                    : "此ID不存在，也未在本批newEntityIDs/newEventIDs/clientID中声明；若是抄写错误，核对候选身份后显式重交，不要另建同名对象。",
+                    : "此ID既无对应的已有记录，也没有同批新增声明。新增知识记录用create:true，挂载新文档用本批clientID；如为抄写错误，请核对候选编号。",
                 candidates: outside ? [] : Array(rows.prefix(3)), candidatesPartial: rows.count > 3))
         }
         throw Self(issues: issues)

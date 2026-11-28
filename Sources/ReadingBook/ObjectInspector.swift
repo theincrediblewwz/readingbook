@@ -74,7 +74,7 @@ private struct ObjectInspectorProjection: Sendable {
                 Spacer(minLength: 0)
                 Button { request(.close) } label: { Image(systemName: "xmark") }
                     .buttonStyle(ReadingToolbarButtonStyle()).help("收起详情").accessibilityLabel("收起详情").disabled(saving)
-            }.padding(.leading, 20).padding(.trailing, 8).padding(.vertical, 8)
+            }.padding(.leading, 20).padding(.trailing, 8).padding(.vertical, 8).readingPanelHeight("inspector.header", extra: 1)
             Divider().opacity(0.5)
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -96,13 +96,13 @@ private struct ObjectInspectorProjection: Sendable {
                         }
                         objectContents
                     }
-                }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(20).frame(maxWidth: .infinity, alignment: .leading).readingPanelHeight("inspector.body")
             }
             if let localError {
                 ScrollView {
                     Text(localError).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 66).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 14).padding(.bottom, 8)
+                }.frame(maxHeight: 66).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 14).padding(.bottom, 8).readingPanelHeight("inspector.error")
             }
             if draft != nil {
                 Divider().opacity(0.5)
@@ -113,7 +113,7 @@ private struct ObjectInspectorProjection: Sendable {
                     Spacer(minLength: 0)
                     Button(saving ? "保存中…" : "保存") { saveDraft() }
                         .buttonStyle(.borderedProminent).disabled(saving || store.isBusy)
-                }.controlSize(.large).padding(.horizontal, 20).padding(.vertical, 14)
+                }.controlSize(.large).padding(.horizontal, 20).padding(.vertical, 14).readingPanelHeight("inspector.actions", extra: 1)
             }
         }.background(Palette.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 20))
             .clipShape(RoundedRectangle(cornerRadius: 20))

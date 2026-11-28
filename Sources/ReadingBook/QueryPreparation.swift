@@ -66,7 +66,7 @@ actor QueryMemoryFiles {
 
 @MainActor extension AppStore {
     var queryMemoryPreparationKey: QueryMemoryPreparationKey {
-        QueryMemoryPreparationKey(root: libraryRootURL, bookID: bookID, revision: projectRevision, memoryRevision: queryMemoryRevision, scope: queryScope,
+        QueryMemoryPreparationKey(root: libraryRootURL, bookID: bookID, revision: projectRevision, memoryRevision: queryMemoryRevision, scope: queryReadingScope,
             context: queryReadingContext, documents: queryDocumentIDs.map { $0.sorted() },
             attachments: queryAttachedDocumentIDs.sorted(), nodes: queryInteractionMode == .functional ? queryAuthorizedNodeIDs.sorted() : [],
             references: queryReferencedAnswerIDs.sorted(), mode: currentQueryPreferences.contextIdentity)

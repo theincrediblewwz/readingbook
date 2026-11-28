@@ -1,0 +1,13 @@
+Modern reference labels in places.json are derived from Natural Earth public-domain data.
+https://www.naturalearthdata.com/about/terms-of-use/
+
+Populated Places 1:10m, version 5.1.2
+https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_populated_places.zip
+SHA-256 cd149186f03d2603e0410da399b980a4357d0ac32d3a2305a49ed3dffcc41d7b
+
+Admin 1 States, Provinces 1:10m, version 5.1.1
+https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_1_states_provinces.zip
+SHA-256 efc59726337323058f9446210adc96673179cd344e053666ee3d28cb58ba2b05
+
+To rebuild, pass the two archives in this order and the destination JSON to
+scripts/build-modern-map-labels.py. The catalog contains label points only.

@@ -123,9 +123,10 @@ extension AppStore {
 
     func chooseModel(_ model: ModelPreset) {
         guard canEditAISettings else { return }
+        let reselecting = settings.model.trimmingCharacters(in: .whitespacesAndNewlines) == model.id
         settings.model = model.id; settings.contextWindowTokens = model.contextTokens
         settings.tokenLimitParameter = model.tokenParameter
-        settings.maxOutputTokens = min(model.maxOutputTokens ?? 6000, 8192)
+        if !reselecting { settings.maxOutputTokens = min(model.maxOutputTokens ?? 6000, 8192) }
         connectionStatus = model.vision ? "此预设支持图像输入，可选择作为 PDF OCR 服务。" : "此预设用于文本；PDF OCR 请另选支持图像输入的模型。"
     }
 

@@ -266,6 +266,7 @@ private struct MarkdownWebView: NSViewRepresentable {
             let sourceText: String; let plainText: Bool; let decorations: [SourceReadingDecoration]
             func sharesDocument(with other: State) -> Bool {
                 directory == other.directory && plainText == other.plainText
+                    && readingContext == other.readingContext
                     && markdown.utf8.elementsEqual(other.markdown.utf8) && sourceText.utf8.elementsEqual(other.sourceText.utf8)
             }
             static func == (lhs: State, rhs: State) -> Bool {
@@ -287,6 +288,7 @@ private struct MarkdownWebView: NSViewRepresentable {
         private var displayed: State?
         private var ready = false
         private var revision = 0
+        private var observedHeightRevision: Int?
         private var lastSelection: RenderedMarkdownSelection?
         private var focusedID: String?
         private var displayedFocusID: String?
@@ -434,7 +436,7 @@ private struct MarkdownWebView: NSViewRepresentable {
             // WebKit serializes these arguments. Markdown is never interpolated into JS/HTML.
             let script: String
             if replacesDocument {
-                script = "window.ReadingBookMarkdown.render(markdown, options)"
+                script = "return window.ReadingBookMarkdown.render(markdown, options)"
             } else if previous?.decorations != state.decorations {
                 script = "window.ReadingBookMarkdown.updatePresentation(options); window.ReadingBookMarkdown.updateDecorations(options.sourceDecorations, options)"
             } else {
@@ -450,11 +452,19 @@ private struct MarkdownWebView: NSViewRepresentable {
                 markdownSignposter.endInterval(intervalName, interval)
                 guard let self, self.revision == renderedRevision else { return }
                 self.rendering = false
-                if case .failure(let error) = result {
+                switch result {
+                case .failure(let error):
                     self.cancelPresentationWindow(); self.confirmedDocumentRevision = nil
                     self.displayed = nil
                     NSLog("ReadingBook offline renderer: %@", error.localizedDescription)
-                } else { self.confirmedDocumentRevision = renderedRevision; self.renderPending(); self.focusPending() }
+                case .success(let value):
+                    if replacesDocument, let measured = value as? NSNumber {
+                        self.publishHeight(measured.doubleValue, for: renderedRevision, observed: false)
+                    }
+                    self.confirmedDocumentRevision = renderedRevision
+                    self.renderPending()
+                    self.focusPending()
+                }
             }
         }
 
@@ -494,6 +504,18 @@ private struct MarkdownWebView: NSViewRepresentable {
             onOpenURL(url)
         }
 
+        private func publishHeight(_ value: Double, for measuredRevision: Int, observed: Bool) {
+            guard measuredRevision == revision, value.isFinite, (1...1_000_000).contains(value) else { return }
+            if observed { observedHeightRevision = measuredRevision }
+            DispatchQueue.main.async { [weak self] in
+                // A frame measurement may include a newer width or font.
+                guard let self, self.revision == measuredRevision,
+                      observed || self.observedHeightRevision != measuredRevision,
+                      abs(self.height.wrappedValue - CGFloat(value)) > 1 else { return }
+                self.height.wrappedValue = CGFloat(value)
+            }
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.frameInfo.isMainFrame, message.webView === webView,
                   message.frameInfo.request.url?.host == "bundle",
@@ -502,13 +524,7 @@ private struct MarkdownWebView: NSViewRepresentable {
                   let body = message.body as? [String: Any] else { return }
             if message.name == "readingbookSize", let measured = body["height"] as? NSNumber,
                let version = body["revision"] as? NSNumber, version.intValue == revision {
-                let value = measured.doubleValue
-                guard value.isFinite, (1...1_000_000).contains(value), abs(height.wrappedValue - CGFloat(value)) > 1 else { return }
-                let measuredRevision = revision
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.revision == measuredRevision else { return }
-                    self.height.wrappedValue = CGFloat(value)
-                }
+                publishHeight(measured.doubleValue, for: version.intValue, observed: true)
             } else if message.name == "readingbookLink", let href = body["href"] as? String,
                       let version = body["revision"] as? NSNumber, version.intValue == revision,
                       href.utf8.count <= 8_192, let url = URL(string: href) { open(url) }
@@ -525,12 +541,15 @@ private struct MarkdownWebView: NSViewRepresentable {
                     displayed == pending, displayed?.decorations.contains(where: { $0.id == id }) == true {
                 onSourceDecorationTap?(id)
             } else if message.name == "readingbookSourceFocus", let version = body["revision"] as? NSNumber,
-                      version.intValue == revision, let y = body["y"] as? NSNumber, let h = body["height"] as? NSNumber,
+                      version.intValue == revision, displayed == pending,
+                      let id = body["id"] as? String, id == focusedID,
+                      let y = body["y"] as? NSNumber, let h = body["height"] as? NSNumber,
                       y.doubleValue.isFinite, h.doubleValue.isFinite, y.doubleValue >= 0, h.doubleValue > 0,
                       let webView, y.doubleValue <= Double(webView.bounds.height) {
                 let top = CGFloat(y.doubleValue), length = min(CGFloat(h.doubleValue), webView.bounds.height - top)
                 let localY = webView.isFlipped ? top : webView.bounds.height - top - length
-                _ = webView.scrollToVisible(CGRect(x: 0, y: localY, width: webView.bounds.width, height: length))
+                let reveal = CGRect(x: 0, y: localY, width: webView.bounds.width, height: length)
+                _ = webView.scrollToVisible(reveal.insetBy(dx: 0, dy: -48).intersection(webView.bounds))
             }
             else if message.name == "readingbookSelection", let version = body["revision"] as? NSNumber,
                     version.intValue == revision, let state = displayed, state == pending, state.selectionEnabled,

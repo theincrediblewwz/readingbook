@@ -7,6 +7,9 @@ private struct WorkspaceCanvasBlockedKey: EnvironmentKey {
 private struct WorkspaceCanvasExclusionRectsKey: EnvironmentKey {
     static let defaultValue: [CGRect] = []
 }
+private struct WorkspaceCanvasExclusionsWithoutReadingPanelsKey: EnvironmentKey {
+    static let defaultValue: [CGRect]? = nil
+}
 private struct WorkspaceProgressBoundsKey: EnvironmentKey {
     static let defaultValue = CGRect.zero
 }
@@ -35,6 +38,11 @@ extension EnvironmentValues {
     var workspaceCanvasExclusionRects: [CGRect] {
         get { self[WorkspaceCanvasExclusionRectsKey.self] }
         set { self[WorkspaceCanvasExclusionRectsKey.self] = newValue }
+    }
+
+    var workspaceCanvasExclusionsWithoutReadingPanels: [CGRect]? {
+        get { self[WorkspaceCanvasExclusionsWithoutReadingPanelsKey.self] }
+        set { self[WorkspaceCanvasExclusionsWithoutReadingPanelsKey.self] = newValue }
     }
 
     /// Global bounds of the settled progress control. Transient sentence cards

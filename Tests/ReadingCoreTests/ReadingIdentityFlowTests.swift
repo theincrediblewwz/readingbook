@@ -111,4 +111,30 @@ final class ReadingIdentityFlowTests: XCTestCase {
             XCTAssertTrue(query.returnedObjectDirectory.isEmpty); XCTAssertTrue(query.sourceReferences.isEmpty)
         }
     }
+    func testOperationScopedCursorReadsOnlyTheMissingTailAndNeverAnotherReceipt() async throws {
+        var book = fixture(); book.controlledChanges = .init()
+        let mapping = Dictionary(uniqueKeysWithValues: (0..<44).map { (String(format: "client-%02d", $0), "saved-\($0)") })
+        var current = receipt(book, mapping: mapping); current.operationID = "current"
+        var prior = receipt(book, mapping: ["old": "not-current"]); prior.operationID = "prior"
+        var foreign = receipt(book, mapping: ["foreign": "never-return"]); foreign.originBookID = "another-book"
+        book.controlledChanges?.receipts = [prior, current, foreign]
+        var query = try session(book)
+        query.hostReceipts = [#"{"applied":true,"operationID":"current"}"#, #"{"applied":true,"operationID":"op"}"#]
+        let value = try object(await query.execute(name: "book_schema_get", arguments: ["section": "operations", "operationID": "current", "offset": 42], maximumBytes: 4000))
+        let tail = try XCTUnwrap(value["items"] as? [[String: Any]])
+        XCTAssertEqual(tail.compactMap { $0["clientID"] as? String }, ["client-42", "client-43"])
+        XCTAssertEqual(value["total"] as? Int, 44); XCTAssertTrue(value["nextOffset"] is NSNull)
+        for operation in ["prior", "op", "unknown"] {
+            let hidden = try rows(await query.execute(name: "book_schema_get", arguments: ["section": "operations", "operationID": operation], maximumBytes: 4000))
+            XCTAssertTrue(hidden.isEmpty)
+        }
+        XCTAssertTrue(query.sourceExcerpts.isEmpty); XCTAssertTrue(query.sourceReferences.isEmpty)
+        XCTAssertEqual(try canonical(query.project!), try canonical(book))
+    }
+    func testOperationFilterCannotSilentlyApplyToAnotherDirectory() async throws {
+        var query = try session(fixture())
+        do { _ = try await query.execute(name: "book_schema_get", arguments: ["section": "types", "operationID": "op"], maximumBytes: 4000); XCTFail("Misplaced filter must be explicit") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("operations")) }
+    }
+
 }

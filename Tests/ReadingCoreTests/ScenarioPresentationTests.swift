@@ -100,8 +100,10 @@ func runScenarioPresentationChain(_ fixture: ScenarioPresentationFixture, combin
                 tool_calls: [.init(id: "chain-\(requests)", type: "function", function: .init(name: name, arguments: String(decoding: data, as: UTF8.self)))], reasoning_content: nil), finishReason: "tool_calls", tokenCost: 30)
         }
     let calls = await feed.calls
+    let answer = result.message.content.replacingOccurrences(of: "?answer=" + result.message.id, with: "")
     return ["modelTurns": requests, "inputEnvelopeBytes": inputBytes, "hostActions": calls.map(\.0), "toolCalls": result.diagnostics.toolCalls,
-            "sourceReadIDs": result.diagnostics.sourceReadIDs, "answer": result.message.content]
+            "sourceReadIDs": result.diagnostics.sourceReadIDs, "answer": answer,
+            "linkedEventIDs": result.message.eventNavigation?.eventIDs ?? []]
 }
 
 final class ScenarioPresentationTests: XCTestCase {
@@ -133,8 +135,10 @@ final class ScenarioPresentationTests: XCTestCase {
         XCTAssertEqual(old["hostActions"] as? [String], new["hostActions"] as? [String])
         XCTAssertEqual(new["hostActions"] as? [String], ["component_show", "view_show_event"])
         XCTAssertEqual(old["answer"] as? String, new["answer"] as? String)
+        XCTAssertEqual(old["linkedEventIDs"] as? [String], [f.eventID])
+        XCTAssertEqual(new["linkedEventIDs"] as? [String], [f.eventID])
         XCTAssertTrue((new["inputEnvelopeBytes"] as? Int ?? Int.max) < (old["inputEnvelopeBytes"] as? Int ?? 0))
-        XCTAssertEqual((new["sourceReadIDs"] as? [String])?.count, 0)
+        XCTAssertEqual(Set(new["sourceReadIDs"] as? [String] ?? []), Set(f.project.units.prefix(2).map(\.id)))
     }
     func testWholeBookPresentationKeepsAdmittedAnalyzedNamesAndPlaceReferences() throws {
         let fixture = try ScenarioPresentationFixture(index: 3, moving: false)
@@ -153,7 +157,7 @@ final class ScenarioPresentationTests: XCTestCase {
         XCTAssertThrowsError(try ReadingEventPresentationPlan.resolve(eventID: fixture.eventID, in: book, snapshot: narrow, allowsFullIdentity: true))
         XCTAssertEqual(book.entities[1].name, "Survey station beta")
     }
-    func testCombinedActionWorksWithNonWarNamesAndNeverCreatesOrReadsFacts() async throws {
+    func testCombinedActionWorksWithNonWarNamesAndOnlyProvidesSavedEvidence() async throws {
         for index in 0..<4 {
             let f = try ScenarioPresentationFixture(index: index, moving: index % 2 == 0), feed = ScenarioPresentationFeed(f)
             var s = try session(f, host: feed.access())
@@ -162,8 +166,10 @@ final class ScenarioPresentationTests: XCTestCase {
             let calls = await feed.calls
             XCTAssertEqual(calls.map(\.0), ["component_show", "view_show_event"])
             let opened = try JSONSerialization.jsonObject(with: calls[0].1) as! [String: Any]
-            XCTAssertEqual(Set(opened.keys), ["viewID"])
-            XCTAssertTrue(s.sourceExcerpts.isEmpty); XCTAssertTrue(s.sourceReferences.isEmpty); XCTAssertNil(s.lastComponentReceipt)
+            XCTAssertEqual(Set(opened.keys), ["viewID", "confirmationOnly"])
+            XCTAssertEqual(opened["confirmationOnly"] as? Bool, true)
+            XCTAssertEqual(Set(s.sourceExcerpts.map { $0.0 }), Set(f.project.units.prefix(2).map(\.id)))
+            XCTAssertTrue(s.sourceReferences.isEmpty); XCTAssertNil(s.lastComponentReceipt)
             XCTAssertEqual(s.project?.events, f.project.events); XCTAssertEqual(s.project?.views, f.project.views)
         }
     }
@@ -240,7 +246,7 @@ final class ScenarioPresentationTests: XCTestCase {
             XCTAssertEqual(source.window.from, Double(f.units[0].order)); XCTAssertEqual(source.window.to, Double(f.units[1].order))
         }
     }
-    func testApproximateMonthOnlyAndUnassertedDatesDoNotInventDateBounds() throws {
+    func testApproximateAndUnassertedDatesDoNotInventDateBoundsAndExplicitMonthKeepsItsPrecision() throws {
         let f = try ScenarioPresentationFixture(index: 0, moving: false)
         let source = TemporalExtent(narrativeStart: f.firstOrder, narrativeEnd: f.firstOrder + 1, narrativeDomain: "source-order")
         let expected = try XCTUnwrap(ReadingEventPresentationPlan.sourceWindow(source))
@@ -249,9 +255,12 @@ final class ScenarioPresentationTests: XCTestCase {
         var inferred = precise; inferred.assertion = .inferred
         var monthOnly = precise; monthOnly.start?.day = nil; monthOnly.precision = .month
         var missingEnd = precise; missingEnd.kind = .interval
-        for extent in [uncertain, inferred, monthOnly, missingEnd] {
+        for extent in [uncertain, inferred, missingEnd] {
             XCTAssertEqual(ReadingEventPresentationPlan.presentationWindow(recorded: extent, source: source), expected)
         }
+        let month = try XCTUnwrap(ReadingEventPresentationPlan.presentationWindow(recorded: monthOnly, source: source))
+        XCTAssertEqual(month.axis, "calendar-month:公历")
+        XCTAssertEqual(month.from, month.to)
         let year = TemporalExtent(sourceText: "原记录的年号范围", calendar: "本书年号", start: .init(year: -12), end: .init(year: -10), precision: .year, uncertainty: .exact, kind: .interval, assertion: .explicit)
         let window = try XCTUnwrap(ReadingEventPresentationPlan.presentationWindow(recorded: year, source: source))
         XCTAssertEqual(window.axis, "calendar:本书年号"); XCTAssertEqual(window.from, -12); XCTAssertEqual(window.to, -10)

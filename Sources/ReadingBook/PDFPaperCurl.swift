@@ -112,34 +112,12 @@ import SwiftUI
     private static func raster(_ page: PDFPage, in pageFrame: CGRect, surface: CGRect, material: CGRect, extent: CGRect,
                                scale: CGFloat, paper: ReadingPaperStyle, background: NSColor, noteMarginWidth: CGFloat,
                                note: (image: CGImage, frame: CGRect)?, connections: [PositionNoteConnection] = []) -> CGImage? {
-        guard let raw = page.pageRef,
-              let canvas = CGContext(data: nil, width: Int(extent.width), height: Int(extent.height), bitsPerComponent: 8,
+        guard let canvas = CGContext(data: nil, width: Int(extent.width), height: Int(extent.height), bitsPerComponent: 8,
                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         func local(_ r: CGRect) -> CGRect { CGRect(x: (r.minX - surface.minX) * scale, y: (r.minY - surface.minY) * scale, width: r.width * scale, height: r.height * scale) }
         canvas.setFillColor(background.cgColor); canvas.fill(extent)
         let location = local(pageFrame)
-        var pageSize = page.bounds(for: .cropBox).size
-        if abs(page.rotation) % 180 == 90 { pageSize = CGSize(width: pageSize.height, height: pageSize.width) }
-        guard pageSize.width > 0, pageSize.height > 0 else { return nil }
-        canvas.saveGState(); canvas.clip(to: location); canvas.setFillColor(NSColor.white.cgColor); canvas.fill(location)
-        // Normalize crop/rotation at the page's own size, then explicitly use
-        // PDFKit's current viewport scale. The drawing transform alone can
-        // retain unit scale for an enlarged rectangle and shrink visible glyphs
-        // during the turn, even though its page frame is the right size.
-        canvas.translateBy(x: location.minX, y: location.minY)
-        canvas.scaleBy(x: location.width / pageSize.width, y: location.height / pageSize.height)
-        canvas.concatenate(raw.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: pageSize), rotate: 0, preserveAspectRatio: true))
-        canvas.drawPDFPage(raw)
-        canvas.restoreGState()
-        // PDFAnnotation.draw already accounts for its page's crop origin and
-        // rotation. Applying the raw PDF transform again would move it twice.
-        if !page.annotations.isEmpty {
-            canvas.saveGState(); canvas.clip(to: location)
-            canvas.translateBy(x: location.minX, y: location.minY)
-            canvas.scaleBy(x: location.width / pageSize.width, y: location.height / pageSize.height)
-            for annotation in page.annotations where annotation.shouldDisplay { annotation.draw(with: .cropBox, in: canvas) }
-            canvas.restoreGState()
-        }
+        guard paintPrintedPage(page, in: location, canvas: canvas) else { return nil }
         var sheet = pageFrame
         sheet.size.width += noteMarginWidth
         if let texture = ReadingPaperAssets.image(paper)?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
@@ -167,6 +145,34 @@ import SwiftUI
         if let note { canvas.draw(note.image, in: local(note.frame)) }
         PDFBookEdges.paint(pageFrame: local(sheet), paper: paper, unitScale: scale, in: canvas)
         return canvas.makeImage()
+    }
+
+    static func paintPrintedPage(_ page: PDFPage, in location: CGRect, canvas: CGContext) -> Bool {
+        guard let raw = page.pageRef else { return false }
+        var pageSize = page.readingSourceBounds(for: .cropBox).size
+        if abs(page.rotation) % 180 == 90 { pageSize = CGSize(width: pageSize.height, height: pageSize.width) }
+        guard pageSize.width > 0, pageSize.height > 0 else { return false }
+        canvas.saveGState(); canvas.clip(to: location); canvas.setFillColor(NSColor.white.cgColor); canvas.fill(location)
+        // Normalize crop/rotation at the page's own size, then explicitly use
+        // PDFKit's current viewport scale. The drawing transform alone can
+        // retain unit scale for an enlarged rectangle and shrink visible glyphs
+        // during the turn, even though its page frame is the right size.
+        canvas.translateBy(x: location.minX, y: location.minY)
+        canvas.scaleBy(x: location.width / pageSize.width, y: location.height / pageSize.height)
+        canvas.concatenate(raw.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: pageSize),
+                                                   rotate: Int32(page.rotation) - raw.rotationAngle, preserveAspectRatio: true))
+        canvas.drawPDFPage(raw)
+        canvas.restoreGState()
+        // PDFAnnotation.draw already accounts for its page's crop origin and
+        // rotation. Applying the raw PDF transform again would move it twice.
+        if !page.annotations.isEmpty {
+            canvas.saveGState(); canvas.clip(to: location)
+            canvas.translateBy(x: location.minX, y: location.minY)
+            canvas.scaleBy(x: location.width / pageSize.width, y: location.height / pageSize.height)
+            for annotation in page.annotations where annotation.shouldDisplay { annotation.draw(with: .cropBox, in: canvas) }
+            canvas.restoreGState()
+        }
+        return true
     }
     required init(coder: NSCoder) { fatalError("Paper curl views are created programmatically") }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

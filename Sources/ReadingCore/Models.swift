@@ -20,6 +20,39 @@ public struct SourceUnit: Codable, Identifiable, Hashable, Sendable {
         self.lineStart = lineStart; self.lineEnd = lineEnd; self.text = text; self.warning = warning
     }
     public var locator: String { page.map { "第 \($0) 页 · 行 \(lineStart)–\(lineEnd)" } ?? "\(chapter) · 行 \(lineStart)–\(lineEnd)" }
+
+    public var sourceLines: ClosedRange<Int>? { lineStart > 0 && lineEnd >= lineStart ? lineStart...lineEnd : nil }
+
+    public static func lineLabel(_ lines: ClosedRange<Int>) -> String {
+        let numbers = lines.lowerBound == lines.upperBound ? String(lines.lowerBound) : "\(lines.lowerBound)–\(lines.upperBound)"
+        return "第 \(numbers) 行"
+    }
+
+    func lines(containing location: NSRange) -> ClosedRange<Int>? {
+        guard let sourceLines, location.location >= 0, location.length > 0, location.location <= text.utf16.count,
+              location.length <= text.utf16.count - location.location, let range = Range(location, in: text) else { return nil }
+        // The importer counts physical lines. Other Unicode separators can be
+        // embedded in a line and do not advance its source position.
+        func newline(_ character: Character) -> Bool { character == "\n" || character == "\r\n" || character == "\r" }
+        guard let first = text[range].firstIndex(where: { !newline($0) }),
+              let last = text[range].lastIndex(where: { !newline($0) }) else { return nil }
+        let leading = text[..<first].count(where: newline)
+        let continued = text[first..<last].count(where: newline)
+        let available = sourceLines.upperBound - sourceLines.lowerBound
+        guard leading <= available, continued <= available - leading else { return nil }
+        return (lineStart + leading)...(lineStart + leading + continued)
+    }
+
+    public func locator(for anchor: SourceAnchor) -> String {
+        guard anchor.unitID == id, let location = anchor.utf16Location, let length = anchor.utf16Length,
+              let lines = lines(containing: NSRange(location: location, length: length)) else { return locator }
+        return locator(for: lines)
+    }
+
+    func locator(for lines: ClosedRange<Int>) -> String {
+        let position = page.map { "第 \($0) 页" } ?? chapter
+        return position + " · 行 " + (lines.lowerBound == lines.upperBound ? String(lines.lowerBound) : "\(lines.lowerBound)–\(lines.upperBound)")
+    }
 }
 
 public enum UnitStatus: String, Codable, Sendable { case pending, completed, failed, needsReview }
@@ -209,6 +242,25 @@ public struct ChatMessage: Codable, Identifiable, Sendable {
     public var conversationMode: ReadingConversationMode? = nil
     public var answerStyle: ReadingAnswerStyle? = nil
     public var readingContext: ReadingChatContext? = nil
+    public var eventNavigation: ReadingAnswerEventNavigation? = nil
+    public var relationNavigation: ReadingAnswerRelationNavigation? = nil
+    public var routeNavigation: ReadingAnswerRouteNavigation? = nil
+    public var pendingWorkbench: ReadingAnswerWorkbenchNavigation? = nil
+    public var pendingWorkbenchReview: ReadingWorkbenchReviewCheckpoint? = nil
+    private var legacyLayoutContinuation: ReadingLayoutContinuation? = nil
+    private var layoutContinuation: ReadingLayoutContinuation? = nil
+    public var pendingLayoutContinuation: ReadingLayoutContinuation? {
+        get { layoutContinuation ?? legacyLayoutContinuation }
+        set {
+            layoutContinuation = newValue?.supportsRebase == true ? newValue : nil
+            legacyLayoutContinuation = layoutContinuation == nil ? newValue : nil
+        }
+    }
+    private enum CodingKeys: String, CodingKey {
+        case id, role, content, evidence, createdAt, conversationMode, answerStyle, readingContext
+        case eventNavigation, relationNavigation, routeNavigation, pendingWorkbench, pendingWorkbenchReview, layoutContinuation
+        case legacyLayoutContinuation = "pendingLayoutContinuation"
+    }
     public init(id: String = UUID().uuidString, role: String, content: String, evidence: [Evidence] = []) { self.id = id; self.role = role; self.content = content; self.evidence = evidence; self.createdAt = Date() }
 }
 public struct ToolAudit: Codable, Identifiable, Sendable {
@@ -229,6 +281,9 @@ public struct PluginManifest: Codable, Identifiable, Sendable {
     public var types: [EntityType]
     public var methods: [ReadingMethod]
     public var views: [ViewDefinition]
+    /// Present on portable workbench files, resolved against the receiving book before installation.
+    public var workbenchTypes: [WorkbenchPackType]? = nil
+    public var isDisplayOnly: Bool { types.isEmpty && methods.isEmpty && !views.isEmpty }
     public init(id: String, name: String, version: Int = 1, description: String, types: [EntityType] = [], methods: [ReadingMethod] = [], views: [ViewDefinition] = []) {
         self.id = id; self.name = name; self.version = version; self.description = description; self.types = types; self.methods = methods; self.views = views
     }

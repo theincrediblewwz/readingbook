@@ -30,11 +30,12 @@ import ReadingCore
     }
     func resetAll() { var next = preferences; next.resetAll(); save(next) }
 
-    func font(for context: ReadingTextContext, weight: Font.Weight = .regular) -> Font {
+    func font(for context: ReadingTextContext, weight: Font.Weight = .regular, scale: Double = 1) -> Font {
         let style = style(for: context)
-        if style.family == "system" || style.family == "sans" { return .system(size: style.pointSize, weight: weight) }
-        if style.family == "monospaced" { return .system(size: style.pointSize, weight: weight, design: .monospaced) }
-        return .custom(nsFont(for: context).fontName, size: style.pointSize).weight(weight)
+        let size = style.pointSize * scale
+        if style.family == "system" || style.family == "sans" { return .system(size: size, weight: weight) }
+        if style.family == "monospaced" { return .system(size: size, weight: weight, design: .monospaced) }
+        return .custom(nsFont(for: context).fontName, size: size).weight(weight)
     }
 
     func nsFont(for context: ReadingTextContext) -> NSFont {

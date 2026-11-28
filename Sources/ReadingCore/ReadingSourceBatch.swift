@@ -11,9 +11,8 @@ extension ReadingQuerySession {
         }
         var remainingCharacters = try number(arguments, "length", fallback: 12000, maximum: 12000)
         guard remainingCharacters > 0 else { throw invalid("length须为1至12000的总字符上限。") }
-        let index = Dictionary(snapshot.sources.map { ($0.unitID, $0) }, uniquingKeysWith: { first, _ in first })
         let sources = try ids.map { id in
-            guard let value = index[id] else { throw invalid("批量原文含不在本次冻结范围内的ID；整次未读取。") }
+            guard let value = snapshot.sourceSlice(id: id) else { throw invalid("批量原文含不在本次冻结范围内的ID；整次未读取。") }
             return value
         }
         var items = [[String: Any]](), fragments = [(String, String)](), consumed = 0, truncated = false

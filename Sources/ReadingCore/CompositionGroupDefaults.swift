@@ -1,7 +1,7 @@
 import Foundation
 
 /// Presence matters only while decoding, not in the persisted model.
-struct CompositionGroupDeclaration: Decodable {
+struct CompositionGroupDeclaration: Decodable, Sendable {
     var selectionGroup: String?
     var timeGroup: String?
 }
@@ -18,6 +18,7 @@ extension CompositionDefinition {
         for index in parts.indices {
             let partIndex = sources.count + index
             var ids = [parts[index].sourceID]
+            if parts[index].primitive == .timeline { ids += (parts[index].timelineTracks ?? []).map(\.sourceID) }
             if parts[index].primitive == .map, let routeID = parts[index].routeSourceID,
                let routeIndex = sourceIndices[routeID], sources[routeIndex].collection == .relations { ids.append(routeID) }
             for id in ids {
@@ -26,8 +27,19 @@ extension CompositionDefinition {
             }
         }
         let declarations = sourceGroups + partGroups
+        // A single direct floating timeline is the usual companion to a
+        // full-canvas map, even when their event and route sources differ.
+        let canvasPair: Set<Int>
+        let timelines = parts.indices.filter { parts[$0].primitive == .timeline }
+        if let map = canvasMapPart, parts.filter({ $0.primitive == .map }).count == 1,
+           timelines.count == 1, let timeline = timelines.first, let mapIndex = parts.firstIndex(where: { $0.id == map.id }),
+           let root = layout.first(where: { $0.id == rootID }),
+           layout.contains(where: { $0.kind == .part && $0.partID == parts[timeline].id && root.children.dropFirst().contains($0.id) }) {
+            canvasPair = [sources.count + mapIndex, sources.count + timeline]
+        } else { canvasPair = [] }
         func defaults(_ key: KeyPath<CompositionGroupDeclaration, String?>) -> [Int: String] {
             var visited = Set<Int>(), result = [Int: String]()
+            var canvasComponents: [(indices: [Int], names: Set<String>)] = []
             for start in 0..<count where !visited.contains(start) {
                 var queue = [start], component = [Int](), names = Set<String>()
                 visited.insert(start)
@@ -36,10 +48,18 @@ extension CompositionDefinition {
                     if let name = declarations[next][keyPath: key] { names.insert(name) }
                     for neighbor in neighbors[next] where visited.insert(neighbor).inserted { queue.append(neighbor) }
                 }
+                if component.contains(where: canvasPair.contains) { canvasComponents.append((component, names)) }
                 // Conflicting explicit names are left to validation. Completing
                 // one uniquely determined value is not a guess about the layout.
                 guard names.count == 1, let name = names.first else { continue }
                 for index in component where declarations[index][keyPath: key] == nil { result[index] = name }
+            }
+            // Complete an unnamed side from its uniquely named companion.
+            // Explicit different groups (including "main") stay independent.
+            if canvasComponents.count == 2,
+               let unnamed = canvasComponents.first(where: { $0.names.isEmpty }),
+               let named = canvasComponents.first(where: { $0.names.count == 1 }), let name = named.names.first {
+                for index in unnamed.indices { result[index] = name }
             }
             return result
         }

@@ -1,0 +1,37 @@
+{
+  "id": "example-source-comparison",
+  "name": "条目与原文核对",
+  "version": 1,
+  "description": "按原文顺序浏览本书已有阅读条目，选一项看它的原文依据。",
+  "types": [],
+  "methods": [],
+  "views": [
+    {
+      "id": "source-comparison",
+      "title": "条目与原文核对",
+      "kind": "knowledge",
+      "rendererID": "reading.composition",
+      "composition": {
+        "version": 1,
+        "sources": [
+          { "id": "records", "collection": "objects", "scope": "book", "sort": "sourceOrder", "limit": 100 },
+          { "id": "selected-record", "collection": "objects", "scope": "current", "relation": "selected", "limit": 1 },
+          { "id": "selected-sources", "collection": "evidence", "scope": "book", "relation": "selected", "limit": 12 }
+        ],
+        "parts": [
+          { "id": "records", "primitive": "object.list", "sourceID": "records", "title": "阅读条目" },
+          { "id": "selected-record", "primitive": "object.detail", "sourceID": "selected-record", "title": "条目详情" },
+          { "id": "selected-sources", "primitive": "source.excerpt", "sourceID": "selected-sources", "title": "原文依据" }
+        ],
+        "layout": [
+          { "id": "records-card", "kind": "part", "partID": "records", "fraction": 0.42 },
+          { "id": "detail-card", "kind": "part", "partID": "selected-record" },
+          { "id": "sources-card", "kind": "part", "partID": "selected-sources" },
+          { "id": "right", "kind": "column", "children": ["detail-card", "sources-card"], "fraction": 0.58 },
+          { "id": "root", "kind": "row", "children": ["records-card", "right"] }
+        ],
+        "rootID": "root"
+      }
+    }
+  ]
+}

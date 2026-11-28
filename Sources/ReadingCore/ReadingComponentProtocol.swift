@@ -11,6 +11,8 @@ enum ReadingComponentProtocol {
         let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
         let starts = ["<｜DSML｜", "<｜｜DSML｜｜", "<|DSML|", "<||DSML||", "<tool_call>", "<tool_calls>"]
         if starts.contains(where: text.hasPrefix) { return true }
+        if text.contains("<tool_call>"), text.contains("</tool_call>") || text.contains("<function=") { return true }
+        if text.contains("<tool_calls>"), text.contains("</tool_calls>") || text.contains("<function=") { return true }
         let ends = ["</｜DSML｜ calls>", "</｜DSML｜tool_calls>", "</｜｜DSML｜｜ calls>", "</｜｜DSML｜｜tool_calls>", "</|DSML| calls>", "</||DSML|| calls>"]
         return starts.prefix(4).contains(where: text.contains) && ends.contains(where: text.hasSuffix)
     }

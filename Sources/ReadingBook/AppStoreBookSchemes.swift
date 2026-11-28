@@ -36,7 +36,12 @@ import ReadingCore
         }
     }
     func revertBookScheme() {
-        mutateBookScheme("最近一次方案更新已撤销；用户 Markdown、知识对象和阅读记录保留。") { try BookSchemeRuntime.revertLatest(in: &$0) }
+        let priorViews = Set(book?.views.map(\.id) ?? [])
+        mutateBookScheme("最近一次方案更新已撤销；用户 Markdown、知识对象和阅读记录保留。", onSaved: {
+            if priorViews.contains(self.route), !self.enabledViews.contains(where: { $0.id == self.route }) {
+                self.commitWorkspaceRoute("reader", preservingAuxiliary: true)
+            }
+        }) { try BookSchemeRuntime.revertLatest(in: &$0) }
     }
     func saveBookSchemeTemplate(name: String, onSaved: (() -> Void)? = nil) {
         mutateBookScheme("已保存当前生效方案模板，可预览复用或导出。", onSaved: onSaved) { _ = try BookSchemeRuntime.saveTemplate(name: name, in: &$0) }
@@ -49,26 +54,55 @@ import ReadingCore
     }
 
     func previewImportPlugin(onError: ((String) -> Void)? = nil) {
-        guard var current = book, !isBusy else { return }
+        guard let current = book, !isBusy else { return }
+        let root = libraryRootURL
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]
         panel.message = "选择声明式插件 manifest.json；同 ID 新版本会先显示升级预览。"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard root == libraryRootURL, bookID == current.id, book?.sourceHash == current.sourceHash else {
+            let message = "书籍已切换，请重新导入。"
+            if let onError { onError(message) } else { errorMessage = message }
+            return
+        }
+        previewPluginDeclaration(at: url, onError: onError)
+    }
+
+    func previewPluginDeclaration(at url: URL, onError: ((String) -> Void)? = nil) {
+        guard let book, !isBusy, !isSavingDocument else { return }
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             guard ((attributes[.size] as? NSNumber)?.intValue ?? Int.max) <= 1_000_000 else { throw ReadingError.invalid("声明包超过 1 MB。") }
             let manifest = try JSONDecoder().decode(PluginManifest.self, from: Data(contentsOf: url))
-            try BookSchemeRuntime.stagePlugin(manifest, in: &current)
-            guard bookID == current.id else { throw ReadingError.invalid("书籍已切换，请重新导入。") }
-            isBusy = true; isCommittingLocalWrite = true
-            Task {
-                defer { isBusy = false; isCommittingLocalWrite = false }
-                do {
-                    publish(try await repository.save(current))
-                    isBusy = false; openBookScheme(); showingPlugins = false
-                    activity = "\(manifest.name) 的声明方案待确认，尚未安装或升级。"
-                } catch { if let onError { onError(error.localizedDescription) } else { errorMessage = error.localizedDescription } }
-            }
+            guard book.bookSchemes?.pending == nil else { throw ReadingError.invalid("请先处理当前待确认方案。") }
+            let bindings = try WorkbenchPack.bindings(for: manifest, in: book)
+            let suggestions = bindings.compactMap(\.suggestedID)
+            if suggestions.count < bindings.count || Set(suggestions).count < suggestions.count {
+                workbenchPackRequest = WorkbenchPackRequest(owner: .init(store: self),
+                    action: .bind(manifest, bindings, book.title))
+            } else { stagePluginPreview(manifest, onError: onError) }
         } catch { if let onError { onError(error.localizedDescription) } else { errorMessage = error.localizedDescription } }
+    }
+
+    func confirmWorkbenchBindings(_ request: WorkbenchPackRequest, bindings: [String: String], onError: @escaping (String) -> Void) {
+        guard workbenchPackRequest?.id == request.id, request.owner.matches(self), case .bind(let pack, _, _) = request.action else { return }
+        stagePluginPreview(pack, bindings: bindings, requestID: request.id, onError: onError)
+    }
+
+    private func stagePluginPreview(_ manifest: PluginManifest, bindings: [String: String] = [:], requestID: UUID? = nil,
+                                    onError: ((String) -> Void)? = nil) {
+        mutateBookScheme("\(manifest.name) 的声明方案待确认，尚未安装或升级。", onSaved: {
+            if self.workbenchPackRequest?.id == requestID { self.workbenchPackRequest = nil }
+            self.openBookScheme(); self.showingPlugins = false
+        }, onError: onError) { try BookSchemeRuntime.stagePlugin(manifest, in: &$0, typeBindings: bindings) }
+    }
+
+    func uninstallDisplayPlugin(_ plugin: PluginManifest, onError: ((String) -> Void)? = nil) {
+        let viewIDs = Set(plugin.views.map(\.id))
+        mutateBookScheme("已卸载\(plugin.name)。原文、笔记和整理成果已保留。", onSaved: {
+            if viewIDs.contains(self.route), !self.enabledViews.contains(where: { $0.id == self.route }) {
+                self.commitWorkspaceRoute("reader", preservingAuxiliary: true)
+            }
+        }, onError: onError) { try PluginEngine.uninstallDisplayPlugin(plugin.id, in: &$0) }
     }
 
     func exportBookSchemeTemplate(_ template: BookSchemeTemplate) {
@@ -92,8 +126,16 @@ import ReadingCore
         } catch { errorMessage = error.localizedDescription }
     }
 
-    private func mutateBookScheme(_ message: String, onSaved: (() -> Void)? = nil, change: (inout BookProject) throws -> Void) {
+    private func mutateBookScheme(_ message: String, onSaved: (() -> Void)? = nil, onError: ((String) -> Void)? = nil,
+                                  change: (inout BookProject) throws -> Void) {
         guard var current = book, !isBusy, !isSavingDocument else { return }
+        func fail(_ error: Error) {
+            let message: String
+            if let form = error as? ReadingCompositionError, !form.issues.isEmpty {
+                message = form.issues.map { "\($0.path)\n\($0.reason)" }.joined(separator: "\n\n")
+            } else { message = error.localizedDescription }
+            if let onError { onError(message) } else { errorMessage = message }
+        }
         let owner = repository, root = libraryRootURL, sourceHash = current.sourceHash, writeID = UUID()
         do {
             try change(&current); bookSchemeWriteID = writeID; isBusy = true; isCommittingLocalWrite = true
@@ -113,8 +155,8 @@ import ReadingCore
                     let saved = try await owner.save(current)
                     guard ownsPresentation() else { return }
                     publish(saved); activity = message; onSaved?()
-                } catch { if ownsPresentation() { errorMessage = error.localizedDescription } }
+                } catch { if ownsPresentation() { fail(error) } }
             }
-        } catch { errorMessage = error.localizedDescription }
+        } catch { fail(error) }
     }
 }

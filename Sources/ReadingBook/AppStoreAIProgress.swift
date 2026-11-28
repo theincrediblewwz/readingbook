@@ -18,9 +18,11 @@ fileprivate final class AIProgressMailbox: Equatable, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !closed else { return false }
         if let last = events.last, last.requestID == value.requestID,
-           [AIProgressPhase.receiving, .reasoning, .answering, .receivingTools].contains(last.phase),
+           last.phase == value.phase,
            [AIProgressPhase.receiving, .reasoning, .answering, .receivingTools].contains(value.phase) {
-            events[events.count - 1] = value
+            var latest = value
+            latest.monotonicTime = last.monotonicTime
+            events[events.count - 1] = latest
         } else { events.append(value) }
         guard !scheduled else { return false }
         scheduled = true; return true
@@ -34,7 +36,7 @@ fileprivate final class AIProgressMailbox: Equatable, @unchecked Sendable {
 }
 
 struct AIProgressPresentationState: Equatable {
-    enum Status: Equatable { case idle, running, completed, paused, failed }
+    enum Status: Equatable { case idle, running, completed, layoutSavePending, reviewPending, paused, failed }
     struct ToolStep: Identifiable, Equatable {
         let id = UUID()
         var title: String
@@ -56,7 +58,11 @@ struct AIProgressPresentationState: Equatable {
         var bytes = 0
         var trace: AIRequestTrace?
         var response: AIResponseTrace?
+        var interruption: String?
         var traceExpired = false
+        var purpose: AITaskRequestPurpose?
+        var reusedDates: [AICalendarDateReuse] = []
+        var calendarReviewItems: [AICalendarReviewItem] = []
     }
     var requests: [Request] = []
     var runID: UUID?
@@ -68,16 +74,26 @@ struct AIProgressPresentationState: Equatable {
     var startedAt: Date?
     var finishedAt: Date?
     var status: Status = .idle
+    var timing: AITaskTiming?
+    var backgroundWorkbench: BackgroundWorkbenchResult?
+    var workbenchReply: ReadingWorkbenchReply?
+    var workbenchReplyQuestionID: String?
+    var workbenchReplySettings: ProviderSettings?
+    var workbenchMilestones = BackgroundWorkbenchMilestones()
+    var isBackgroundOrganization = false
     var phase: AIProgressPhase = .preparing
     var requestNumber = 0
     var toolName: String?
     var toolIndex: Int?
     var toolTotal: Int?
     var toolSteps: [ToolStep] = []
+    var layoutSaveItems: [AILayoutSaveItem] = []
+    var layoutContinuationAnswerID: String?
     var completedTools = 0
     var failedTools = 0
     var failureMessage = ""
     private var activeRequestID: UUID?
+    private var pendingToolStepID: UUID?
     private var priorReasoning = 0
     private var priorAnswer = 0
     private var priorBytes = 0
@@ -88,35 +104,71 @@ struct AIProgressPresentationState: Equatable {
     var answerCharacters: Int { priorAnswer + requests.reduce(0) { $0 + $1.output } }
     var receivedBytes: Int { priorBytes + requests.reduce(0) { $0 + $1.bytes } }
     var isRunning: Bool { status == .running }
+    var hasPendingLayoutSave: Bool { layoutSaveItems.contains { !$0.isResolved } }
+    var restoredLayoutSave: Bool { status == .layoutSavePending && layoutContinuationAnswerID != nil && requests.isEmpty }
     var hasActivity: Bool { startedAt != nil }
     var phaseTitle: String {
         switch status {
         case .idle: return "尚未开始"
         case .completed: return "本次任务已完成"
+        case .layoutSavePending:
+            return layoutSaveItems.allSatisfy { $0.isResolved || $0.conflict != nil } ? "工作台布局待确认" : "工作台布局待保存"
+        case .reviewPending: return "工作台成果已保留，答复待复核"
         case .paused: return "本次任务已停止，已保存结果保留"
         case .failed: return "本次任务未完成，已保存结果保留"
         case .running: break
         }
         switch phase {
         case .preparing: return "准备本次内容"
+        case .waitingForSlot: return "等待请求排队"
         case .waitingForResponse: return "等待模型响应"
         case .receiving: return "已连接，等待模型输出"
         case .reasoning: return "模型正在思考"
         case .answering: return "正在接收模型输出"
         case .receivingTools: return "接收组件操作"
         case .requestCompleted: return "校验模型结果"
-        case .performingTool: return Self.toolTitle(toolName)
+        case .performingTool: return displayedToolTitle(toolName)
         case .toolCompleted:
             if toolSteps.last?.requiresReview == true { return "修改方案已准备，未自动应用" }
             return failedTools > 0 && toolSteps.last?.succeeded == false ? "操作未通过，等待修正" : "操作结果已返回"
         case .saving: return "保存已校验的结果"
+        case .presenting: return "更新界面"
+        case .awaitingReader: return "等待审阅提案"
         }
     }
     mutating func apply(_ event: AIProgressEvent) {
         guard isRunning else { return }
+        if let items = event.layoutSaveItems { layoutSaveItems = items; return }
+        if !event.reusedDates.isEmpty {
+            let writer = toolSteps.last(where: { $0.id == pendingToolStepID })?.requestID ?? activeRequestID
+            if let index = requests.firstIndex(where: { $0.id == (event.requestID ?? writer) }) {
+                var seen = Set(requests[index].reusedDates)
+                let room = max(0, 64 - requests[index].reusedDates.count)
+                requests[index].reusedDates += event.reusedDates.filter { seen.insert($0).inserted }.prefix(room)
+            }
+            return
+        }
+        if !event.calendarReviewItems.isEmpty {
+            if let id = event.requestID, let index = requests.firstIndex(where: { $0.id == id && $0.purpose == .review }) {
+                requests[index].calendarReviewItems = event.calendarReviewItems
+            }
+            return
+        }
+        if let calendarReview = event.calendarReview {
+            if isBackgroundOrganization { workbenchMilestones.updateDateReview(calendarReview, at: event.monotonicTime) }
+            return
+        }
+        if let reply = event.workbenchReply {
+            if isBackgroundOrganization { workbenchReply = reply }
+            return
+        }
+        timing?.receive(event)
+        if event.citationCheckSeconds != nil { return }
         if event.phase == .waitingForResponse, let id = event.requestID, !requests.contains(where: { $0.id == id }) {
             activeRequestID = id
-            requests.append(Request(id: id, number: event.requestNumber ?? requests.count + 1, trace: event.requestTrace))
+            let actualDate = eventDate(event)
+            requests.append(Request(id: id, number: event.requestNumber ?? requests.count + 1, startedAt: actualDate,
+                                    trace: event.requestTrace, purpose: event.requestPurpose))
             if requests.count > 300 {
                 let removed = requests.removeFirst(); priorReasoning += removed.reasoning; priorAnswer += removed.output; priorBytes += removed.bytes
             }
@@ -130,23 +182,56 @@ struct AIProgressPresentationState: Equatable {
             if let count = event.reasoningCharacters { requests[index].reasoning = max(requests[index].reasoning, count) }
             if let count = event.answerCharacters { requests[index].output = max(requests[index].output, count) }
             if let count = event.receivedBytes { requests[index].bytes = max(requests[index].bytes, count) }
-            if event.phase == .requestCompleted { requests[index].finishedAt = Date() }
+            if event.phase == .requestCompleted { requests[index].finishedAt = max(requests[index].startedAt, eventDate(event)) }
             if let response = event.responseTrace { requests[index].response = response }
+            if let interruption = event.requestInterruption { requests[index].interruption = interruption }
         }
         if event.phase == .performingTool {
             toolName = event.toolName; toolIndex = event.toolIndex; toolTotal = event.toolTotal
-            toolSteps.append(ToolStep(title: Self.toolTitle(event.toolName), succeeded: nil, requestNumber: number, requestID: requestID))
+            let step = ToolStep(title: displayedToolTitle(event.toolName), succeeded: nil, requestNumber: number, requestID: requestID)
+            toolSteps.append(step)
+            pendingToolStepID = step.id
             if toolSteps.count > 300 { toolSteps.removeFirst(toolSteps.count - 300) }
         } else if event.phase == .toolCompleted {
             let requiresReview = event.toolStatus == "needs_confirmation"
-            if let index = toolSteps.lastIndex(where: { ($0.requestID == requestID && $0.requestNumber == number) && $0.title == Self.toolTitle(event.toolName) && $0.succeeded == nil && (!$0.requiresReview || !requiresReview) }) {
+            let title = displayedToolTitle(event.toolName)
+            // An independent model review can finish while the originating
+            // tool is still running. Keep that tool under its original request.
+            let usesPendingStep = event.requestID == nil && event.requestNumber == nil
+            if let index = toolSteps.lastIndex(where: { step in
+                let matches = usesPendingStep ? step.id == pendingToolStepID : step.requestID == requestID && step.requestNumber == number
+                return matches && step.title == title && step.succeeded == nil && (!step.requiresReview || !requiresReview)
+            }) {
                 toolSteps[index].requiresReview = requiresReview; toolSteps[index].summary = event.toolSummary ?? ""
                 toolSteps[index].trace = event.toolTrace
-                if !requiresReview { toolSteps[index].succeeded = event.toolSucceeded == true }
+                if let result = event.toolTrace?.result.text,
+                   let receipt = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any] {
+                    if event.toolName == "component_show", receipt["layoutSaved"] as? Bool == true,
+                       receipt["opened"] as? Bool == false, receipt["openStatus"] as? String == "not_requested",
+                       receipt["presentationDeferred"] as? Bool != true {
+                        toolSteps[index].title = "保存工作台布局"
+                        toolSteps[index].summary = "已写入原工作台，阅读位置保留。"
+                    } else if toolSteps[index].summary.isEmpty, let message = (receipt["message"] ?? receipt["error"]) as? String {
+                        toolSteps[index].summary = String(message.prefix(240))
+                    }
+                }
+                if !requiresReview {
+                    toolSteps[index].succeeded = event.toolSucceeded == true
+                    if toolSteps[index].id == pendingToolStepID {
+                        activeRequestID = toolSteps[index].requestID ?? activeRequestID
+                        pendingToolStepID = nil
+                    }
+                }
             }
             if !requiresReview { if event.toolSucceeded == true { completedTools += 1 } else { failedTools += 1 } }
         }
         if event.requestTrace != nil || event.responseTrace != nil || event.toolTrace != nil { trimTraceText() }
+    }
+    private func eventDate(_ event: AIProgressEvent) -> Date {
+        Date().addingTimeInterval(min(0, event.monotonicTime - ProcessInfo.processInfo.systemUptime))
+    }
+    private func displayedToolTitle(_ name: String?) -> String {
+        isBackgroundOrganization && name == "component_show" ? "组装工作台" : Self.toolTitle(name)
     }
     /// Keep detail text separate from durable books and bounded to 2 MiB per
     /// lane. Eviction removes text, never the request counts or success status.
@@ -168,7 +253,9 @@ struct AIProgressPresentationState: Equatable {
         case "source_search": return "查找相关原文"
         case "components_list": return "选择合适的展示方式"
         case "component_show": return "打开阅读组件"
+        case "workbench_start": return "保存主线并组装工作台"
         case "source_read": return "阅读原文片段"
+        case "workspace_content_read": return "查看当前工作台内容"
         case "source_locate": return "查询原文位置"
         case "capabilities_list": return "查看可用功能与参数"
         case "book_schema_get": return "查看本书数据类型"
@@ -210,14 +297,16 @@ struct AIProgressPresentationState: Equatable {
     @Published var value = AIProgressPresentationState()
 }
 
-fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
+final class AIWorkerProgressRelay: @unchecked Sendable {
     private let lock = NSLock()
     private var current: UUID?
     func tag(_ event: AIProgressEvent) -> AIProgressEvent {
         lock.lock(); defer { lock.unlock() }
         var value = event
         if value.phase == .waitingForResponse { current = value.requestID }
-        if value.requestID == nil { value.requestID = current }
+        // Tool ownership belongs to the reply that requested the operation.
+        // An intervening review becomes the current transport request only.
+        if value.requestID == nil, value.phase != .performingTool, value.phase != .toolCompleted { value.requestID = current }
         return value
     }
 }
@@ -236,11 +325,14 @@ fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
         return await prepareProgress(title: title, destination: .general, ocr: ocr, worker: backgroundReading ? readingReader : reader, requestRun: run,
             sourceBookID: sourceBookID, sourceRoot: sourceRoot, owner: owner)
     }
-    @discardableResult func beginQueryProgress(title: String, settings frozenSettings: ProviderSettings? = nil) async -> UUID {
+    @discardableResult func beginQueryProgress(title: String, settings frozenSettings: ProviderSettings? = nil,
+                                               startedAt: Date = Date(), monotonicStart: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                               backgroundOrganization: Bool = false, continuingReply: Bool = false) async -> UUID {
         let sourceBookID = bookID, sourceRoot = libraryRootURL, owner = repository
         let run = try? await sharedAIRequests.beginManagedRun(settings: frozenSettings ?? settings, maximumConcurrency: aiConcurrencyLimit, independentBudget: true)
         return await prepareProgress(title: title, destination: .query, ocr: false, worker: queryReader, requestRun: run,
-            sourceBookID: sourceBookID, sourceRoot: sourceRoot, owner: owner)
+            sourceBookID: sourceBookID, sourceRoot: sourceRoot, owner: owner, startedAt: startedAt,
+            monotonicStart: monotonicStart, backgroundOrganization: backgroundOrganization, continuingReply: continuingReply)
     }
     @discardableResult func beginCompanionProgress(title: String, settings frozenSettings: ProviderSettings? = nil) async -> UUID {
         let sourceBookID = bookID, sourceRoot = libraryRootURL, owner = repository
@@ -269,7 +361,9 @@ fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
     }
     private enum ProgressDestination: Equatable { case general, query, companion, summary }
     private func prepareProgress(title: String, destination: ProgressDestination, ocr: Bool, worker: AIReader, requestRun: AIRequestRun?,
-                                 sourceBookID: String?, sourceRoot: URL, owner: LibraryRepository) async -> UUID {
+                                 sourceBookID: String?, sourceRoot: URL, owner: LibraryRepository,
+                                 startedAt: Date = Date(), monotonicStart: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                 backgroundOrganization: Bool = false, continuingReply: Bool = false) async -> UUID {
         let runID = UUID()
         let old = destination == .query ? queryProgressState.value : destination == .companion ? companionProgress : destination == .summary ? summaryProgressState.value : aiProgress
         _ = old.mailbox?.take(close: true)
@@ -278,9 +372,21 @@ fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
         }
         var value = AIProgressPresentationState()
         value.mailbox = mailbox; value.runID = runID; value.bookID = sourceBookID; value.libraryRoot = sourceRoot
-        value.title = title; value.startedAt = Date(); value.status = .running
+        value.title = title; value.startedAt = startedAt; value.status = .running
+        value.timing = AITaskTiming(startedAt: monotonicStart)
+        value.isBackgroundOrganization = backgroundOrganization
+        if continuingReply, old.bookID == sourceBookID, old.libraryRoot == sourceRoot {
+            value.backgroundWorkbench = old.backgroundWorkbench
+            value.workbenchReply = old.workbenchReply
+            value.workbenchReplyQuestionID = old.workbenchReplyQuestionID
+            value.workbenchReplySettings = old.workbenchReplySettings
+        }
         switch destination {
-        case .query: queryProgressState.value = value
+        case .query:
+            if old.isBackgroundOrganization != value.isBackgroundOrganization || old.backgroundWorkbench != nil {
+                objectWillChange.send()
+            }
+            queryProgressState.value = value
         case .companion: companionProgress = value
         case .general: aiProgress = value
         case .summary: summaryProgressState.value = value
@@ -302,9 +408,20 @@ fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
         }
     }
     func markAIProgressSaving(_ runID: UUID) {
+        recordLocalAIProgress(runID, .saving)
+    }
+    func recordLocalAIProgress(_ runID: UUID?, _ phase: AIProgressPhase) {
+        guard let runID else { return }
         flushAIProgress(runID)
         guard var value = progressValue(runID), value.isRunning else { return }
-        value.phase = .saving; setProgress(value)
+        value.phase = phase
+        value.timing?.receive(AIProgressEvent(phase))
+        setProgress(value)
+    }
+    func withLocalToolProgress<T>(_ runID: UUID?, phase: AIProgressPhase, _ operation: () async throws -> T) async rethrows -> T {
+        recordLocalAIProgress(runID, phase)
+        defer { recordLocalAIProgress(runID, .performingTool) }
+        return try await operation()
     }
     func updateAIProgressDetail(_ runID: UUID, detail: String) {
         guard var value = progressValue(runID), value.isRunning else { return }
@@ -313,6 +430,26 @@ fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
     func updateAIProgressTitle(_ runID: UUID, title: String) {
         guard var value = progressValue(runID), value.isRunning else { return }
         value.title = title; setProgress(value)
+    }
+    func keepWorkbenchReplyQuestion(_ questionID: String, settings: ProviderSettings, runID: UUID) {
+        guard var value = progressValue(runID), value.isBackgroundOrganization else { return }
+        value.workbenchReplyQuestionID = questionID
+        value.workbenchReplySettings = settings
+        setProgress(value)
+    }
+
+    func finishWorkbenchReply(_ runID: UUID) {
+        // Drain the waiting checkpoint before clearing it on successful save.
+        flushAIProgress(runID)
+        guard var value = progressValue(runID), value.workbenchReply != nil else { return }
+        if let saved = workspaceMemory.pendingWorkbenchReply, saved.questionID == value.workbenchReplyQuestionID {
+            updateWorkspaceMemory { $0.pendingWorkbenchReply = nil }
+            flushWorkspaceMemory()
+        }
+        value.workbenchReply = nil
+        value.workbenchReplyQuestionID = nil
+        value.workbenchReplySettings = nil
+        setProgress(value)
     }
     /// A progress surface cancels exactly the run it displays, never whichever
     /// other lane happens to be busy when the click reaches the main actor.
@@ -327,8 +464,9 @@ fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
             else { task?.cancel(); activity = "正在停止本次任务，已保存内容保留。" }
         }
     }
-    func finishAIProgress(_ runID: UUID, error: Error? = nil) {
+    func finishAIProgress(_ runID: UUID, error: Error? = nil, completionReviewPending: Bool = false) {
         guard progressValue(runID)?.isRunning == true else { return }
+        let ended = ProcessInfo.processInfo.systemUptime
         flushAIProgress(runID, close: true)
         guard var value = progressValue(runID) else { return }
         let finishAction = value.mailbox?.finishAction
@@ -339,17 +477,27 @@ fileprivate final class AIWorkerProgressRelay: @unchecked Sendable {
             await finishAction?()
         }
         value.finishedAt = Date()
+        value.timing?.finish(at: ended)
+        if value.workbenchMilestones.dateReview == .started {
+            value.workbenchMilestones.updateDateReview(.needsAttention, at: ended)
+        }
         if let error {
-            value.status = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled || error is ReadingWorkflowBudgetPause ? .paused : .failed
-            value.failureMessage = String(error.localizedDescription.prefix(600))
-        } else { value.status = .completed }
+            let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+            value.status = cancelled || error is ReadingWorkflowBudgetPause ? .paused : .failed
+            value.failureMessage = cancelled ? "" : String(error.localizedDescription.prefix(600))
+        } else if value.hasPendingLayoutSave { value.status = .layoutSavePending }
+        else { value.status = completionReviewPending ? .reviewPending : .completed }
         setProgress(value)
         if let bookID = value.bookID, let sourceHash = book?.sourceHash, self.bookID == bookID, value.libraryRoot == libraryRootURL {
             let records = value.requests.map { request in
                 AIRequestHistoryRecord(id: request.id.uuidString, title: value.title, number: request.number,
                     startedAt: request.startedAt, finishedAt: request.finishedAt ?? value.finishedAt ?? Date(),
-                    status: request.finishedAt != nil ? "returned" : value.status == .paused ? "paused" : "failed",
-                    reasoningCharacters: request.reasoning, answerCharacters: request.output)
+                    status: request.interruption != nil ? "failed" : request.finishedAt != nil ? "returned" : value.status == .paused ? "paused" : "failed",
+                    reasoningCharacters: request.reasoning, answerCharacters: request.output, purpose: request.purpose,
+                    taskTiming: request.id == value.requests.last?.id ? value.timing?.report(at: ended) : nil,
+                    requestTiming: value.timing?.requestReport(request.id, at: ended),
+                    reusedDates: request.reusedDates.isEmpty ? nil : request.reusedDates,
+                    calendarReviewItems: request.calendarReviewItems.isEmpty ? nil : request.calendarReviewItems)
             }
             let owner = repository
             if !records.isEmpty {
@@ -374,6 +522,8 @@ struct AIProgressStatusView: View {
     @ObservedObject var state: AIProgressObservableState
     var compact = false
     var showsDetailsButton = true
+    var showsPhaseHeader = true
+    var onLayoutCardLocated: (() -> Void)? = nil
     @Environment(\.readingReduceMotion) private var reduceMotion
     @EnvironmentObject private var store: AppStore
     private var progress: AIProgressPresentationState { state.value }
@@ -381,7 +531,7 @@ struct AIProgressStatusView: View {
         if let started = progress.startedAt {
             TimelineView(.animation(minimumInterval: 1, paused: !progress.isRunning)) { context in
                 VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 8) {
+                    if showsPhaseHeader && !progress.restoredLayoutSave { HStack(spacing: 8) {
                         if progress.isRunning {
                             if reduceMotion { Image(systemName: "ellipsis.circle").foregroundStyle(Palette.accent) }
                             else { ProgressView().controlSize(.small) }
@@ -390,8 +540,11 @@ struct AIProgressStatusView: View {
                         Text(progress.phaseTitle).font(.system(size: 13, weight: .medium)).lineLimit(2)
                         Spacer(minLength: 4)
                         Text("\(max(0, Int((progress.finishedAt ?? context.date).timeIntervalSince(started)))) 秒").monospacedDigit().foregroundStyle(.secondary)
-                    }
+                    } }
                     if !progress.detail.isEmpty { Text(progress.detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
+                    if !compact {
+                        ForEach(progress.layoutSaveItems) { layoutSaveRow($0) }
+                    }
                     if progress.reasoningCharacters > 0 || progress.answerCharacters > 0 {
                         Text("已收到思考 \(progress.reasoningCharacters) · 输出 \(progress.answerCharacters) 字符")
                             .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
@@ -400,7 +553,7 @@ struct AIProgressStatusView: View {
                         Text("已接收 \(ByteCountFormatter.string(fromByteCount: Int64(progress.receivedBytes), countStyle: .file))")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
-                    if !compact {
+                    if !compact && !progress.restoredLayoutSave {
                         HStack {
                             Text(progress.requestNumber > 0 ? "第 \(progress.requestNumber) 次模型请求" : "尚未发送请求")
                             Spacer()
@@ -433,6 +586,23 @@ struct AIProgressStatusView: View {
                     }
                 }.font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    @ViewBuilder private func layoutSaveRow(_ item: AILayoutSaveItem) -> some View {
+        if item.conflict != nil, let answerID = progress.layoutContinuationAnswerID, !progress.isRunning {
+            WorkbenchLayoutConflictRow(answerID: answerID, item: item, onLocated: onLayoutCardLocated)
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                let status = item.saved ? "已保存" : item.keptByReader == true ? "保留当前布局" : item.conflict == nil ? "待保存" : "待确认"
+                Label(item.title + " · " + status,
+                    systemImage: item.isResolved ? "checkmark.circle.fill" : item.conflict == nil ? "clock" : "exclamationmark.circle")
+                    .foregroundStyle(item.isResolved ? Palette.ink : Palette.copper)
+                    .accessibilityIdentifier("layout-save-" + item.id)
+                if let conflict = item.conflict {
+                    Text(verbatim: conflict).foregroundStyle(.secondary).padding(.leading, 19)
+                }
+            }.font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

@@ -97,6 +97,20 @@ private actor ConnectionGate {
             store.testConnection(); try await wait { await gate.count == 5 }; await gate.release(); try await wait { !store.isTestingConnection }
             try check("currentConfigurationStillTestsSuccessfully", store.settings == currentProfile && store.connectionStatus.contains("文本连接正常"))
             try check("otherProfileKeyStillIntact", (try credentials.key(for: b.id)) == "")
+            let preset = ModelPreset(id: a.settings.model, name: "文本与工具", contextTokens: 1_048_576,
+                                    maxOutputTokens: 131_072, vision: false, tools: true, tokenParameter: "max_completion_tokens",
+                                    documentationURL: "https://provider.invalid/models")
+            store.settings = a.settings
+            store.settings.maxOutputTokens = 131_072
+            store.chooseModel(preset)
+            try check("reselectingModelKeepsMaximumOutput", store.settings.maxOutputTokens == 131_072
+                      && store.settings.contextWindowTokens == preset.contextTokens && store.settings.tokenLimitParameter == preset.tokenParameter)
+            store.settings.maxOutputTokens = 3456
+            store.chooseModel(preset)
+            try check("reselectingModelKeepsExplicitLowerOutput", store.settings.maxOutputTokens == 3456)
+            store.settings.model = b.settings.model
+            store.chooseModel(preset)
+            try check("changingModelStillUsesStartingOutput", store.settings.model == preset.id && store.settings.maxOutputTokens == 8192)
             store.errorMessage = "测试错误"
             store.dismissErrorAfterViewUpdate()
             try check("errorDismissalWaitsUntilAfterViewUpdate", store.errorMessage == "测试错误")

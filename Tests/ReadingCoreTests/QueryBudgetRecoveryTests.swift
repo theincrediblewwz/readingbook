@@ -169,6 +169,101 @@ final class QueryBudgetRecoveryTests: XCTestCase {
         let count = await submitted.count; XCTAssertEqual(count, 0)
     }
 
+    func testOversizedLayoutFailureContinuesWithExactDraftAndOnlyRepairsInvalidFields() async throws {
+        var layout = try XCTUnwrap(ReadingWorkbench.definition(for: ReadingWorkbench.timeMapTemplateID))
+        layout.layout[2].fraction = 1.0
+        layout.layout[2].preferredHeight = 700
+        var expected = layout
+        expected.layout[2].fraction = nil
+        expected.layout[2].preferredHeight = 260
+        let faulty = try JSONEncoder().encode(ReadingComponentRequest(componentID: "reading.composition", title: "保留阶段和版式", composition: layout))
+        let accepted = expected
+        let host = ReadingHostToolAccess(viewActions: ["component_show"], performViewAction: { _, data in
+            let request = try ReadingComponentRequest.decode(data)
+            XCTAssertEqual(request.composition, accepted)
+            XCTAssertEqual(request.title, "保留阶段和版式")
+            return Data(#"{"ok":true,"status":"success","opened":true,"viewID":"fixed-workbench"}"#.utf8)
+        })
+        var requests = 0
+        let result = try await ReadingAnswerEngine.run(question: "打开工作台并引用这页。", project: book(),
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000), documents: [:], context: .init(unitID: "u1", page: 1),
+            scope: .page, history: [], memory: nil, memoryEnabled: false, documentIDs: nil, loader: nil, operationLimit: 128_000, remainingRequests: 6,
+            hostTools: host, preferences: .init(interaction: .functional)) { messages, tools, _, final in
+                requests += 1
+                switch requests {
+                case 1:
+                    let draft = self.call("component_show", String(decoding: faulty, as: UTF8.self), id: "layout")
+                    return .init(message: .init(role: "assistant", content: nil, refusal: nil, tool_calls: draft.message.tool_calls,
+                        reasoning_content: String(repeating: "先前工具往返", count: 3_800)), finishReason: "tool_calls", tokenCost: 60_000)
+                case 2:
+                    XCTAssertFalse(final)
+                    XCTAssertTrue(tools.contains { ($0["function"] as? [String: Any])?["name"] as? String == "tool_draft_repair" })
+                    let marker = "本次待修的工作台草稿回执：\n"
+                    let checkpoint = try XCTUnwrap(messages.compactMap { $0["content"] as? String }.first { $0.hasPrefix(marker) })
+                    let record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(checkpoint.dropFirst(marker.count).utf8)) as? [String: Any])
+                    let issueRows = try XCTUnwrap(record["compositionIssues"] as? [[String: Any]])
+                    XCTAssertEqual(issueRows.compactMap { $0["path"] as? String }, ["/composition/layout/2/fraction", "/composition/layout/2/preferredHeight"])
+                    let repair = try XCTUnwrap(record["repair"] as? [String: Any]), id = try XCTUnwrap(repair["draftID"] as? String)
+                    let patch: [String: Any] = ["draftID": id, "edits": [["operation": "remove", "path": "/composition/layout/2/fraction"],
+                        ["operation": "set", "path": "/composition/layout/2/preferredHeight", "value": 260]]]
+                    return self.call("tool_draft_repair", String(decoding: try JSONSerialization.data(withJSONObject: patch), as: UTF8.self), id: "repair")
+                default:
+                    XCTAssertTrue(messages.contains { ($0["content"] as? String)?.contains("fixed-workbench") == true })
+                    return self.answer("原书说「刘备与关羽同行。」[unit:u1]")
+                }
+        }
+        XCTAssertEqual(requests, 3)
+        XCTAssertEqual(result.message.evidence.map(\.unitID), ["u1"])
+    }
+
+    func testOversizedConversationAfterSaveContinuesWithDiscoveredComponents() async throws {
+        let submitted = LocalProposalCounter()
+        let proposals = ReadingProposalToolAccess(proposalTools: ["knowledge_changes_propose"], prepare: { _, _ in await submitted.submit() })
+        let host = ReadingHostToolAccess(viewActions: ["components_list", "component_show"], performViewAction: { name, _ in
+            if name == "components_list" {
+                return Data(#"{"ok":true,"status":"success","components":[{"id":"reading.composition"}]}"#.utf8)
+            }
+            return Data(#"{"ok":true,"status":"success","opened":true,"viewID":"existing-view"}"#.utf8)
+        })
+        let oldReasoning = String(repeating: "先前工具往返", count: 12_000)
+        var requests = 0
+        let result = try await ReadingAnswerEngine.run(question: "整理这个段落并打开工作台。", project: book(),
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000),
+            documents: [:], context: .init(unitID: "u1", page: 1), scope: .page, history: [], memory: nil,
+            memoryEnabled: false, documentIDs: nil, loader: nil, operationLimit: 128_000, remainingRequests: 6,
+            hostTools: host, proposalAccess: proposals, preferences: .init(interaction: .functional)) { messages, tools, _, final in
+                requests += 1
+                switch requests {
+                case 1:
+                    return self.call("components_list", id: "directory")
+                case 2:
+                    return self.call("knowledge_changes_propose",
+                        #"{"batch":{"knowledge":{"newEntityIDs":["liu"],"entities":[{"id":"liu","typeID":"person","name":"刘备","summary":"","properties":{},"aliases":[],"evidence":[{"unitID":"u1","quote":"刘备与关羽同行。"}]}]}}}"#)
+                case 3:
+                    let lookup = self.call("capabilities_list", id: "lookup")
+                    return .init(message: .init(role: "assistant", content: nil, refusal: nil,
+                        tool_calls: lookup.message.tool_calls, reasoning_content: oldReasoning), finishReason: "tool_calls", tokenCost: 20)
+                case 4:
+                    let text = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+                    XCTAssertFalse(final)
+                    XCTAssertTrue(text.contains("local-budget-receipt"))
+                    XCTAssertTrue(text.contains("整理这个段落并打开工作台"))
+                    XCTAssertTrue(text.contains("刘备与关羽同行"))
+                    XCTAssertFalse(messages.contains { $0["reasoning_content"] != nil })
+                    let show = tools.compactMap { $0["function"] as? [String: Any] }.first { $0["name"] as? String == "component_show" }
+                    XCTAssertNotNil(((show?["parameters"] as? [String: Any])?["properties"] as? [String: Any])?["composition"])
+                    return self.call("component_show", #"{"viewID":"existing-view"}"#, id: "show")
+                default:
+                    return self.answer("工作台已打开。刘备与关羽同行。[unit:u1]")
+                }
+            }
+        XCTAssertEqual(requests, 5)
+        let count = await submitted.count
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(result.message.evidence.map(\.unitID), ["u1"])
+        XCTAssertTrue(result.diagnostics.notices.contains { $0.contains("已缩短此前的工具往返") })
+    }
+
     private func readBatch(_ count: Int) -> ProviderClient.Result {
         .init(message: .init(role: "assistant", content: nil, refusal: nil, tool_calls: (0..<count).map { index in
             .init(id: "read-\(index)", type: "function", function: .init(name: "source_read", arguments: #"{"id":"u1"}"#))

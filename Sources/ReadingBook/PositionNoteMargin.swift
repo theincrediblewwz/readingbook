@@ -131,6 +131,7 @@ struct PositionNoteMargin: View {
 /// connector ends use one page-relative transform, including during zoom.
 struct PositionNoteMarginLayer: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.readingReduceMotion) private var reduceMotion
     @ObservedObject var positions: PDFNotePositionState
     let controller: PDFReaderController
     let viewport: CGSize
@@ -148,9 +149,10 @@ struct PositionNoteMarginLayer: View {
         // Navigation floats above the original page. Keep the paper reserve
         // stable, while hiding slips/lines that would cover search or thumbnails.
         let notesVisible = visible && (!isPDF || !positions.navigationObscured)
+        let marginVisible = showsMargin || (isPDF && positions.marginWidth > 0.1)
         ZStack(alignment: .topLeading) {
             Color.clear
-            if showsMargin || (isPDF && positions.marginWidth > 0.1) {
+            if marginVisible {
                 ForEach(surfaces) { surface in
                 let frame = surface.frame, scale = surface.scale
                 let margin = PositionNoteMargin(nativePositions: positions, height: max(1, frame.height / scale), isPDF: isPDF,
@@ -171,6 +173,7 @@ struct PositionNoteMarginLayer: View {
         // centered frame otherwise shifts both cards and connections upward
         // by half of the overflow, despite correct PDF anchor coordinates.
         }.frame(width: viewport.width, height: viewport.height, alignment: .topLeading).clipped()
+            .animation(ReadingMotion.animation(reduce: reduceMotion), value: marginVisible)
     }
 }
 

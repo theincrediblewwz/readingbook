@@ -334,12 +334,19 @@ struct ReaderInlineContent: Sendable {
 
 struct ReaderInlineCard: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.readingReduceMotion) private var reduceMotion
     @ObservedObject var state: ReaderInlineState
     let viewport: CGSize
     var obstacles: [CGRect] = []
     @State private var showsComposition = false
-    private var width: CGFloat { min(430, max(280, viewport.width - 48)) }
-    private var height: CGFloat { min(showsComposition ? 560 : 380, max(220, viewport.height - 150)) }
+    @State private var showsTranslation = false
+    @State private var translateRequest: UInt64 = 0
+    @State private var bodyHeight: CGFloat = 32
+    private var width: CGFloat {
+        let saved = state.content?.savedMarkdown ?? ""
+        return min(saved.utf8.count > 650 ? 480 : 380, max(260, viewport.width - 48))
+    }
+    private var height: CGFloat { min(max(120, bodyHeight + 88), min(560, max(120, viewport.height - 170))) }
     private var placement: CGRect? {
         guard let anchor = state.hover?.rect else { return nil }
         let bounds = CGRect(x: 20, y: 84, width: max(0, viewport.width - 40), height: max(0, viewport.height - 170))
@@ -348,14 +355,14 @@ struct ReaderInlineCard: View {
         let side = max(left, right) >= 280
         let cardWidth = side ? min(width, max(left, right)) : min(width, bounds.width)
         let cardHeight = side ? min(height, bounds.height) : min(height, max(above, below))
-        guard cardHeight >= 140 else { return nil }
+        guard cardHeight >= 116 else { return nil }
         let preferred = side ? (right >= left ? CGPoint(x: anchor.maxX + 14, y: anchor.minY) : CGPoint(x: anchor.minX - cardWidth - 14, y: anchor.minY))
             : CGPoint(x: anchor.minX, y: below >= above ? anchor.maxY + 14 : anchor.minY - cardHeight - 14)
         // Try a compact scrollable form before giving up a crowded viewport.
         // Never cover the quoted line or silently move an existing panel.
         for candidate in [CGSize(width: cardWidth, height: cardHeight),
                           CGSize(width: min(300, cardWidth), height: min(220, cardHeight)),
-                          CGSize(width: min(280, cardWidth), height: 140)] {
+                          CGSize(width: min(280, cardWidth), height: min(140, cardHeight))] {
             if let result = FloatingChromeGeometry.place(size: candidate, preferredOrigin: preferred,
                 within: bounds, avoiding: obstacles + [anchor.insetBy(dx: -4, dy: -4)], gap: 6) { return result }
         }
@@ -364,44 +371,67 @@ struct ReaderInlineCard: View {
     var body: some View {
         if let content = state.content, let placement {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) { Text(content.title).font(.system(size: 19, weight: .semibold)); Text(content.kind).font(.system(size: 12)).foregroundStyle(.secondary) }
-                    Spacer(minLength: 8)
-                    Button { state.pin() } label: { Image(systemName: state.pinned ? "pin.fill" : "pin") }.buttonStyle(ReadingToolbarButtonStyle()).help("固定在这里")
-                    Button { state.clear() } label: { Image(systemName: "xmark") }.buttonStyle(ReadingToolbarButtonStyle()).help("关闭").keyboardShortcut(.cancelAction)
-                }.padding(.leading, 18).padding(.trailing, 6).padding(.vertical, 7)
-                Divider().opacity(0.3)
+                HStack(spacing: 4) {
+                    Button {
+                        state.pin(); showsTranslation = true; translateRequest &+= 1
+                    } label: { Label("翻译", systemImage: "character.bubble").font(.system(size: 13, weight: .medium)).frame(minHeight: 36) }
+                        .buttonStyle(ReadingQuietButtonStyle()).padding(.horizontal, 8)
+                        .help("查看这句话的已存译文；没有译文时才生成并保存")
+                        .accessibilityIdentifier("reader-inline-translate")
+                    Spacer(minLength: 4)
+                    Button { state.clear() } label: { Image(systemName: "xmark").frame(width: 36, height: 36) }
+                        .buttonStyle(ReadingQuietButtonStyle()).help("关闭句子卡片").accessibilityLabel("关闭句子卡片").keyboardShortcut(.cancelAction)
+                }.padding(.horizontal, 8).frame(height: 44)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        if let objectID = content.objectID {
+                        if let objectID = content.objectID, !showsTranslation {
+                            Text(content.title).font(.system(size: 15, weight: .semibold))
                             if let saved = content.savedMarkdown { MarkdownText(markdown: saved) }
                             if state.pinned && store.queryAnswerStyle == .mentor {
                                 TeacherBackgroundCard(objectID: objectID, unitID: content.anchor.unitID)
                             }
                         } else {
                             SentenceTranslationCard(anchor: content.anchor, fallbackMarkdown: content.savedMarkdown,
-                                automaticHoverState: state, automaticHoverActive: state.automaticTranslationActive)
+                                automaticHoverState: state, automaticHoverActive: state.automaticTranslationActive,
+                                translateRequest: translateRequest, showsTranslateButton: false)
                         }
                         if let composition = content.composition {
                             DisclosureGroup("时间与相关内容", isExpanded: $showsComposition) {
                                 if showsComposition { CompositionWorkspaceView(definition: composition, embedded: true, contextOverride: content.context, currentScope: content.compositionCurrentScope).frame(height: 340) }
                             }.font(.system(size: 14, weight: .medium))
                         }
-                        HStack {
-                            Button("继续聊聊") {
-                                let question = content.objectID == nil ? "给我讲讲这句话的意思。" : "给我讲讲\(content.title)，像一起读书时那样。"
-                                if store.openReadingConversation(anchor: content.anchor, objectID: content.objectID, question: question) { state.clear() }
-                            }.buttonStyle(ReadingToolbarButtonStyle()).help("把这处原文带入对话，先填入问题，确认后才发送")
-                            Spacer()
-                            Button("在伴读中打开") { store.sourceDecorationTapped(content.anchor.id); state.clear() }
-                                .buttonStyle(ReadingToolbarButtonStyle()).help("在伴读面板查看这处原文及相关的已保存内容，不发起生成")
+                    }.padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 12)
+                        .background {
+                            GeometryReader { geometry in
+                                Color.clear.preference(key: ReaderInlineBodyHeight.self, value: geometry.size.height)
+                            }.allowsHitTesting(false)
                         }
-                    }.padding(18)
                 }
+                HStack(spacing: 8) {
+                    Button {
+                        let question = content.objectID == nil ? "给我讲讲这句话的意思。" : "给我讲讲\(content.title)，像一起读书时那样。"
+                        if store.openReadingConversation(anchor: content.anchor, objectID: content.objectID, question: question) { state.clear() }
+                    } label: { Text("继续聊聊").frame(minHeight: 44).contentShape(Rectangle()) }
+                        .buttonStyle(ReadingQuietButtonStyle()).help("把这处原文带入对话，先填入问题，确认后才发送")
+                    Spacer(minLength: 8)
+                    Button { store.sourceDecorationTapped(content.anchor.id); state.clear() } label: {
+                        Text("在伴读中打开").frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(ReadingQuietButtonStyle()).help("在伴读面板查看这处原文及相关的已保存内容，不发起生成")
+                }.font(.system(size: 13, weight: .medium)).padding(.horizontal, 16).frame(height: 44)
             }.frame(width: placement.width, height: placement.height).readingGlass(radius: 24, prominent: true)
+                .accessibilityIdentifier("reader-inline-card")
+                .onPreferenceChange(ReaderInlineBodyHeight.self) { measured in
+                    guard measured.isFinite, measured > 0, abs(bodyHeight - measured) > 1 else { return }
+                    withAnimation(ReadingPanelMotion.sizing(reduce: reduceMotion)) { bodyHeight = ceil(measured) }
+                }
+                .contextMenu {
+                    Button(state.pinned ? "取消固定" : "固定在这里") { if state.pinned { state.pinned = false } else { state.pin() } }
+                }
                 .environment(\.markdownReadingStyle, "companion")
                 .readingTextContext(.companion)
-                .onHover { state.pointer($0) }.onChange(of: content.anchor.id) { _, _ in showsComposition = false }
+                .onHover { state.pointer($0) }.onChange(of: content.anchor.id) { _, _ in
+                    showsComposition = false; showsTranslation = false; translateRequest = 0; bodyHeight = 32
+                }
                 .workspaceChromeBounds("reader-inline")
                 .position(x: placement.midX, y: placement.midY)
         } else if let content = state.content, state.pinned {
@@ -414,4 +444,9 @@ struct ReaderInlineCard: View {
             }
         }
     }
+}
+
+private struct ReaderInlineBodyHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }

@@ -42,7 +42,7 @@ started = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 # in Debug/CI and trap only after installation on another computer.
 assert not (app/'ReadingBook_ReadingBook.bundle').exists()
 blocked_bundle = bindir/'ReadingBook_ReadingBook.bundle'
-profile = '(version 1) (allow default) (deny file-read* (subpath ' + json.dumps(str(blocked_bundle)) + '))'
+profile = '(version 1) (allow default) (deny network-outbound) (deny file-read* (subpath "/Users/wu/Knowledge/ReadingBook")) (deny file-write* (subpath "/Users/wu/Knowledge/ReadingBook")) (deny file-read* (subpath ' + json.dumps(str(blocked_bundle)) + '))'
 (output/'resource-sandbox.sb').write_text(profile+'\n')
 assert pathlib.Path('/usr/bin/sandbox-exec').is_file(), 'macOS resource-isolation verifier unavailable'
 runtime_command = ['/usr/bin/sandbox-exec', '-p', profile, str(contents/'MacOS/PaperReadingHost'), str(output)]

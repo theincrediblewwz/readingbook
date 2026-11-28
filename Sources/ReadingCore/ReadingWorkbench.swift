@@ -7,10 +7,29 @@ public enum ReadingWorkbench {
     public static let title = "人物、事件与笔记"
     public static let timeMapTemplateID = "reading-time-map"
     public static let timeMapTitle = "时间、地图与人物"
-    public static let templateIDs = [templateID, timeMapTemplateID]
-    public static func title(for id: String) -> String { id == timeMapTemplateID ? timeMapTitle : title }
+    public static let chronologyTemplateID = "reading-chronology"
+    public static let templateIDs = [templateID, timeMapTemplateID, chronologyTemplateID]
+    public static func title(for id: String) -> String {
+        switch id {
+        case timeMapTemplateID: timeMapTitle
+        case chronologyTemplateID: "进程与原文"
+        default: title
+        }
+    }
+    public static func purpose(for id: String) -> String {
+        switch id {
+        case timeMapTemplateID: "地图、事件先后与人物详情联动，适合有地点和行动方向的读法。"
+        case chronologyTemplateID: "时间轴、事件清单与出处联动，适合以日期或原文先后为主的读法，无需地图坐标。"
+        default: "人物、关系、相关事件与读者笔记联动。"
+        }
+    }
     public static func definition(for id: String) -> CompositionDefinition? {
-        id == templateID ? template : id == timeMapTemplateID ? timeMapTemplate : nil
+        switch id {
+        case templateID: template
+        case timeMapTemplateID: timeMapTemplate
+        case chronologyTemplateID: chronologyTemplate
+        default: nil
+        }
     }
     public static func definition() -> CompositionDefinition { template }
     private static let template: CompositionDefinition = {
@@ -83,8 +102,22 @@ public enum ReadingWorkbench {
         ]
         return value
     }()
+    private static let chronologyTemplate = CompositionDefinition(
+        sources: [.init(id: "events", collection: .events, scope: .book, sort: .sourceOrder, limit: 200),
+                  .init(id: "details", collection: .events, scope: .book, relation: .selected)],
+        parts: [.init(id: "timeline", primitive: .timeline, sourceID: "events", title: "进程时间轴"),
+                .init(id: "event-list", primitive: .objectList, sourceID: "events", title: "事件清单"),
+                .init(id: "detail", primitive: .objectDetail, sourceID: "details", title: "事件与出处")],
+        layout: [.init(id: "root", kind: .column, children: ["timeline-frame", "event-tabs"]),
+                 .init(id: "timeline-frame", kind: .part, partID: "timeline"),
+                 .init(id: "event-tabs", kind: .tabs, children: ["events-frame", "detail-frame"]),
+                 .init(id: "events-frame", kind: .part, partID: "event-list"),
+                 .init(id: "detail-frame", kind: .part, partID: "detail")],
+        rootID: "root"
+    )
     public static func isWorkbench(_ view: ViewDefinition?) -> Bool {
-        view?.rendererID == "reading.composition" && (view?.composition == definition() || view?.composition == timeMapTemplate || view?.composition == legacyTimeMapTemplate)
+        guard view?.rendererID == "reading.composition", let composition = view?.composition else { return false }
+        return composition == legacyTimeMapTemplate || templateIDs.contains { definition(for: $0) == composition }
     }
     public static func continuationQuestion(view: ViewDefinition) -> String {
         "继续整理“\(view.title)”（已有视图ID：\(view.id)）。先查看已保存的资料与本次范围内的处理缺口，只补充缺少的人物关系、事件先后和地点；复用已有对象ID及这个工作台，保留我的修正与笔记，不重复生成已有介绍。每条新增结论带原文出处，推断和位置不确定性要说清楚，不编造日期或路线。"

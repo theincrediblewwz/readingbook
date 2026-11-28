@@ -200,11 +200,25 @@ import SwiftUI
             observations["metalSupported"] = PDFPaperCurl.supported
             controller.command(.setDirection(.vertical)); controller.command(.setContinuous(true)); controller.command(.fitWidth); await settle()
             let scale = pdf.scaleFactor
+            guard let displayedPage = pdf.currentPage else { throw ReadingError.invalid("Reader has no displayed page") }
             input.noteMarginVisible = true; reader.update(from: input)
             var widths: [Double] = []
-            for _ in 0..<35 { widths.append(Double(controller.notePositions.marginWidth)); await settle(16) }
-            checks["MarginFollowsMotionPreference"] = widths.last == 292 && (reducedReader
-                ? widths.allSatisfy { $0 == 0 || $0 == 292 } : Set(widths.map { Int($0) }).count > 5)
+            var visibleWidths: [Double] = []
+            var nativeScales = Set<CGFloat>()
+            for _ in 0..<35 {
+                widths.append(Double(controller.notePositions.marginWidth))
+                nativeScales.insert(pdf.scaleFactor)
+                if let transition = descendants(reader, PDFNoteWidthTransition.self).first,
+                   let sheet = transition.presentedSheets.first(where: { $0.page === displayedPage }) {
+                    visibleWidths.append(Double(sheet.frame.width))
+                }
+                await settle(16)
+            }
+            let presentedWidths = Set(visibleWidths.map { Int($0.rounded()) })
+            checks["MarginFollowsMotionPreference"] = widths.last == 292 && widths.allSatisfy { $0 == 0 || $0 == 292 }
+                && nativeScales.subtracting([scale, pdf.scaleFactor]).isEmpty
+                && (reducedReader ? presentedWidths.count == 1 : presentedWidths.count > 5)
+            observations["NoteTransitionPresentedWidths"] = visibleWidths
             checks["FitWidthShrinksWithoutChangingMode"] = controller.fitMode == "width" && pdf.scaleFactor < scale
             input.noteMarginVisible = false; reader.update(from: input); await settle()
             checks["MarginCollapseRestoresFitWidth"] = controller.notePositions.marginWidth == 0 && abs(pdf.scaleFactor - scale) < 0.001

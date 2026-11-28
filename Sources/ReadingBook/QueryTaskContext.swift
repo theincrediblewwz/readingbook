@@ -27,9 +27,10 @@ import CryptoKit
     func currentQueryTaskSnapshot() throws -> ReadingQuerySnapshot {
         guard let book else { throw ReadingError.invalid("请先打开一本书。") }
         let references = try ReaderCollectionRuntime.explicitReferences(queryReferencedAnswerIDs.sorted(), in: book)
-        return try ReadingQuerySnapshot.freeze(scope: queryScope, in: book, context: queryReadingContext,
+        let scope = queryReadingScope
+        return try ReadingQuerySnapshot.freeze(scope: scope, in: book, context: queryReadingContext,
             documentIDs: queryDocumentIDs.map { Array($0).sorted() },
-            appendedDocumentIDs: queryScope == .notes ? [] : queryAttachedDocumentIDs.sorted(),
+            appendedDocumentIDs: scope == .notes ? [] : queryAttachedDocumentIDs.sorted(),
             authorizedNodeIDs: queryInteractionMode == .functional ? queryAuthorizedNodeIDs.sorted() : [])
             .withContextIdentity(try ReaderCollectionRuntime.contextIdentity(preferences: currentQueryPreferences, references: references))
     }

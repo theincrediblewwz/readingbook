@@ -43,7 +43,14 @@ struct GraphCamera: Equatable {
         guard viewport.width > 0, viewport.height > 0, !bounds.isNull else { return }
         let usable = Self.usableRect(in: viewport, obscuredLeadingWidth: obscuredLeadingWidth, obscuredTrailingWidth: obscuredTrailingWidth)
         let available = CGSize(width: max(80, usable.width - 80), height: max(80, usable.height - 120))
-        scale = min(1, max(Self.minimumScale, min(available.width / max(1, bounds.width), available.height / max(1, bounds.height))))
-        focus(CGPoint(x: bounds.midX, y: bounds.midY), in: viewport, obscuredLeadingWidth: obscuredLeadingWidth, obscuredTrailingWidth: obscuredTrailingWidth)
+        let region = CGRect(x: usable.midX - available.width / 2, y: usable.midY - available.height / 2,
+                            width: available.width, height: available.height)
+        fit(bounds, in: viewport, within: region)
+    }
+    mutating func fit(_ bounds: CGRect, in viewport: CGSize, within region: CGRect) {
+        guard viewport.width > 0, viewport.height > 0, !bounds.isNull, !region.isEmpty else { return }
+        scale = min(1, max(Self.minimumScale, min(region.width / max(1, bounds.width), region.height / max(1, bounds.height))))
+        center = CGPoint(x: bounds.midX - (region.midX - viewport.width / 2) / scale,
+                         y: bounds.midY - (region.midY - viewport.height / 2) / scale)
     }
 }

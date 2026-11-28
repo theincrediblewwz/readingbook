@@ -10,11 +10,13 @@ struct ReadingReturnedObjectDirectory {
 
     mutating func removeAll() { entries.removeAll() }
 
-    mutating func record(_ result: String, tool: String, allowedUnits: Set<String>) throws {
+    mutating func record(_ result: String, tool: String, allowedUnits: @autoclosure () -> Set<String>) throws {
         guard ["object_get", "objects_search", "events_query", "saved_identity"].contains(tool),
               let root = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any],
               root["ok"] as? Bool != false else { return }
         let rows = (root["items"] as? [[String: Any]] ?? []) + (root["object"] != nil ? [root] : [])
+        guard !rows.isEmpty else { return }
+        let allowedUnits = allowedUnits()
         for wrapper in rows {
             try Task.checkCancellation()
             let object = wrapper["object"] as? [String: Any] ?? wrapper

@@ -29,6 +29,7 @@ public enum BookImporter {
     public static let maximumSourceBytes = 256 * 1_024 * 1_024
     static let maximumTextBytes = 64 * 1_024 * 1_024
     static let maximumUnits = 100_000
+    static let maximumSegmentCharacters = 5_000
 
     public static func importFile(at url: URL, password: String? = nil) async throws -> BookProject {
         let child = Task.detached(priority: .userInitiated) {
@@ -43,7 +44,16 @@ public enum BookImporter {
 
     static func sha256(_ data: Data) throws -> String {
         #if canImport(CryptoKit)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        // The digest has a fixed ASCII spelling. Avoid invoking the general
+        // Foundation formatter 32 times for every source unit in a large book.
+        // The lowercase, zero-padded bytes remain identical to saved hashes.
+        let digits = Array("0123456789abcdef".utf8)
+        var bytes = [UInt8](); bytes.reserveCapacity(SHA256.byteCount * 2)
+        for byte in SHA256.hash(data: data) {
+            bytes.append(digits[Int(byte >> 4)])
+            bytes.append(digits[Int(byte & 15)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
         #else
         throw ReadingError.invalid("当前平台未提供 CryptoKit，不能核验原书 SHA-256。请使用 macOS 构建。")
         #endif
@@ -134,7 +144,7 @@ public enum BookImporter {
                 if firstLine == nil { firstLine = number }
                 lastLine = number
                 buffer.append(character); count += 1
-                if count == 5_000 { try flush() }
+                if count == maximumSegmentCharacters { try flush() }
             }
         }
         try flush()

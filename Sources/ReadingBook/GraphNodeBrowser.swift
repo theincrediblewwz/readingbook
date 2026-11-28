@@ -17,6 +17,8 @@ struct GraphNodeBrowser: View {
     var beginDrag: (() -> Void)? = nil
     var drag: ((CGSize, Bool) -> Void)? = nil
     var cancelDrag: (() -> Void)? = nil
+    var resetSize: (() -> Void)? = nil
+    @State private var listNaturalHeight: CGFloat?
     @State private var query = ""
     @State private var clickedInList: String?
     private var filtered: [GraphItem] { items.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.subtitle.localizedCaseInsensitiveContains(query) } }
@@ -24,10 +26,10 @@ struct GraphNodeBrowser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
+            header.readingPanelHeight("graph.header")
             if !collapsed {
                 VStack(spacing: 0) {
-                    searchField
+                    searchField.readingPanelHeight("graph.search")
                     nodeList
                     Divider().opacity(0.45)
                     preview
@@ -46,7 +48,7 @@ struct GraphNodeBrowser: View {
                     if let beginDrag, let drag, let cancelDrag {
                         FloatingPanelPointerInput(epoch: dragEpoch, begin: beginDrag, drag: drag, cancel: cancelDrag).accessibilityHidden(true)
                     }
-                }.help("拖动标题移动节点面板").accessibilityHint("拖动标题可移动节点面板；右侧可收起或关闭")
+                }.contextMenu { if let resetSize { Button("按内容调整大小", action: resetSize) } }.help("拖动标题移动节点面板").accessibilityHint("拖动标题可移动节点面板；右侧可收起或关闭")
             if let toggleCollapsed {
                 Button(action: toggleCollapsed) { Image(systemName: collapsed ? "plus" : "minus") }
                     .buttonStyle(ReadingToolbarButtonStyle()).help(collapsed ? "展开节点面板" : "收起节点面板内容")
@@ -75,8 +77,11 @@ struct GraphNodeBrowser: View {
                         }.id(item.id)
                     }
                     if filtered.isEmpty { Text("没有匹配的节点").font(.subheadline).foregroundStyle(.secondary).padding(18) }
-                }.padding(.horizontal, 10).padding(.bottom, 10)
-            }.frame(height: min(320, max(88, (height - 128) * 0.50)))
+                }.padding(.horizontal, 10).padding(.bottom, 10).readingPanelHeight("graph.list")
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { value in
+                        if PanelContentSizing.changed(from: listNaturalHeight, to: value) { listNaturalHeight = value }
+                    }
+            }.frame(height: min(listNaturalHeight ?? 320, max(44, (height - 128) * 0.50)))
                 .onChange(of: selectedNodeID) { _, id in
                     defer { clickedInList = nil }
                     if let id, clickedInList != id, filtered.contains(where: { $0.id == id }) { proxy.scrollTo(id, anchor: .center) }
@@ -88,7 +93,7 @@ struct GraphNodeBrowser: View {
             GraphNodeDetails(item: selected).id(selected.id).frame(maxHeight: .infinity)
         } else {
             Text("单击节点在这里查看内容，双击打开对应文档。")
-                .font(.system(size: 15)).foregroundStyle(.secondary).padding(16).frame(maxHeight: .infinity, alignment: .topLeading)
+                .font(.system(size: 15)).foregroundStyle(.secondary).padding(16).readingPanelHeight("graph.preview", extra: 1).frame(maxHeight: .infinity, alignment: .topLeading)
         }
     }
 }
@@ -232,7 +237,7 @@ private struct GraphNodeDetails: View {
                 } else if visibleProjection == nil, document == nil {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity)
                 } else { Text("这个节点暂时没有可预览的内容。").font(.system(size: 15)).foregroundStyle(.secondary) }
-            }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(16).frame(maxWidth: .infinity, alignment: .leading).readingPanelHeight("graph.preview", extra: 1)
         }.task(id: projectionRequest) {
             guard document == nil, let book = store.componentDataBook else { projection = nil; return }
             let request = projectionRequest, target = item.targetID, allowed = store.temporalBoundary.allowedUnitIDs

@@ -588,6 +588,8 @@ private struct CompactPluginRow: View {
     @EnvironmentObject var store: AppStore
     let plugin: PluginManifest
     @State private var operationError = ""
+    @State private var confirmsUninstall = false
+    @State private var uninstallBookID: String?
     var body: some View {
         SettingsContentGroup {
             VStack(alignment: .leading, spacing: 10) {
@@ -608,13 +610,31 @@ private struct CompactPluginRow: View {
                     }
                 }.help("展开查看\(plugin.name)的说明、类型、阅读方法与视图")
                     }
-                Toggle("启用", isOn: Binding(get: { store.book?.disabledPluginIDs.contains(plugin.id) != true }, set: { enabled in
-                    operationError = ""; Task { _ = await store.setPluginEnabled(enabled, id: plugin.id, onError: { operationError = $0 }) }
-                })).accessibilityLabel("启用\(plugin.name)").toggleStyle(.switch).controlSize(.large).disabled(store.isBusy)
-                    .help("启用或停用声明包；停用只隐藏其能力，已有内容会保留")
+                    HStack(spacing: 12) {
+                        Toggle("启用", isOn: Binding(get: { store.book?.disabledPluginIDs.contains(plugin.id) != true }, set: { enabled in
+                            operationError = ""; Task { _ = await store.setPluginEnabled(enabled, id: plugin.id, onError: { operationError = $0 }) }
+                        })).accessibilityLabel("启用\(plugin.name)").toggleStyle(.switch).controlSize(.large).disabled(store.isBusy)
+                            .help("启用或停用声明包，已有内容会保留")
+                        if plugin.isDisplayOnly {
+                            Button("卸载…") { uninstallBookID = store.bookID; confirmsUninstall = true }
+                                .buttonStyle(SettingsActionButtonStyle())
+                                .disabled(store.isBusy || store.isSavingDocument)
+                                .accessibilityIdentifier("plugin-uninstall-" + plugin.id)
+                        }
+                    }
             }
             if !operationError.isEmpty { settingsError(operationError) }
             }.padding(16)
+        }.confirmationDialog("卸载「\(plugin.name)」？", isPresented: $confirmsUninstall, titleVisibility: .visible) {
+            Button("卸载声明包", role: .destructive) {
+                guard let uninstallBookID, uninstallBookID == store.bookID,
+                      store.book?.plugins.contains(where: { $0.id == plugin.id && $0.version == plugin.version }) == true else { return }
+                operationError = ""
+                store.uninstallDisplayPlugin(plugin, onError: { operationError = $0 })
+            }.accessibilityIdentifier("plugin-confirm-uninstall-" + plugin.id)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会从本书移除该包提供的未编辑视图。已改过的视图、原文、笔记和整理成果会保留。")
         }
     }
 }

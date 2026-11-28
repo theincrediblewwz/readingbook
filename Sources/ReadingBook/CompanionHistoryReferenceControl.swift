@@ -46,7 +46,7 @@ struct CompanionHistoryReferenceControl: View {
                                         selection: Binding(get: { store.companionReferencedAnswerIDs.contains(value.id) }, set: { included in
                                             guard owner?.matches(store) == true else { return }; store.setReferencedAnswer(value.id, included: included, forCompanion: true)
                                         })) {
-                                        ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(value.content, bookID: store.bookID ?? "", project: store.book), presentationActiveOverride: true)
+                                        ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(value.content, bookID: store.bookID ?? "", project: store.book, compact: true), presentationActiveOverride: true)
                                     }
                                 }
                             }

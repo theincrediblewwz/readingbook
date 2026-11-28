@@ -128,4 +128,63 @@ final class MapViewportTests: XCTestCase {
         let old = try JSONDecoder().decode(ReadingWorkspaceSnapshot.self, from: Data(#"{"bookID":"b","sourceHash":"h","selectedObjectIDs":[],"selectedNodeIDs":[]}"#.utf8))
         XCTAssertNil(old.mapViewports); XCTAssertNil(old.timeWindows); XCTAssertNil(old.sourceScopeTitle)
     }
+    func testMapVisibilitySummaryUsesAdmittedUniqueMarksPartialRoutesAndSeparateGroups() async throws {
+        let units = [SourceUnit(id: "u1", order: 0, chapter: "一", page: 1, text: "甲地进攻乙地。"),
+                     SourceUnit(id: "u2", order: 1, chapter: "二", page: 2, text: "未分享丙地。")]
+        var b = BookProject(title: "通用范围", originalName: "s.txt", sourceHash: "h", units: units); PluginEngine.seed(&b)
+        let first = Evidence(unitID: "u1", quote: units[0].text), second = Evidence(unitID: "u2", quote: units[1].text)
+        b.entities = [.init(id: "a", typeID: "place", name: "甲地", evidence: [first]), .init(id: "b", typeID: "place", name: "乙地", evidence: [first]), .init(id: "secret-place", typeID: "place", name: "未分享丙地", evidence: [second])]
+        b.relations = [.init(id: "attack", fromID: "a", toID: "b", label: "进攻", evidence: [first]), .init(id: "return", fromID: "b", toID: "a", label: "返程", evidence: [first]), .init(id: "secret-route", fromID: "b", toID: "secret-place", label: "未分享行动", evidence: [second])]
+        let map = ReadingMapViewport(partID: "map", latitude: 30, longitude: 110, latitudeDelta: 3, longitudeDelta: 3,
+            objectIDs: ["a", "a", "secret-place"], visibleRouteIDs: ["attack", "attack", "secret-route"], projectedRouteIDs: ["attack", "return", "secret-route"],
+            markerGroups: [.init(id: "secret-place", objectIDs: ["b", "secret-place"], routeIDs: ["return", "secret-route"])])
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .page, in: b, context: .init(unitID: "u1", page: 1))
+        let ready = ReadingWorkspaceSnapshot(bookID: b.id, sourceHash: b.sourceHash, rendererID: "view", visibleObjects: .init(rendererID: "view", objectIDs: ["a"]), mapViewports: [map], observationStatus: .ready)
+        for status: ReadingWorkspaceObservationStatus? in [.ready, nil, .pending, .obscured] {
+            var view = ready; view.observationStatus = status
+            let frozen = view
+            var session = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: b,
+                hostTools: .init(viewActions: [], performViewAction: { _, _ in Data() }, readWorkspace: { frozen }))
+            let raw = try await session.execute(name: "workspace_context_get", arguments: [:], maximumBytes: 8000)
+            let row = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as! [String: Any], maps = row["mapViewports"] as! [[String: Any]]
+            if status == .ready {
+                let summary = try XCTUnwrap(maps.first?["visibilitySummary"] as? String)
+                for part in ["1 个独立对象标记", "确认有线段可见 1 条（含完整可见）", "中心线完整可见数未测",
+                             "已绘路线 2 条。", "其余已绘路线的画面可见程度未核实", "1 个合并标记"] {
+                    XCTAssertTrue(summary.contains(part))
+                }
+                let closed = session.closingWorkspaceObservation(row)
+                XCTAssertEqual((closed["mapViewports"] as? [[String: Any]])?.first?["visibilitySummary"] as? String, summary)
+            } else { XCTAssertTrue(maps.allSatisfy { $0["visibilitySummary"] == nil }) }
+            XCTAssertFalse(raw.contains("secret-place")); XCTAssertFalse(raw.contains("secret-route")); XCTAssertTrue(session.sourceExcerpts.isEmpty)
+        }
+    }
+
+    func testRouteVisibilityCountsDoNotMixScreenExtentWithPlottedScope() {
+        let viewport = ReadingMapViewport(partID: "map", latitude: 30, longitude: 110, latitudeDelta: 3, longitudeDelta: 3,
+            objectIDs: [], visibleRouteIDs: ["complete", "segment", "segment", "unshared"],
+            projectedRouteIDs: ["complete", "segment", "outside", "unmeasured", "unshared"],
+            fullyVisibleRouteIDs: ["complete", "unshared"], measuredRouteIDs: ["complete", "segment", "outside", "unshared"])
+        let visibility = viewport.routeVisibility(admitting: ["complete", "segment", "outside", "unmeasured", "not-drawn"])
+        XCTAssertEqual(visibility.projected, ["complete", "segment", "outside", "unmeasured"])
+        XCTAssertEqual(visibility.visible, ["complete", "segment"])
+        XCTAssertEqual(visibility.fullyVisible, ["complete"])
+        XCTAssertEqual(visibility.measuredCount, 3)
+        XCTAssertTrue(visibility.summary.contains("确认有线段可见 2 条（含完整可见）。其中中心线完整可见 1 条，部分可见 1 条。"))
+        XCTAssertTrue(visibility.summary.contains("已绘路线 4 条。已确认整条无可见线段 1 条。有 1 条已绘路线的画面可见程度未测。"))
+        XCTAssertEqual(viewport.routeCoverage("not-drawn"), .notDrawn)
+        XCTAssertEqual(viewport.routeCoverage("outside"), .notVisible)
+        XCTAssertEqual(viewport.routeCoverage("unmeasured"), .unverified)
+    }
+    func testMapClosingKeepsEachMapSummaryInsteadOfAddingTheirOverlappingCounts() throws {
+        let b = BookProject(title: "范围", originalName: "s.txt", sourceHash: "s", units: [.init(id: "u", order: 0, chapter: "一", page: 1, text: "对照正文。")])
+        let s = ReadingQuerySession(snapshot: try .freeze(scope: .book, in: b), history: [], loader: nil, providedDocuments: [:], project: b)
+        let maps: [[String: Any]] = [["partID": "a", "visibleObjectCount": 1, "visibilitySummary": "第一图：1个独立对象标记"],
+                                    ["partID": "b", "visibleObjectCount": 1, "visibilitySummary": "第二图：同一个对象的另一个视角"]]
+        let value = s.closingWorkspaceObservation(["status": "success", "mapViewports": maps])
+        let kept = value["mapViewports"] as! [[String: Any]]
+        XCTAssertEqual(kept.count, 2); XCTAssertEqual(kept[0]["visibilitySummary"] as? String, maps[0]["visibilitySummary"] as? String)
+        XCTAssertEqual(kept[1]["visibilitySummary"] as? String, maps[1]["visibilitySummary"] as? String)
+        XCTAssertNil(value["visibleObjectCount"])
+    }
 }

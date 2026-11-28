@@ -12,13 +12,7 @@ struct FrostLibraryView: View {
             ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 if store.books.isEmpty {
-                    VStack(spacing: 14) {
-                        BrandGlyph(name: "mark").frame(width: 36, height: 36).foregroundStyle(Palette.accent)
-                        Text("从一本书开始").font(.system(size: 18, weight: .semibold))
-                        Text("点击右上角导入，或把书拖进窗口。")
-                            .font(.system(size: 15)).foregroundStyle(.secondary)
-                        Text("PDF · EPUB · Markdown · TXT").font(.system(size: 13)).foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, minHeight: 250).padding(24).readingGlass(radius: 24)
+                    WelcomeView().frame(minHeight: 430)
                 } else if books.isEmpty {
                     EmptyState(title: "没有匹配的书", detail: "换一个关键词，或清空搜索查看全部书籍。", icon: "magnifyingglass")
                 } else {

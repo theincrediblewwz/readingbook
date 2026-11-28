@@ -3,6 +3,91 @@ import XCTest
 @testable import ReadingCore
 
 final class MapDisplayContextTests: XCTestCase {
+    func testPlaceSelectionDoesNotPretendToHaveAnEventOnlyDetailOwner() throws {
+        let book = try fixture(); var value = definition()
+        let projections = try CompositionRuntime.project(value, in: book)
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value, projections: projections, selectedIDs: ["a"]))
+        value.parts[1].sourceID = "places"
+        XCTAssertEqual(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value, projections: projections, selectedIDs: ["a"]), "details")
+        XCTAssertNil(CompositionRouteContext.detailPartID(eventID: "a", mapPartID: "map", definition: value, projections: projections, selectedIDs: ["a"]))
+    }
+
+    func testPlaceDetailOwnershipHonorsSelectionGroupVisibilityAndProjection() throws {
+        let book = try fixture(); var value = definition()
+        let projections = try CompositionRuntime.project(value, in: book)
+        value.parts[1].sourceID = "places"
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value, projections: projections, selectedIDs: []))
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value, projections: projections, selectedIDs: ["a"], collapsed: ["details"]))
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "missing", mapPartID: "map", definition: value, projections: projections, selectedIDs: ["missing"]))
+        value.parts[1].selectionGroup = "other"
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value, projections: projections, selectedIDs: ["a"]))
+    }
+    func testDockedDetailAlsoOwnsSelectionWithoutDuplicateMapPopup() throws {
+        let book = try fixture(); var value = definition()
+        value.layout[2].presentation = .docked
+        let projections = try CompositionRuntime.project(value, in: book)
+        value.parts[1].sourceID = "places"
+        XCTAssertEqual(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"]), "details")
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], collapsed: ["details"]))
+        value.layout[2] = .init(id: "details-node", kind: .tabs, children: ["other-node", "actual-node"])
+        value.layout.append(.init(id: "other-node", kind: .part, partID: "map"))
+        value.layout.append(.init(id: "actual-node", kind: .part, partID: "details"))
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], selectedTabs: ["details-node": "other-node"]))
+        XCTAssertEqual(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], selectedTabs: ["details-node": "actual-node"]), "details")
+    }
+
+    func testAlternateTabDoesNotManufactureAPopupFromAnotherSelectorsFocus() throws {
+        let book = try fixture(); var value = definition()
+        value.parts[1].sourceID = "places"
+        value.sources.removeAll { $0.id == "events" }
+        value.parts.append(.init(id: "alternate", primitive: .objectList, sourceID: "places"))
+        value.layout[2] = .init(id: "details-node", kind: .tabs, children: ["alternate-node", "actual-node"])
+        value.layout += [.init(id: "alternate-node", kind: .part, partID: "alternate"), .init(id: "actual-node", kind: .part, partID: "details")]
+        let projections = try CompositionRuntime.project(value, in: book), tabs = ["details-node": "alternate-node"]
+        XCTAssertNil(CompositionRouteContext.detailPartID(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], selectedTabs: tabs), "A configured hidden card is not visible evidence")
+        XCTAssertFalse(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], selectedTabs: tabs))
+        XCTAssertTrue(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], selectedTabs: tabs, explicitlyRequested: true), "A new map click still opens admitted details")
+        XCTAssertFalse(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], selectedTabs: ["details-node": "actual-node"], explicitlyRequested: true), "The visible matching card owns the detail")
+    }
+    func testMapWithoutAMatchingConsumerKeepsItsFallbackAndCanDismissIt() throws {
+        let book = try fixture(), value = definition(), projections = try CompositionRuntime.project(value, in: book)
+        XCTAssertTrue(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"]), "An event-only card must not swallow place details")
+        XCTAssertFalse(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], explicitlyRequested: true, dismissed: true))
+        XCTAssertFalse(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: []))
+        XCTAssertFalse(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "absent", definition: value,
+            projections: projections, selectedIDs: ["a"], explicitlyRequested: true))
+    }
+    func testCollapsedMatchingCardStaysQuietUntilAnotherMapClick() throws {
+        let book = try fixture(); var value = definition(); value.parts[1].sourceID = "places"
+        value.sources.removeAll { $0.id == "events" }
+        let projections = try CompositionRuntime.project(value, in: book)
+        XCTAssertFalse(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], collapsed: ["details"]))
+        XCTAssertTrue(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"], collapsed: ["details"], explicitlyRequested: true))
+    }
+    func testOtherSelectionGroupCannotClaimAPointFallback() throws {
+        let book = try fixture(); var value = definition()
+        value.parts[1].sourceID = "other-places"; value.parts[1].selectionGroup = "another"
+        value.sources.removeAll { $0.id == "events" }
+        value.sources.append(.init(id: "other-places", collection: .objects, scope: .book, typeIDs: ["place"], selectionGroup: "another"))
+        value.layout[2].presentation = .docked
+        let projections = try CompositionRuntime.project(value, in: book)
+        XCTAssertTrue(CompositionRouteContext.pointNeedsFallback(objectID: "a", mapPartID: "map", definition: value,
+            projections: projections, selectedIDs: ["a"]))
+    }
+
     private func fixture() throws -> BookProject {
         var book = BookProject(id: "context", title: "一次研究", originalName: "source.txt", sourceHash: "h", units: [
             .init(id: "u1", order: 0, chapter: "记录", page: 1, text: "完整研究。甲站校验。随后从甲站向乙站转运样本。"),
@@ -118,7 +203,7 @@ final class MapDisplayContextTests: XCTestCase {
         var other = definition; other.parts[1].selectionGroup = "different"
         XCTAssertNil(CompositionRouteContext.detailPartID(eventID: "e2", mapPartID: "map", definition: other, projections: projections, selectedIDs: ["e2"]))
         other = definition; other.layout[2].presentation = .docked
-        XCTAssertNil(CompositionRouteContext.detailPartID(eventID: "e2", mapPartID: "map", definition: other, projections: projections, selectedIDs: ["e2"]))
+        XCTAssertEqual(CompositionRouteContext.detailPartID(eventID: "e2", mapPartID: "map", definition: other, projections: projections, selectedIDs: ["e2"]), "details")
     }
     func testRouteContextFallsBackForNoEventHiddenRecordOrCollapsedCard() throws {
         let book = try fixture(), definition = definition(), projections = try CompositionRuntime.project(definition, in: book)

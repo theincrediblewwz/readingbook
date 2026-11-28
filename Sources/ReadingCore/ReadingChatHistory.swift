@@ -60,20 +60,31 @@ public struct ReadingChatContext: Codable, Hashable, Sendable {
 }
 
 public enum ReadingChatHistory {
+    /// A cheap request-local hash. Equality still compares every frozen field,
+    /// including the full ID lists; equal fingerprints alone grant no access.
+    private struct ContextKey: Hashable {
+        let context: ReadingChatContext
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.context == rhs.context }
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(context.scope); hasher.combine(context.sourceHash)
+            hasher.combine(context.scopeFingerprint); hasher.combine(context.avoidsSpoilers)
+            hasher.combine(context.unitIDs.count); hasher.combine(context.documentIDs.count)
+        }
+    }
     public static func automaticHistory(in project: BookProject, preferences: ReadingAnswerPreferences,
                                         snapshot: ReadingQuerySnapshot) -> [ChatMessage] {
         let matching = matchingMessages(in: project, preferences: preferences)
         guard !matching.isEmpty else { return [] }
         guard let current = try? ReadingChatContext(snapshot: snapshot, avoidsSpoilers: preferences.avoidsSpoilers) else { return [] }
         return automaticHistory(in: project, preferences: preferences, matching: matching, current: current,
-            freshBookContext: nil)
+            snapshot: snapshot, freshBookContext: nil)
     }
 
     static func automaticHistory(in input: FreshReadingAnswerInput) -> [ChatMessage] {
         let matching = matchingMessages(in: input.project, preferences: input.preferences)
         guard !matching.isEmpty else { return [] }
         return automaticHistory(in: input.project, preferences: input.preferences, matching: matching,
-            current: input.chatContext, freshBookContext: input.snapshot.scope == .book ? input.chatContext : nil)
+            current: input.chatContext, snapshot: input.snapshot, freshBookContext: input.snapshot.scope == .book ? input.chatContext : nil)
     }
 
     private static func matchingMessages(in project: BookProject, preferences: ReadingAnswerPreferences) -> [ChatMessage] {
@@ -85,7 +96,7 @@ public enum ReadingChatHistory {
 
     private static func automaticHistory(in project: BookProject, preferences: ReadingAnswerPreferences,
                                          matching: [ChatMessage], current: ReadingChatContext,
-                                         freshBookContext: ReadingChatContext?) -> [ChatMessage] {
+                                         snapshot: ReadingQuerySnapshot, freshBookContext: ReadingChatContext?) -> [ChatMessage] {
         let orders = Dictionary(project.units.map { ($0.id, $0.order) }, uniquingKeysWith: { first, _ in first })
         let cursor = current.unitIDs.compactMap { orders[$0] }.max()
         let documents = Set(current.documentIDs)
@@ -123,20 +134,46 @@ public enum ReadingChatHistory {
                     sources: sources, documents: notes)) == context.scopeFingerprint
             currentVersions[context] = valid; return valid
         }
-        func admitted(_ message: ChatMessage) -> Bool {
-            guard let context = message.readingContext, (!preferences.avoidsSpoilers || context.avoidsSpoilers), context.sourceHash == project.sourceHash,
+        var admissions: [ContextKey: Bool] = [:]
+        var currentSourcesValid: Bool?
+        func sameScopeWithAddedNotes(_ context: ReadingChatContext) -> Bool {
+            guard context.scope == current.scope,
+                  sameLiteralIDs(context.unitIDs, current.unitIDs),
+                  context.documentIDs.count < current.documentIDs.count else { return false }
+            // Reconstruct the *old* fingerprint from this exact current slice
+            // and the old explicitly shared note set. Adding a note must not
+            // erase the conversation, but removing/changing one cannot grant it.
+            if currentSourcesValid == nil { currentSourcesValid = (try? snapshot.sourceRanges(in: project)) != nil }
+            guard currentSourcesValid == true else { return false }
+            let notes = context.documentIDs.compactMap { documentsByID[$0] }
+            guard notes.count == context.documentIDs.count else { return false }
+            let fingerprint = try? ReadingChatContext.fingerprint(scope: context.scope, sourceHash: project.sourceHash,
+                sources: snapshot.sources.map { ($0.unitID, $0.textHash) }, documents: notes,
+                ranges: [.selection, .chapter, .range].contains(context.scope) ? snapshot.sources.compactMap(\.sourceRange) : nil)
+            return fingerprint == context.scopeFingerprint
+        }
+        func validate(_ context: ReadingChatContext) -> Bool {
+            guard (!preferences.avoidsSpoilers || context.avoidsSpoilers), context.sourceHash == project.sourceHash,
                   context.scopeFingerprint.count == 64, context.unitIDs.count <= BookImporter.maximumUnits,
                   Set(context.unitIDs).count == context.unitIDs.count, context.documentIDs.count <= 1024,
                   Set(context.documentIDs).count == context.documentIDs.count,
                   Set(context.documentIDs).isSubset(of: documents) else { return false }
             if current.scope == .selection || current.scope == .chapter || current.scope == .range || current.scope == .notes {
-                return context.scopeFingerprint == current.scopeFingerprint
+                return context.scopeFingerprint == current.scopeFingerprint || sameScopeWithAddedNotes(context)
             }
             guard sameVersion(context) else { return false }
             guard !context.unitIDs.isEmpty else { return false }
             if !preferences.avoidsSpoilers { return context.unitIDs.allSatisfy { orders[$0] != nil } }
             guard let cursor else { return false }
             return context.unitIDs.allSatisfy { orders[$0].map { $0 <= cursor } == true }
+        }
+        func admitted(_ message: ChatMessage) -> Bool {
+            guard let context = message.readingContext else { return false }
+            let key = ContextKey(context: context)
+            if let value = admissions[key] { return value }
+            let value = validate(context)
+            admissions[key] = value
+            return value
         }
         // Keep question/answer groups together; a safe-looking answer cannot
         // smuggle in an unscoped user question (or the other way around).

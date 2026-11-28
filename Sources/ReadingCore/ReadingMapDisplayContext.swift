@@ -60,15 +60,48 @@ public struct ReadingMapKindCatalog: Codable, Equatable, Sendable {
 public enum CompositionRouteContext {
     public static func detailPartID(eventID: String?, mapPartID: String, definition: CompositionDefinition,
                                     projections: [String: CompositionProjection], selectedIDs: Set<String>,
-                                    collapsed: Set<String> = []) -> String? {
-        guard let eventID, selectedIDs.contains(eventID),
+                                    collapsed: Set<String> = [], selectedTabs: [String: String] = [:]) -> String? {
+        guard let eventID else { return nil }
+        return detailPartID(objectID: eventID, kind: "event", mapPartID: mapPartID, definition: definition,
+            projections: projections, selectedIDs: selectedIDs, collapsed: collapsed, selectedTabs: selectedTabs)
+    }
+    /// A map may contain places while its configured detail card only accepts
+    /// events. Reuse a matching visible card; otherwise let the map show the
+    /// already admitted point summary, without fetching another fact source.
+    public static func detailPartID(objectID: String, kind: String? = nil, mapPartID: String, definition: CompositionDefinition,
+                                    projections: [String: CompositionProjection], selectedIDs: Set<String>,
+                                    collapsed: Set<String> = [], selectedTabs: [String: String] = [:]) -> String? {
+        matchingDetailPartID(objectID: objectID, kind: kind, mapPartID: mapPartID, definition: definition,
+            projections: projections, selectedIDs: selectedIDs, collapsed: collapsed, selectedTabs: selectedTabs, visibleOnly: true)
+    }
+
+    /// A list selection must not open a second detail when the reader changes
+    /// its configured card to a note. Direct map clicks can still inspect the
+    /// point; maps without a matching detail consumer keep their fallback.
+    public static func pointNeedsFallback(objectID: String, mapPartID: String, definition: CompositionDefinition,
+                                          projections: [String: CompositionProjection], selectedIDs: Set<String>,
+                                          collapsed: Set<String> = [], selectedTabs: [String: String] = [:],
+                                          explicitlyRequested: Bool = false, dismissed: Bool = false) -> Bool {
+        guard !dismissed, selectedIDs.contains(objectID), definition.canvasMapPart?.id == mapPartID,
+              detailPartID(objectID: objectID, mapPartID: mapPartID, definition: definition,
+                projections: projections, selectedIDs: selectedIDs, collapsed: collapsed, selectedTabs: selectedTabs) == nil else { return false }
+        return explicitlyRequested || matchingDetailPartID(objectID: objectID, kind: nil, mapPartID: mapPartID,
+            definition: definition, projections: projections, selectedIDs: selectedIDs,
+            collapsed: [], selectedTabs: [:], visibleOnly: false) == nil
+    }
+
+    private static func matchingDetailPartID(objectID: String, kind: String?, mapPartID: String, definition: CompositionDefinition,
+                                              projections: [String: CompositionProjection], selectedIDs: Set<String>,
+                                              collapsed: Set<String>, selectedTabs: [String: String], visibleOnly: Bool) -> String? {
+        guard selectedIDs.contains(objectID),
               let map = definition.parts.first(where: { $0.id == mapPartID && $0.primitive == .map }),
               definition.canvasMapPart?.id == mapPartID,
               let root = definition.layout.first(where: { $0.id == definition.rootID }) else { return nil }
         for id in root.children.dropFirst() {
-            guard let node = definition.layout.first(where: { $0.id == id }), node.presentation == .contextual else { continue }
-            for part in definition.parts(inLayout: id) where part.primitive == .objectDetail && part.selectionGroup == map.selectionGroup && !collapsed.contains(part.id) {
-                if projections[part.sourceID]?.items.contains(where: { $0.kind == "event" && ($0.objectID ?? $0.id) == eventID }) == true { return part.id }
+            guard definition.layout.contains(where: { $0.id == id }) else { continue }
+            let parts = visibleOnly ? definition.visibleParts(inLayout: id, selectedTabs: selectedTabs) : definition.parts(inLayout: id)
+            for part in parts where part.primitive == .objectDetail && part.selectionGroup == map.selectionGroup && !collapsed.contains(part.id) {
+                if projections[part.sourceID]?.items.contains(where: { (kind == nil || $0.kind == kind) && ($0.objectID ?? $0.documentID ?? $0.id) == objectID }) == true { return part.id }
             }
         }
         return nil

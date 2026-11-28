@@ -3,6 +3,25 @@ import XCTest
 @testable import ReadingCore
 
 final class WorkspaceMemoryTests: XCTestCase {
+    func testLegacyMapRegionKeepsItsPositionWithoutInventingCamera() throws {
+        let old = Data(#"{"latitude":30.2,"longitude":109.7,"latitudeDelta":21.8,"longitudeDelta":48.4}"#.utf8)
+        let memory = try JSONDecoder().decode(WorkspaceMapMemory.self, from: old)
+        XCTAssertTrue(memory.isValid); XCTAssertNil(memory.camera)
+        XCTAssertEqual(memory.latitude, 30.2); XCTAssertEqual(memory.longitudeDelta, 48.4)
+    }
+    func testActualMapCameraRoundTripsWithoutRefittingRegion() throws {
+        let camera = WorkspaceMapCameraMemory(latitude: 30.1, longitude: 110.2, distance: 234567.8, heading: 35, pitch: 42)
+        let map = WorkspaceMapMemory(latitude: 30.2, longitude: 110.3, latitudeDelta: 3.2, longitudeDelta: 5.6, camera: camera)
+        let restored = try JSONDecoder().decode(WorkspaceMapMemory.self, from: JSONEncoder().encode(map))
+        XCTAssertEqual(restored, map); XCTAssertEqual(restored.camera, camera); XCTAssertTrue(restored.camera!.isValid)
+        var bad = camera; bad.distance = .infinity; XCTAssertFalse(bad.isValid)
+        bad = camera; bad.pitch = 95; XCTAssertFalse(bad.isValid)
+        bad = camera; bad.heading = -1; XCTAssertFalse(bad.isValid)
+        bad = camera; bad.latitude = 91; XCTAssertFalse(bad.isValid)
+        var fallback = map; fallback.camera = bad
+        XCTAssertTrue(fallback.isValid)
+        XCTAssertFalse(fallback.camera!.isValid)
+    }
     func testPDFDirectionDecodesOldMemoryWithoutChangingPosition() throws {
         let old = Data(#"{"page":8,"location":{"x":0.2,"y":0.6},"scale":2.5,"fitMode":"custom","continuous":false,"thumbnails":true}"#.utf8)
         let memory = try JSONDecoder().decode(WorkspacePDFMemory.self, from: old)

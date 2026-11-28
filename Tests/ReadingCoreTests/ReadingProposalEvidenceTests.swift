@@ -56,6 +56,96 @@ final class ReadingProposalEvidenceTests: XCTestCase {
         XCTAssertNoThrow(try session.validateProposal(name: "knowledge_changes_propose", data: expanded))
         XCTAssertTrue(String(decoding: expanded, as: UTF8.self).contains("曹操走至五更。"))
     }
+
+    func testIdentityAndLiteralEvidenceAreReportedTogether() throws {
+        let session = try session()
+        let data = Data(#"{"batch":{"knowledge":{"anchors":[{"clientID":"witness","unitID":"unit-000001","quote":"曹操走至五更。"}],"relations":[{"id":"edge","fromID":"missing","toID":"also-missing","label":"叙述","evidence":[{"unitID":"unit-000001","quote":"黃蓋火攻。"}]}]}}}"#.utf8)
+        do { _ = try session.preflightProposal(name: "knowledge_changes_propose", data: data); XCTFail("Invalid draft accepted") }
+        catch let error as ReadingProposalPreflightError {
+            XCTAssertTrue(error.issues.contains { $0["path"] as? String == "$.batch.knowledge.relations[0].fromID" })
+            XCTAssertEqual(error.issues.first { $0["path"] as? String == "$.batch.knowledge.anchors[0]" }?["matchingSuppliedUnitID"] as? String, "unit-000002")
+        }
+    }
+
+    func testSharedNameWithinOneDraftPointsToBothEditableAliases() throws {
+        let session = try session()
+        func row(_ id: String, type: String, alias: String) -> [String: Any] {
+            ["id": id, "create": true, "typeID": type, "name": id, "aliases": [id, alias],
+             "summary": "", "properties": [String: String](), "evidence": [["unitID": "unit-000001", "quote": "黃蓋火攻。"]]]
+        }
+        let first = row("river-a", type: "river", alias: "Ａ河口")
+        let second = row("river-b", type: "river", alias: "A河口")
+        let separate = row("place", type: "place", alias: "A河口")
+        let types: [[String: Any]] = ["river", "place"].map { ["id": $0, "create": true, "name": $0, "icon": "pin", "fields": []] }
+        let arguments: [String: Any] = ["batch": ["knowledge": ["types": types, "entities": [first, second, separate]]]]
+        let data = try JSONSerialization.data(withJSONObject: arguments)
+        let prepared = try ReadingProposalPreparation.prepare(name: "knowledge_changes_propose", arguments: data)
+        do { _ = try session.preflightProposal(name: "knowledge_changes_propose", data: prepared.arguments); XCTFail("Ambiguous alias accepted") }
+        catch let error as ReadingProposalPreflightError {
+            XCTAssertEqual(error.issues.count, 1)
+            let issue = try XCTUnwrap(error.issues.first)
+            XCTAssertEqual(issue["path"] as? String, "/batch/knowledge/entities/1/aliases/1")
+            XCTAssertEqual(issue["conflictingPath"] as? String, "/batch/knowledge/entities/0/aliases/1")
+            XCTAssertNil(issue["id"])
+            let draft = ReadingToolDraft(tool: "knowledge_changes_propose", arguments: data)
+            let revision = try draft.applying(["draftID": draft.id, "edits": [["operation": "remove", "path": issue["path"]!]]])
+            let revised = try ReadingProposalPreparation.prepare(name: "knowledge_changes_propose", arguments: JSONSerialization.data(withJSONObject: revision))
+            XCTAssertNoThrow(try session.preflightProposal(name: "knowledge_changes_propose", data: revised.arguments))
+        }
+    }
+
+    func testInlineCreationUsesTheSameExplicitIDsAndGuardsAsTheLegacyForm() throws {
+        let row = #"{"batch":{"knowledge":{"types":[{"id":"person","name":"人物","icon":"person","fields":[],"create":true}],"entities":[{"id":"officer","typeID":"person","name":"将领","summary":"","aliases":[],"properties":{},"evidence":[{"unitID":"unit-000001","quote":"黃蓋火攻。"}],"create":true}],"events":[{"id":"incident","name":"火攻","summary":"","dateText":"","placeIDs":[],"participantIDs":["officer"],"evidence":[{"unitID":"unit-000001","quote":"黃蓋火攻。"}],"create":true}],"relations":[{"id":"edge","fromID":"officer","toID":"incident","label":"参与","evidence":[{"unitID":"unit-000001","quote":"黃蓋火攻。"}],"create":true}],"newTypeIDs":["person"]}}}"#
+        let converted = try ReadingProposalTools.decode(name: "knowledge_changes_propose", arguments: Data(row.utf8)).knowledge
+        XCTAssertEqual(converted?.newEntityIDs, ["officer"]); XCTAssertEqual(converted?.newEventIDs, ["incident"])
+        XCTAssertEqual(converted?.newRelationIDs, ["edge"]); XCTAssertEqual(converted?.newTypeIDs, ["person"])
+        let flags = row.replacingOccurrences(of: #"{"batch":#"#, with: #"{"saveNewOnly":true,"batch":#"#)
+        let prepared = try ReadingProposalPreparation.prepare(name: "knowledge_changes_propose", arguments: Data(flags.utf8))
+        XCTAssertNoThrow(try session().preflightProposal(name: "knowledge_changes_propose", data: prepared.arguments))
+        let malformed = row.replacingOccurrences(of: #""create":true"#, with: #""create":1"#)
+        XCTAssertThrowsError(try ReadingProposalTools.decode(name: "knowledge_changes_propose", arguments: Data(malformed.utf8))) { error in
+            XCTAssertEqual((error as? ReadingToolArgumentError)?.issues.first?["path"] as? String, "/batch/knowledge/types/0/create")
+        }
+        let absent = row.replacingOccurrences(of: #","create":true"#, with: "")
+        XCTAssertThrowsError(try session().preflightProposal(name: "knowledge_changes_propose", data: Data(absent.utf8)))
+    }
+
+    func testNumberedShortExcerptsRespectTheSelectedTextAndRejectAmbiguousEvidence() throws {
+        let excerpt = "A distinct sentence belongs here. Another observation concerns the salty air. Repeated sentence here."
+        let text = "An unshared beginning. " + excerpt + " An unshared ending. Repeated sentence here."
+        let book = BookProject(title: "Field notes", originalName: "notes.txt", sourceHash: "proposal-citations",
+            units: [.init(id: "page", order: 0, chapter: "Notes", page: 1, text: text)])
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .selection, in: book, context: .init(unitID: "page", selectedText: excerpt, page: 1))
+        var query = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: book)
+        XCTAssertNil(try ReadingProposalEvidenceContext.make(in: query))
+        _ = try query.initialSource(maximumBytes: 5_000)
+        let context = try XCTUnwrap(ReadingProposalEvidenceContext.make(in: query, maximumBytes: 650))
+        XCTAssertTrue(context.text.contains("salty air"))
+        XCTAssertFalse(context.text.contains("unshared") || context.text.contains("Repeated sentence here"))
+        XCTAssertLessThanOrEqual(context.text.utf8.count, 650)
+        let witness = try XCTUnwrap(context.references.first(where: { $0.value.quote.contains("salty air") }))
+        let arguments = try JSONSerialization.data(withJSONObject: ["anchors": [["clientID": "witness", "sourceRef": witness.key]]])
+        XCTAssertThrowsError(try query.resolveSourceReferences(in: arguments))
+        query.sourceReferences.merge(context.references) { prior, _ in prior }
+        try query.retainAnswerQuote(witness.value)
+        XCTAssertEqual(query.admittedAnswerQuote(witness.key), witness.value)
+        let decoded = try ReadingProposalTools.decode(name: "knowledge_changes_propose", arguments: query.resolveSourceReferences(in: arguments))
+        XCTAssertEqual(decoded.knowledge?.anchors?.first?.quote, witness.value.quote)
+        query.sourceExcerpts = []
+        XCTAssertThrowsError(try query.resolveSourceReferences(in: arguments))
+    }
+
+    func testShortExcerptIndexKeepsTitlesAndClippedPagesFromEndingAQuote() throws {
+        let text = "idden beginning of a paragraph. The observer, Mr. Gray, recorded the depth. She checked a shorter mark. Another fragment that stops before its"
+        let book = BookProject(title: "Field notes", originalName: "depth.txt", sourceHash: "sentence-endings",
+            units: [.init(id: "page", order: 0, chapter: "Notes", page: 1, text: text)])
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: book)
+        var query = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: book)
+        _ = try query.initialSource(maximumBytes: 5_000, preloadWholeScope: true)
+        let references = try XCTUnwrap(ReadingProposalEvidenceContext.make(in: query)).references.values.map(\.quote)
+        XCTAssertTrue(references.contains("The observer, Mr. Gray, recorded the depth."))
+        XCTAssertFalse(references.contains { $0.hasSuffix("Mr.") || $0.hasPrefix("idden") || $0.hasSuffix("before its") })
+    }
     func testFinalPackingPrefersToolReferencedTextAndSuppliesExactCitation() throws {
         var session = try session()
         session.sourceExcerpts.append(("unit-000003", String(repeating: "不相关尾页", count: 1000)))
@@ -204,7 +294,7 @@ final class ReadingProposalEvidenceTests: XCTestCase {
             XCTAssertEqual(error.issues[0]["path"], "$.batch.knowledge.eventMetadata[0].assertion")
             XCTAssertEqual(error.issues[0]["currentValue"], "explicit")
             XCTAssertEqual(error.issues[0]["proposedValue"], "inferred")
-            XCTAssertTrue(error.issues[0]["reason"]?.contains("extent.assertion") == true)
+            XCTAssertTrue(error.issues[0]["reason"]?.contains("inferredDate") == true)
         }
         XCTAssertNoThrow(try query.validateProposal(name: "knowledge_changes_propose", data: proposal("explicit")))
         XCTAssertEqual(query.project?.temporalKnowledge?.eventMetadata.first?.assertion, .explicit)

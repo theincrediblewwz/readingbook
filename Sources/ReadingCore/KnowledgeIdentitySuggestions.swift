@@ -53,7 +53,7 @@ public enum KnowledgeIdentitySuggestions {
         return simplified.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.punctuationCharacters.contains($0) }
             .map(String.init).joined()
     }
-    private static func editDistance(_ lhs: String, _ rhs: String, maximum: Int) -> Int {
+    static func editDistance(_ lhs: String, _ rhs: String, maximum: Int) -> Int {
         let a = Array(lhs), b = Array(rhs)
         guard abs(a.count - b.count) <= maximum else { return maximum + 1 }
         var previous = Array(0...b.count)

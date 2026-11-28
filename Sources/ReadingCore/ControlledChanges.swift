@@ -22,6 +22,16 @@ public struct ControlledWriteGrant: Hashable, Sendable {
     public let requiresReceipts: Bool
     public let reason: String
     public let expiresAt: Date
+
+    /// A grant may revise its own newly created output, never another task's
+    /// unshared notes. Hash checks and explicit edit review still apply.
+    func editableDocuments(in project: BookProject) -> Set<String> {
+        guard project.id == bookID, project.sourceHash == sourceHash else { return editableDocumentIDs }
+        let created = (project.controlledChanges?.receipts ?? []).filter {
+            $0.originBookID == bookID && $0.grantID == id && $0.undoneAt == nil
+        }.reduce(into: Set<String>()) { $0.formUnion($1.createdDocumentIDs) }
+        return editableDocumentIDs.union(created.intersection(project.activeDocuments.map(\.id)))
+    }
 }
 
 public struct ProposedSourceAnchor: Codable, Sendable {
@@ -35,6 +45,27 @@ public struct ProposedSourceAnchor: Codable, Sendable {
     }
 }
 
+public struct EventPlaceLink: Codable, Sendable {
+    public struct SpellingMatch: Codable, Sendable {
+        public var placeID: String
+        public var unitID: String
+        public var sourceName: String
+
+        public init(placeID: String, unitID: String, sourceName: String) {
+            self.placeID = placeID; self.unitID = unitID; self.sourceName = sourceName
+        }
+    }
+    public var eventID: String
+    public var placeIDs: [String]
+    public var spellingMatches: [SpellingMatch]?
+
+    public init(eventID: String, placeIDs: [String], spellingMatches: [SpellingMatch]? = nil) {
+        self.eventID = eventID
+        self.placeIDs = placeIDs
+        self.spellingMatches = spellingMatches
+    }
+}
+
 /// New-ID lists explicitly distinguish client aliases from existing host IDs.
 /// New temporal and reading records are append-only, with client IDs remapped.
 public struct ControlledKnowledgeChanges: Codable, Sendable {
@@ -45,6 +76,7 @@ public struct ControlledKnowledgeChanges: Codable, Sendable {
     public var types: [EntityType]?
     public var entities: [KnowledgeEntity]?
     public var events: [KnowledgeEvent]?
+    public var eventPlaceLinks: [EventPlaceLink]?
     public var relations: [KnowledgeRelation]?
     public var anchors: [ProposedSourceAnchor]?
     public var presences: [EntityPresence]?
@@ -56,8 +88,10 @@ public struct ControlledKnowledgeChanges: Codable, Sendable {
     public init(types: [EntityType]? = nil, entities: [KnowledgeEntity]? = nil, events: [KnowledgeEvent]? = nil, relations: [KnowledgeRelation]? = nil,
                 newTypeIDs: [String]? = nil, newEntityIDs: [String]? = nil, newEventIDs: [String]? = nil, newRelationIDs: [String]? = nil,
                 anchors: [ProposedSourceAnchor]? = nil, presences: [EntityPresence]? = nil, participations: [Participation]? = nil,
-                eventMetadata: [EventTemporalMetadata]? = nil, relationMetadata: [RelationTemporalMetadata]? = nil, layers: [ReadingLayer]? = nil, alignments: [ReferenceAlignment]? = nil) {
+                eventMetadata: [EventTemporalMetadata]? = nil, relationMetadata: [RelationTemporalMetadata]? = nil, layers: [ReadingLayer]? = nil,
+                alignments: [ReferenceAlignment]? = nil, eventPlaceLinks: [EventPlaceLink]? = nil) {
         self.types = types; self.entities = entities; self.events = events; self.relations = relations
+        self.eventPlaceLinks = eventPlaceLinks
         self.newTypeIDs = newTypeIDs; self.newEntityIDs = newEntityIDs; self.newEventIDs = newEventIDs; self.newRelationIDs = newRelationIDs
         self.anchors = anchors; self.presences = presences; self.participations = participations; self.eventMetadata = eventMetadata; self.relationMetadata = relationMetadata; self.layers = layers; self.alignments = alignments
     }
@@ -177,6 +211,11 @@ public struct ControlledChangeReceipt: Codable, Identifiable, Sendable {
     public var createdAt: Date; public var undoneAt: Date?
     public var idMap: [String: String]; public var groups: [ControlledChangeGroup]
     public var patches: [ControlledRecordPatch]; public var documents: [ControlledDocumentReceipt]
+
+    var createdDocumentIDs: Set<String> {
+        let added = Set(patches.filter { $0.collection == .documents && $0.before == nil && $0.after != nil }.map(\.id))
+        return Set(documents.filter { $0.beforeHash == nil }.map(\.documentID)).intersection(added)
+    }
 
     /// A bounded wire receipt should hand useful object identities back before
     /// long technical anchor IDs. The complete canonical mapping is unchanged.

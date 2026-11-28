@@ -109,10 +109,46 @@ public enum ReaderCollectionRuntime {
         }
         // Stored companion records also remain explicit, independently
         // selectable references after being moved into history.
-        for id in project.readerCollections?.archivedCompanionIDs ?? [] {
-            if let value = reference(id, in: project) { result.append(value) }
-        }
+        result.append(contentsOf: references(for: project.readerCollections?.archivedCompanionIDs ?? [], in: project))
         return result
+    }
+
+    /// One transient lookup for a displayed batch. Caller order, repeated IDs,
+    /// first stored matches and original anchor order match individual reads.
+    /// This is presentation data, not a cache or an additional source grant.
+    public static func references(for ids: [String], in project: BookProject) -> [ReadingAnswerReference] {
+        guard !ids.isEmpty else { return [] }
+        let wanted = Set(ids)
+        var found: [String: ReadingAnswerReference] = [:]
+        if ids.contains(where: { $0.hasPrefix("chat:") }) {
+            var question: String?
+            for message in project.chats {
+                if message.role == "user" { question = message.content }
+                let id = "chat:" + message.id
+                if message.role == "assistant", wanted.contains(id), found[id] == nil {
+                    found[id] = .init(id: id, title: String((question ?? message.content).prefix(100)), content: message.content, evidence: message.evidence)
+                }
+            }
+        }
+        var companion: [String: (title: String, body: String, anchors: [String])] = [:]
+        for layer in project.readingExperience?.layers ?? [] {
+            let id = "layer:" + layer.id
+            if wanted.contains(id), companion[id] == nil { companion[id] = (layer.title, layer.markdown, layer.sourceAnchorIDs) }
+        }
+        for alignment in project.readingExperience?.alignments ?? [] {
+            let id = "alignment:" + alignment.id
+            if wanted.contains(id), companion[id] == nil { companion[id] = (alignment.title, alignment.markdown, alignment.sourceAnchorIDs) }
+        }
+        let wantedAnchors = Set(companion.values.flatMap(\.anchors))
+        var anchors: [String: [(offset: Int, evidence: Evidence)]] = [:]
+        for (offset, anchor) in (project.readingExperience?.anchors ?? []).enumerated() where wantedAnchors.contains(anchor.id) {
+            anchors[anchor.id, default: []].append((offset, Evidence(unitID: anchor.unitID, quote: anchor.quote)))
+        }
+        for (id, record) in companion {
+            let evidence = Set(record.anchors).flatMap { anchors[$0] ?? [] }.sorted { $0.offset < $1.offset }.map(\.evidence)
+            found[id] = .init(id: id, title: record.title, content: record.body, evidence: evidence)
+        }
+        return ids.compactMap { found[$0] }
     }
 
     private static func evidence(_ ids: [String], in project: BookProject) -> [Evidence] {

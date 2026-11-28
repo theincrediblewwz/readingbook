@@ -23,7 +23,10 @@ public struct ReadingAnswerPreferences: Codable, Hashable, Sendable {
     /// Derived memories from another mode must never become this mode's context.
     public var contextIdentity: String { interaction.rawValue + ":" + style.rawValue + ":" + (avoidsSpoilers ? "current" : "open") }
 
-    static let readingToolNames: Set<String> = ["source_outline", "source_search", "source_read", "source_locate", "objects_search", "object_get", "documents_list", "documents_search", "document_read", "conversation_search", "conversation_read", "components_list", "component_show", "tool_draft_repair"]
+    /// Display actions change the reader's view, not shared facts or documents.
+    /// Keep this explicit so a future write action cannot enter reading mode.
+    static let readingViewNames: Set<String> = ["view_select", "view_focus", "view_set_time_window", "view_show_event", "map_fit_objects", "graph_focus", "panel_present"]
+    static let readingToolNames: Set<String> = Set(["source_outline", "source_search", "source_read", "source_locate", "objects_search", "object_get", "relations_list", "documents_list", "documents_search", "document_read", "conversation_search", "conversation_read", "components_list", "component_show", "tool_draft_repair", "workspace_context_get", "visible_objects_list", "workspace_content_read"]).union(readingViewNames)
 
     var voiceInstructions: String {
         let voice = style == .mentor

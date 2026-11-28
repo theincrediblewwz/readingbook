@@ -39,6 +39,10 @@ struct FloatingGraphWorkspace<Surface: View>: View {
     @State private var collapsed = false
     @State private var viewport = CGSize.zero
     @State private var savedOrigin: CGPoint?
+    @State private var preferredSize: CGSize?
+    @State private var naturalHeight: CGFloat?
+    @State private var resizeStart: CGRect?
+    @State private var resizeFrame: CGRect?
     @State private var dragOrigin: CGPoint?
     @State private var dragPosition: CGPoint?
     @State private var pointerEpoch = 0
@@ -53,10 +57,16 @@ struct FloatingGraphWorkspace<Surface: View>: View {
         self.select = select; self.open = open; self.surface = surface
     }
 
-    private var panelWidth: CGFloat { min(ReadingLayout.nodeBrowserWidth, max(220, viewport.width - margin * 2)) }
-    private var fullHeight: CGFloat { max(220, min(770, viewport.height - topReserve - 104)) }
+    private var sizingScopeID: String { (store.workspaceMemoryKey ?? "unbound") + "|graph-browser." + memoryID }
+    private var panelWidth: CGFloat { min(resizeFrame?.width ?? preferredSize?.width ?? ReadingLayout.nodeBrowserWidth, max(220, viewport.width - margin * 2)) }
+    private var fullHeight: CGFloat {
+        PanelContentSizing.height(natural: naturalHeight, manual: resizeFrame?.height ?? preferredSize?.height,
+            fallback: min(770, viewport.height - topReserve - 104), minimum: 120,
+            maximum: max(0, viewport.height - topReserve - 36))
+    }
     private var panelHeight: CGFloat { collapsed ? 56 : fullHeight }
     private var panelFrame: CGRect {
+        if let resizeFrame { return resizeFrame }
         let origin = clamp(dragPosition ?? savedOrigin ?? CGPoint(x: viewport.width - panelWidth - margin, y: topReserve + 12))
         return CGRect(x: origin.x, y: origin.y, width: panelWidth, height: panelHeight)
     }
@@ -104,7 +114,7 @@ struct FloatingGraphWorkspace<Surface: View>: View {
             .onChange(of: store.workspaceAICommand) { _, command in
                 guard let command, command.name == "panel_present",
                       let args = try? JSONSerialization.jsonObject(with: command.arguments) as? [String: Any], args["panelID"] as? String == memoryID else { return }
-                guard dragOrigin == nil else { store.acknowledgeViewCommand(command, status: "busy", message: "节点面板正在拖动。"); return }
+                guard dragOrigin == nil, resizeStart == nil else { store.acknowledgeViewCommand(command, status: "busy", message: "节点面板正在拖动。"); return }
                 switch args["state"] as? String {
                 case "open": animate { shown = true; collapsed = false }
                 case "collapse": animate { shown = true; collapsed = true }
@@ -119,8 +129,36 @@ struct FloatingGraphWorkspace<Surface: View>: View {
             GraphNodeBrowser(items: items, selectedNodeID: selectedNodeID, height: fullHeight, select: select, open: open,
                              close: { animate { shown = false }; cancelDrag() }, collapsed: collapsed,
                              toggleCollapsed: { cancelDrag(); animate { collapsed.toggle() } }, width: panelWidth,
-                             dragEpoch: pointerEpoch, beginDrag: beginDrag, drag: updateDrag, cancelDrag: cancelDrag)
+                             dragEpoch: pointerEpoch, beginDrag: beginDrag, drag: updateDrag, cancelDrag: cancelDrag,
+                             resetSize: { preferredSize = nil; saveMemory() })
+                .readingPanelSizing(sizingScopeID, combine: { values in
+                    values.reduce(0) { $0 + ($1.key == "graph.list" ? min(320, $1.value) : $1.value) }
+                }) { value in
+                    withAnimation(dragOrigin == nil && resizeStart == nil ? ReadingPanelMotion.sizing(reduce: reduceMotion) : nil) { naturalHeight = value }
+                }
+                .overlay { if !collapsed {
+                    FloatingPanelResizeHandles(title: "节点清单", epoch: pointerEpoch,
+                        begin: { resizeStart = panelFrame }, resize: resize, cancel: cancelDrag)
+                } }
+                // Capture the sizing receiver and resize perimeter together
+                // with the glass surface. Preferences from a reparented body
+                // cannot reach modifiers left on its original placeholder.
+                .workspaceFloatingWindow("graph.node-browser", size: CGSize(width: panelWidth, height: panelHeight), title: "节点清单", icon: "point.3.connected.trianglepath.dotted")
                 .position(x: panelFrame.midX, y: panelFrame.midY).transition(.opacity)
+        }
+    }
+    private func resize(_ delta: CGSize, _ direction: FloatingPanelResizeDirection, _ ended: Bool) {
+        guard let start = resizeStart else { return }
+        let bounds = CGRect(x: margin, y: topReserve + 12,
+            width: max(0, viewport.width - margin * 2), height: max(0, viewport.height - topReserve - 12 - margin))
+        let frame = FloatingPanelResizeGeometry.resizedFrame(from: start, delta: delta, direction: direction,
+            in: bounds, minimum: CGSize(width: 280, height: 180))
+        var transaction = Transaction(); transaction.animation = nil
+        withTransaction(transaction) {
+            if ended {
+                preferredSize = frame.size; savedOrigin = frame.origin; resizeStart = nil; resizeFrame = nil
+                saveMemory()
+            } else { resizeFrame = frame }
         }
     }
     private func clamp(_ origin: CGPoint) -> CGPoint {
@@ -139,18 +177,20 @@ struct FloatingGraphWorkspace<Surface: View>: View {
     }
     private func cancelDrag() {
         var transaction = Transaction(); transaction.animation = nil
-        withTransaction(transaction) { dragOrigin = nil; dragPosition = nil; pointerEpoch &+= 1 }
+        withTransaction(transaction) { dragOrigin = nil; dragPosition = nil; resizeStart = nil; resizeFrame = nil; pointerEpoch &+= 1 }
     }
     private func animate(_ action: () -> Void) { withAnimation(ReadingMotion.animation(reduce: reduceMotion)) { action() } }
     private func restoreMemory(defaultShown: Bool) {
         memoryScope = store.workspaceMemoryKey
+        cancelDrag()
         let saved = store.workspaceMemory.panels[memoryID]
+        preferredSize = saved?.size.flatMap { $0.isValid ? CGSize(width: $0.width, height: $0.height) : nil }
         shown = saved?.isPresented ?? defaultShown; collapsed = saved?.collapsed ?? false
         savedOrigin = saved?.origin.map { clamp(CGPoint(x: $0.x, y: $0.y)) }
     }
     private func saveMemory() {
         guard let memoryScope else { return }
-        let saved = WorkspacePanelMemory(origin: savedOrigin.map { WorkspacePoint(x: $0.x, y: $0.y) }, isPresented: shown, collapsed: collapsed)
+        let saved = WorkspacePanelMemory(origin: savedOrigin.map { WorkspacePoint(x: $0.x, y: $0.y) }, isPresented: shown, collapsed: collapsed, size: preferredSize.map { WorkspaceSize(width: $0.width, height: $0.height) })
         store.updateWorkspaceMemory({ $0.panels[memoryID] = saved }, expectedKey: memoryScope)
     }
 }

@@ -50,6 +50,36 @@ check('untrusted-html-stays-disabled', '<script>window.stolen=1</script>\n<img s
 check('unrelated-link-label-and-url-stay-rendered', '[原文](readingbook://book/book-id/unit/u1)', {}, html => {
   assert(html.includes('readingbook://book/book-id/unit/u1')); assert(html.includes('原文'));
 });
+check('compact-citation-keeps-full-title-and-native-destination', '[1](readingbook://book/b/document/n "readingbook-citation:笔记：完整标题")', {}, html => {
+  assert(html.includes('class="reference-citation"')); assert(html.includes('href="readingbook://book/b/document/n"'));
+  assert(html.includes('title="笔记：完整标题（点击打开）"')); assert(html.includes('aria-label="查看笔记：完整标题，点击打开"'));
+  assert(html.includes('>1</a>')); assert(!html.includes('>完整标题</a>'));
+});
+check('authored-reference-link-keeps-label-and-title', '[自己的名字](readingbook://book/b/document/n "自己的提示")', {}, html => {
+  assert(!html.includes('reference-citation')); assert(html.includes('>自己的名字</a>')); assert(html.includes('title="自己的提示"'));
+});
+check('external-title-marker-is-not-compact-and-html-is-escaped', '[1](https://example.test "readingbook-citation:笔记：<script>bad</script>")', {}, html => {
+  assert(!html.includes('class="reference-citation"')); assert(!html.includes('<script>')); assert(html.includes('&lt;script&gt;'));
+});
+const adjacent = '按**故事顺序（原文先后）**存的';
+check('conversation-cjk-adjacent-strong-preserves-source-offsets', adjacent,
+  { readingContext: 'conversation', sourceText: adjacent }, html => {
+    assert(html.includes('<strong><span data-source-start="3" data-source-end="13">故事顺序（原文先后）</span></strong>'));
+    assert(!html.includes('**'));
+  });
+check('companion-cjk-quote-and-terminal-punctuation', '见**「说明」**之后，再读**原文。**随后继续。',
+  { readingContext: 'companion' }, html => assert(html.includes('见<strong>「说明」</strong>之后，再读<strong>原文。</strong>随后继续。')));
+check('conversation-cjk-astral-neighbor-and-separate-spans', '𠮷**（乙）**𠮷**「丁」**戊',
+  { readingContext: 'conversation' }, html => assert(html.includes('𠮷<strong>（乙）</strong>𠮷<strong>「丁」</strong>戊')));
+check('authored-book-markdown-keeps-standard-delimiters', adjacent,
+  { readingContext: 'source' }, html => { assert(html.includes(adjacent)); assert(!html.includes('<strong>')); });
+check('conversation-escaped-stars-code-and-unpaired-stars-stay-literal', '甲\\*\\*（乙）\\*\\*丙\n\n`甲**（乙）**丙`\n\n甲**（未闭合）乙\n\n```\n甲**（乙）**丙\n```',
+  { readingContext: 'conversation' }, html => {
+    assert(!html.includes('<strong>')); assert(html.includes('<code>甲**（乙）**丙</code>'));
+    assert(html.includes('甲**（未闭合）乙'));
+  });
+check('conversation-latin-emphasis-boundaries-stay-standard', 'ab**(cd)**ef **plain**',
+  { readingContext: 'conversation' }, html => assert(html.includes('ab**(cd)**ef <strong>plain</strong>')));
 const output = path.resolve(root, process.argv[2] || 'logs/ci-markdown-bridge/provenance/result.json');
 assert(output.startsWith(path.join(root, 'logs') + path.sep), 'Evidence must stay in workspace/logs');
 assert(!fs.existsSync(output), 'Keep old results; choose a fresh output file');

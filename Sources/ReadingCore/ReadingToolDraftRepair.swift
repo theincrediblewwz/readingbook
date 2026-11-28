@@ -8,12 +8,16 @@ struct ReadingToolDraft {
     let tool: String
     let arguments: Data
     var rawJSON = false
+    var feedback: String?
+    var verifiedDatePaths: [String] = []
 
     var offer: [String: Any] {
-        ["draftID": id, "tool": tool, "editTool": ReadingQueryToolCatalog.draftRepairName,
+        var details: [String: Any] = ["draftID": id, "tool": tool, "editTool": ReadingQueryToolCatalog.draftRepairName,
          "format": rawJSON ? "json_text" : "json_object",
          "originalBytes": arguments.count,
-         "pathSyntax": rawJSON ? "使用textEdits:[{before,after}]替换唯一匹配的短原文，before包含错误附近足够上下文；不要计算字符下标。修正后重新解析并交原工具完整校验。" : "JSON Pointer。set改字段；remove删字段；move用from/path移动已有内容，目标不能覆盖已有字段。业务组放错时可同时给targetTool，须为本次已授权提案工具。草案仅在本次任务保留，无需重发整份资料。"]
+         "pathSyntax": rawJSON ? "使用textEdits:[{before,after}]替换唯一匹配的短原文，before包含错误附近足够上下文；不要计算字符下标。修正后重新解析并交原工具完整校验。" : "JSON Pointer。set改字段或用数组末尾/-追加一项；remove删字段；move用from/path移动已有内容，目标不能覆盖已有字段。草案在本次任务保留，无需重发整份资料。"]
+        if !verifiedDatePaths.isEmpty { details["verifiedDatePaths"] = verifiedDatePaths }
+        return details
     }
 
     func applying(_ request: [String: Any]) throws -> [String: Any] {
@@ -23,28 +27,51 @@ struct ReadingToolDraft {
               try JSONSerialization.data(withJSONObject: request).count <= 16_384 else {
             throw ReadingError.invalid("局部修正需本次失败草案的draftID和1至32项edits，合计不超过16KiB。")
         }
-        var root: Any = try JSONSerialization.jsonObject(with: arguments)
-        for edit in edits {
-            if edit["operation"] as? String == "move" {
-                guard Set(edit.keys) == ["operation", "from", "path"], let from = edit["from"] as? String,
-                      let path = edit["path"] as? String else { throw ReadingError.invalid("move只接收from/path，保留并移动已有内容，不接收value。") }
-                let source = try Self.tokens(from), destination = try Self.tokens(path)
-                guard !destination.starts(with: source) else { throw ReadingError.invalid("不能把字段移动到自身或自己的子字段。") }
-                let value = try Self.value(root, tokens: source[...])
-                root = try Self.edit(root, tokens: source[...], value: nil, remove: true)
-                root = try Self.edit(root, tokens: destination[...], value: value, remove: false, mustBeAbsent: true)
-                continue
+        let original = try JSONSerialization.jsonObject(with: arguments)
+        var root = original
+        for (index, edit) in edits.enumerated() {
+            do { root = try Self.apply(edit, to: root) }
+            catch {
+                var issue: [String: Any] = ["kind": "draft_patch", "path": "/edits/\(index)",
+                    "pathBase": "repair_request", "reason": error.localizedDescription]
+                for key in ["operation", "path", "from"] {
+                    if let value = edit[key] as? String { issue[key == "path" ? "draftPath" : key] = String(value.prefix(512)) }
+                }
+                throw ReadingToolArgumentError(issues: [issue], rawArguments: nil)
             }
-            guard let operation = edit["operation"] as? String, ["set", "remove"].contains(operation),
-                  Set(edit.keys) == (operation == "set" ? ["operation", "path", "value"] : ["operation", "path"]),
-                  let path = edit["path"] as? String else { throw ReadingError.invalid("每项修正使用set加path/value，或remove加path；不接受其他操作。") }
+        }
+        for path in verifiedDatePaths {
             let tokens = try Self.tokens(path)
-            root = try Self.edit(root, tokens: tokens[...], value: edit["value"], remove: operation == "remove")
+            let previous = try Self.value(original, tokens: tokens[...])
+            let revised = try? Self.value(root, tokens: tokens[...])
+            let before = try JSONSerialization.data(withJSONObject: ["checked": previous], options: [.sortedKeys])
+            let after = try revised.map { try JSONSerialization.data(withJSONObject: ["checked": $0], options: [.sortedKeys]) }
+            guard before == after else {
+                throw ReadingToolArgumentError(issues: [["kind": "verified_date_changed", "path": path,
+                    "pathBase": "tool_arguments", "reason": "这项已经核对通过，保留原值，只修正反馈中的字段。"]], rawArguments: nil)
+            }
         }
         guard let object = root as? [String: Any], try JSONSerialization.data(withJSONObject: object).count <= (tool == "component_show" ? 32_768 : 262_144) else {
             throw ReadingError.invalid("修正后的完整草案超过原工具大小上限；没有执行或保存。")
         }
         return object
+    }
+
+    private static func apply(_ edit: [String: Any], to root: Any) throws -> Any {
+        if edit["operation"] as? String == "move" {
+            guard Set(edit.keys) == ["operation", "from", "path"], let from = edit["from"] as? String,
+                  let path = edit["path"] as? String else { throw ReadingError.invalid("move只接收from和path，移动已有内容。") }
+            let source = try tokens(from), destination = try tokens(path)
+            guard !destination.starts(with: source) else { throw ReadingError.invalid("不能把字段移动到自身或自己的子字段。") }
+            let moved = try value(root, tokens: source[...])
+            let remaining = try self.edit(root, tokens: source[...], value: nil, remove: true)
+            return try self.edit(remaining, tokens: destination[...], value: moved, remove: false, mustBeAbsent: true)
+        }
+        guard let operation = edit["operation"] as? String, ["set", "remove"].contains(operation),
+              Set(edit.keys) == (operation == "set" ? ["operation", "path", "value"] : ["operation", "path"]),
+              let path = edit["path"] as? String else { throw ReadingError.invalid("set须提供path和value，remove须提供path。") }
+        let pathTokens = try tokens(path)
+        return try self.edit(root, tokens: pathTokens[...], value: edit["value"], remove: operation == "remove")
     }
 
     private func applyingText(_ request: [String: Any]) throws -> [String: Any] {
@@ -112,8 +139,12 @@ struct ReadingToolDraft {
             return object
         }
         if var array = current as? [Any] {
+            if key == "-", tail.isEmpty, !remove, !mustBeAbsent, let value {
+                array.append(value)
+                return array
+            }
             guard !key.isEmpty, key.allSatisfy({ $0.isASCII && $0.isNumber }), key == "0" || !key.hasPrefix("0"),
-                  let index = Int(key), array.indices.contains(index) else { throw ReadingError.invalid("修正路径的数组下标无效；只可修改或删除已有项。") }
+                  let index = Int(key), array.indices.contains(index) else { throw ReadingError.invalid("修正路径的数组下标无效；改动用已有下标，末尾新增用set与/-。") }
             if tail.isEmpty {
                 guard !mustBeAbsent else { throw ReadingError.invalid("移动目标须为未占用的对象字段，不能覆盖数组项。") }
                 if remove { array.remove(at: index) }
@@ -135,7 +166,7 @@ extension ReadingQueryToolCatalog {
             "edits": ["type": "array", "minItems": 1, "maxItems": 32, "items": ["type": "object", "additionalProperties": false,
                 "properties": ["operation": ["type": "string", "enum": ["set", "remove", "move"]],
                     "from": ["type": "string", "maxLength": 512, "description": "move的已有内容来源JSON Pointer，不与value混用。"],
-                    "path": ["type": "string", "maxLength": 512, "description": "JSON Pointer，从/开始，数组用数字下标。set可补对象字段或替换已有值；remove删除已有字段/数组项，同一数组删除从后往前。"],
+                    "path": ["type": "string", "maxLength": 512, "description": "JSON Pointer，从/开始，数组用已有数字下标。set可补对象字段、替换值或用数组末尾/-追加；remove删除已有字段/数组项，同一数组删除从后往前。"],
                     "value": ["description": "set的JSON值，可为文字、数值、对象、数组或null；remove不填。"]], "required": ["operation", "path"]]]
         ], required: ["draftID"])
     }
@@ -145,11 +176,13 @@ extension ReadingQuerySession {
     var repairableToolNames: Set<String> {
         (proposalAccess?.proposalTools.intersection(ReadingQueryToolCatalog.proposalNames) ?? [])
             .union(hostTools?.viewActions.contains("component_show") == true ? ["component_show"] : [])
+            .union(ReadingWorkbenchStart.available(hostTools, proposalAccess) ? [ReadingWorkbenchStart.name] : [])
     }
     mutating func resolveToolDraft(name: String, arguments: [String: Any]) throws -> (String, [String: Any]) {
-        lastRepairOffer = nil; lastEffectiveTool = nil
+        lastRepairDraft = nil; lastEffectiveTool = nil
         guard name == ReadingQueryToolCatalog.draftRepairName else { lastEffectiveTool = name; return (name, arguments) }
-        guard let draft = rejectedToolDraft, arguments["draftID"] as? String == draft.id,
+        let id = arguments["draftID"] as? String
+        guard let draft = [rejectedComponentDraft, rejectedToolDraft].compactMap({ $0 }).first(where: { $0.id == id }),
               repairableToolNames.contains(draft.tool) else { throw invalid("失败草案已失效或不属于本次授权；没有调用宿主或写入数据。") }
         do {
             let target: String
@@ -167,14 +200,39 @@ extension ReadingQuerySession {
             return (target, value)
         } catch let error as ReadingToolArgumentError {
             if let raw = error.rawArguments { retainRejectedRawDraft(name: draft.tool, arguments: raw) }
-            else { lastRepairOffer = draft.offer }
+            else { lastRepairDraft = draft }
             throw error
-        } catch { lastRepairOffer = draft.offer; throw error }
+        } catch { lastRepairDraft = draft; throw error }
     }
+    private mutating func retain(_ draft: ReadingToolDraft) {
+        if draft.tool == "component_show" { rejectedComponentDraft = draft }
+        else { rejectedToolDraft = draft }
+        lastRepairDraft = draft
+    }
+
+    /// Keep the original actionable errors if a later edit itself is invalid.
+    /// A newly validated draft gets its own feedback and supersedes this one.
+    mutating func retainComponentRepairFeedback(_ receipt: [String: Any]) throws {
+        guard var draft = rejectedComponentDraft, draft.id == lastRepairDraft?.id, draft.feedback == nil else { return }
+        var feedback = receipt.filter { ["error", "repair", "repairRule", "patchRepair"].contains($0.key) }
+        for key in ["compositionIssues", "argumentIssues"] {
+            guard let rows = receipt[key] as? [[String: Any]] else { continue }
+            var included = [[String: Any]]()
+            for row in rows {
+                feedback[key] = included + [row]
+                if try json(feedback).utf8.count > 4_500 { break }
+                included.append(row)
+            }
+            feedback[key] = included
+            if included.count < rows.count { feedback["remainingIssueCount"] = rows.count - included.count }
+        }
+        draft.feedback = try json(feedback)
+        rejectedComponentDraft = draft
+    }
+
     mutating func retainRejectedRawDraft(name: String, arguments: Data) {
         guard repairableToolNames.contains(name), arguments.count <= (name == "component_show" ? 32_768 : 262_144) else { return }
-        let draft = ReadingToolDraft(tool: name, arguments: arguments, rawJSON: true)
-        rejectedToolDraft = draft; lastRepairOffer = draft.offer
+        retain(ReadingToolDraft(tool: name, arguments: arguments, rawJSON: true))
     }
     mutating func retainRejectedDraft(name: String, arguments: [String: Any], error: Error) {
         // A later repository validation must retain the *repaired* arguments,
@@ -188,7 +246,10 @@ extension ReadingQuerySession {
               invalidHostValue || error is ReadingProposalPreflightError || error is ReadingProposalTemporalError || error is ReadingProposalEvidenceError || error is ReadingSourceReferenceError ||
                 error is ReadingProposalReferenceError || error is ReadingProposalMetadataError || error is ReadingProposalShapeError || error is ReadingCompositionError || error is ReadingToolArgumentError || error is DecodingError,
               let data = try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys]), data.count <= (name == "component_show" ? 32_768 : 262_144) else { return }
-        let draft = ReadingToolDraft(tool: name, arguments: data)
-        rejectedToolDraft = draft; lastRepairOffer = draft.offer
+        var draft = ReadingToolDraft(tool: name, arguments: data)
+        if let review = error as? ReadingProposalPreflightError {
+            draft.verifiedDatePaths = review.issues.lazy.compactMap { $0["verifiedDatePaths"] as? [String] }.first ?? []
+        }
+        retain(draft)
     }
 }

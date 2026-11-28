@@ -21,19 +21,37 @@ import ReadingCore
         availableTemporalExtents.contains { $0.narrativeStart != nil }
     }
     var availableTemporalExtents: [TemporalExtent] {
-        guard let book = componentDataBook, let state = book.temporalKnowledge else { return [] }
-        // Reuse this read's source boundary instead of rebuilding its unit set per record.
-        let allowedUnitIDs = temporalBoundary.allowedUnitIDs
-        let anchors = Dictionary(((book.readingExperience?.anchors ?? []) + state.anchors).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard let book = componentDataBook, book.temporalKnowledge != nil else { return [] }
+        return temporalAxisExtents(in: book, boundary: temporalBoundary)
+    }
+
+    func temporalAxisExtents(in book: BookProject, boundary: KnowledgeReadBoundary,
+                             admitsAnchor: ((SourceAnchor) -> Bool)? = nil) -> [TemporalExtent] {
+        let state = book.temporalKnowledge
+        let allowedUnitIDs = boundary.allowedUnitIDs
+        let anchors = Dictionary(((book.readingExperience?.anchors ?? []) + (state?.anchors ?? [])).map { ($0.id, $0) },
+                                 uniquingKeysWith: { first, _ in first })
         func admits(_ ids: [String]) -> Bool {
-            guard let allowed = allowedUnitIDs else { return true }
-            return !ids.isEmpty && ids.allSatisfy { id in anchors[id].map { allowed.contains($0.unitID) } ?? false }
+            guard allowedUnitIDs != nil || admitsAnchor != nil else { return true }
+            return !ids.isEmpty && ids.allSatisfy { id in
+                guard let anchor = anchors[id] else { return false }
+                return (allowedUnitIDs?.contains(anchor.unitID) ?? true) && (admitsAnchor?(anchor) ?? true)
+            }
         }
-        return state.presences.filter { admits($0.sourceAnchorIDs) }.map(\.extent)
-            + state.participations.filter { admits($0.sourceAnchorIDs) }.compactMap(\.extent)
-            + state.eventMetadata.filter { admits($0.sourceAnchorIDs) }.compactMap(\.extent)
-            + state.relationMetadata.filter { admits($0.sourceAnchorIDs) }.map(\.validity)
-            + TemporalKnowledgeRuntime.eventSourceExtents(in: book, boundary: temporalBoundary)
+        let events = (state?.eventMetadata ?? []).filter { admits($0.sourceAnchorIDs) }
+        let inferred = events.compactMap { event -> TemporalExtent? in
+            guard event.extent?.hasCalendarDate != true, let date = event.inferredDate, date.extent.isInferredDate,
+                  !date.sourceAnchorIDs.isEmpty, date.sourceAnchorIDs.allSatisfy({ anchors[$0] != nil }),
+                  admits(date.sourceAnchorIDs) else { return nil }
+            return date.extent
+        }
+        var extents = (state?.presences ?? []).filter { admits($0.sourceAnchorIDs) }.map(\.extent)
+        extents += (state?.participations ?? []).filter { admits($0.sourceAnchorIDs) }.compactMap(\.extent)
+        extents += events.compactMap(\.extent)
+        extents += inferred
+        extents += (state?.relationMetadata ?? []).filter { admits($0.sourceAnchorIDs) }.map(\.validity)
+        extents += TemporalKnowledgeRuntime.eventSourceExtents(in: book, boundary: boundary)
+        return extents
     }
     func temporalSnapshot(_ id: String, at point: TemporalQueryPoint? = nil) -> EntityTimeSnapshot? {
         guard let book = componentDataBook else { return nil }
@@ -45,7 +63,7 @@ import ReadingCore
             at: selectedTemporalEntityID == nil ? nil : temporalPoint, boundary: temporalBoundary)) ?? []
     }
     var temporalValueLabel: String {
-        temporalAxis == "legacy" ? TimelineRangeControl.yearLabel(Int(timeCursor)) : TemporalAxis(temporalAxis).label(timeCursor)
+        temporalAxis == "legacy" ? TimelineRangeControl.yearLabel(Int(timeCursor)) : TemporalAxis(temporalAxis).label(timeCursor, units: componentDataBook?.units ?? [])
     }
 }
 
@@ -105,7 +123,7 @@ struct TemporalPersonContents: View {
                 }
                 Text("地图仅标出有独立出处的出现记录；参与某事件不自动等于到过它的所有地点。")
                     .font(.caption).foregroundStyle(.secondary)
-            }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(18).frame(maxWidth: .infinity, alignment: .leading).readingPanelHeight()
         }
     }
     @ViewBuilder private func anchorEvidence(_ ids: [String]) -> some View {

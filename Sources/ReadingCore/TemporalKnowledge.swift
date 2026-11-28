@@ -19,7 +19,7 @@ public struct BookProfile: Codable, Hashable, Sendable {
 }
 
 public enum KnowledgeAssertion: String, Codable, Hashable, Sendable { case explicit, inferred, unknown }
-public enum TemporalPrecision: String, Codable, Hashable, Sendable { case unknown, year, month, day, narrative }
+public enum TemporalPrecision: String, Codable, Hashable, Sendable { case unknown, year, month, day, narrative, monthDay }
 public enum TemporalUncertainty: String, Codable, Hashable, Sendable { case exact, approximate, disputed, unknown }
 public enum TemporalExtentKind: String, Codable, Hashable, Sendable { case point, interval, uncertainRange }
 
@@ -35,6 +35,9 @@ public struct TemporalDate: Codable, Hashable, Sendable {
 public struct TemporalExtent: Codable, Hashable, Sendable {
     public var sourceText: String
     public var calendar: String?
+    /// Only a supplemental inference may carry bounds in two source calendars.
+    /// Each bound keeps its own precision. The numbers are never subtracted.
+    public var endCalendar: String? = nil
     public var start: TemporalDate?
     public var end: TemporalDate?
     public var precision: TemporalPrecision
@@ -48,12 +51,23 @@ public struct TemporalExtent: Codable, Hashable, Sendable {
     /// Evidence for the time itself; nil preserves older records without migration.
     public var assertion: KnowledgeAssertion?
     public var explanation: String?
-    public init(sourceText: String = "", calendar: String? = nil, start: TemporalDate? = nil, end: TemporalDate? = nil, precision: TemporalPrecision = .unknown, uncertainty: TemporalUncertainty = .unknown, kind: TemporalExtentKind = .point, narrativeStart: Int? = nil, narrativeEnd: Int? = nil, assertion: KnowledgeAssertion? = nil, explanation: String? = nil, narrativeDomain: String? = nil) {
+    /// Set on the read projection of a separately anchored month and day.
+    public var recordedRole: RecordedEventDay.Role? = nil
+    public var hasCalendarDate: Bool {
+        [.year, .month, .day].contains(precision) && calendar?.isEmpty == false && (start != nil || end != nil)
+    }
+    public var isInferredDate: Bool { assertion == .inferred && hasCalendarDate }
+    var hasInferredDateAssociation: Bool {
+        isInferredDate || (precision == .monthDay && recordedRole == .occurrence && assertion == .inferred)
+    }
+    public var isCrossEraRange: Bool { endCalendar != nil }
+    public init(sourceText: String = "", calendar: String? = nil, start: TemporalDate? = nil, end: TemporalDate? = nil, precision: TemporalPrecision = .unknown, uncertainty: TemporalUncertainty = .unknown, kind: TemporalExtentKind = .point, narrativeStart: Int? = nil, narrativeEnd: Int? = nil, assertion: KnowledgeAssertion? = nil, explanation: String? = nil, narrativeDomain: String? = nil, endCalendar: String? = nil) {
         self.sourceText = sourceText; self.calendar = calendar; self.start = start; self.end = end
         self.precision = precision; self.uncertainty = uncertainty; self.kind = kind
         self.narrativeStart = narrativeStart; self.narrativeEnd = narrativeEnd
         self.assertion = assertion; self.explanation = explanation
         self.narrativeDomain = narrativeDomain
+        self.endCalendar = endCalendar
     }
 }
 
@@ -104,6 +118,33 @@ public struct Participation: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct TemporalDateInference: Codable, Hashable, Sendable {
+    public var extent: TemporalExtent
+    public var sourceAnchorIDs: [String]
+    public init(extent: TemporalExtent, sourceAnchorIDs: [String]) {
+        self.extent = extent; self.sourceAnchorIDs = sourceAnchorIDs
+    }
+}
+
+/// An original-text month and day with no supported year. It can label the
+/// source-order axis without becoming a coordinate on a calendar axis.
+public struct RecordedEventDay: Codable, Hashable, Sendable {
+    public enum Role: String, Codable, Hashable, Sendable { case occurrence, agreement }
+    public var text: String
+    public var sourceAnchorID: String
+    public var role: Role
+
+    public init(text: String, sourceAnchorID: String, role: Role) {
+        self.text = text; self.sourceAnchorID = sourceAnchorID; self.role = role
+    }
+
+    var extent: TemporalExtent {
+        var value = TemporalExtent(sourceText: text, precision: .monthDay, uncertainty: .exact, assertion: .explicit)
+        value.recordedRole = role
+        return value
+    }
+}
+
 public struct EventTemporalMetadata: Codable, Identifiable, Hashable, Sendable {
     public var id: String { eventID }
     public var eventID: String
@@ -112,12 +153,41 @@ public struct EventTemporalMetadata: Codable, Identifiable, Hashable, Sendable {
     public var parentEventID: String?
     public var phaseOrder: Int?
     public var extent: TemporalExtent?
+    /// The event and its narrative position survive withholding date premises.
+    public var inferredDate: TemporalDateInference?
+    public var recordedDay: RecordedEventDay?
     public var sourceAnchorIDs: [String]
     public var assertion: KnowledgeAssertion
     public var explanation: String
-    public init(eventID: String, typeID: String? = nil, kind: String = "event", parentEventID: String? = nil, phaseOrder: Int? = nil, extent: TemporalExtent? = nil, sourceAnchorIDs: [String], assertion: KnowledgeAssertion = .unknown, explanation: String = "") {
+    public var area: SpatialAreaSource?
+    var referencedSourceAnchorIDs: [String] {
+        sourceAnchorIDs + (area?.sourceAnchorIDs ?? []) + (inferredDate?.sourceAnchorIDs ?? []) + [recordedDay?.sourceAnchorID].compactMap { $0 }
+    }
+    var calendarOrRecordedExtent: TemporalExtent? {
+        extent?.hasCalendarDate == true ? extent : inferredDate?.extent ?? recordedDay?.extent ?? extent
+    }
+    var readableExtent: TemporalExtent? {
+        guard var value = calendarOrRecordedExtent else { return nil }
+        // The literal day can be written down even when linking the event
+        // itself to that day requires an inference.
+        if value.recordedRole == .occurrence, assertion != .explicit {
+            value.assertion = assertion
+            value.explanation = explanation
+        }
+        return value
+    }
+    public var dateSourceAnchorIDs: [String] {
+        if extent?.hasCalendarDate == true { return sourceAnchorIDs }
+        if let inferredDate { return inferredDate.sourceAnchorIDs }
+        if let recordedDay { return [recordedDay.sourceAnchorID] }
+        return sourceAnchorIDs
+    }
+    public init(eventID: String, typeID: String? = nil, kind: String = "event", parentEventID: String? = nil, phaseOrder: Int? = nil, extent: TemporalExtent? = nil, sourceAnchorIDs: [String], assertion: KnowledgeAssertion = .unknown, explanation: String = "", area: SpatialAreaSource? = nil, inferredDate: TemporalDateInference? = nil, recordedDay: RecordedEventDay? = nil) {
         self.eventID = eventID; self.typeID = typeID; self.kind = kind; self.parentEventID = parentEventID; self.phaseOrder = phaseOrder; self.extent = extent
         self.sourceAnchorIDs = sourceAnchorIDs; self.assertion = assertion; self.explanation = explanation
+        self.inferredDate = inferredDate
+        self.recordedDay = recordedDay
+        self.area = area
     }
 }
 
@@ -286,7 +356,7 @@ public enum TemporalKnowledgeRuntime {
             .map { ($0.eventID, $0) }, uniquingKeysWith: { first, _ in first })
         return project.events.compactMap { event in
             guard admits(event.evidence, boundary: boundary) else { return nil }
-            return TemporalSourceOrder.extent(metadata[event.id]?.extent, evidence: event.evidence, orders: orders)
+            return TemporalSourceOrder.eventExtent(metadata[event.id], evidence: event.evidence, anchors: anchors, orders: orders)
         }
     }
 
@@ -319,8 +389,8 @@ public enum TemporalKnowledgeRuntime {
                 }
             }
             let metadata = visibleMetadata(allMetadata[event.id], anchors: anchors, boundary: boundary, referenceIDs: referenceIDs)
-            let extent = metadata?.extent ?? legacyExtent(event)
-            let source = TemporalSourceOrder.extent(metadata?.extent, evidence: event.evidence, orders: sourceOrders)
+            let extent = metadata?.readableExtent ?? legacyExtent(event)
+            let source = TemporalSourceOrder.eventExtent(metadata, evidence: event.evidence, anchors: anchors, orders: sourceOrders)
             let queryExtent = TemporalSourceOrder.isSource(point) ? source ?? extent : extent
             var state = assertedMatch(queryExtent, assertion: TemporalSourceOrder.isSource(point) ? queryExtent.assertion : metadata?.assertion, at: point)
             guard state != .outside else { return nil }
@@ -407,7 +477,8 @@ public enum TemporalKnowledgeRuntime {
             if extent.kind == .uncertainRange { return .possible }
             return extent.uncertainty == .exact ? .matches : .possible
         case .date(let date, let calendar):
-            guard extent.calendar == calendar, extent.precision != .unknown, extent.precision != .narrative else { return .unknown }
+            if extent.isCrossEraRange { return crossEraMatch(extent, from: date, to: date, calendar: calendar) }
+            guard TemporalAxis.sameCalendar(extent.calendar, calendar), extent.precision != .unknown, extent.precision != .narrative else { return .unknown }
             guard extent.start != nil || extent.end != nil else { return .unknown }
             let lower = extent.start.map { dateKey($0, upper: false) }
             let upper = (extent.end ?? (extent.kind == .interval ? nil : extent.start)).map { dateKey($0, upper: true) }
@@ -458,9 +529,12 @@ public enum TemporalKnowledgeRuntime {
         var fields = ["dateText": event.dateText]
         if let kind = visible?.kind { fields["kind"] = kind }
         if let order = visible?.phaseOrder { fields["phaseOrder"] = String(order) }
-        return try versioned(TypedObject(id: event.id, typeID: visible?.typeID ?? "event", kind: .event, name: event.name, summary: event.summary, aliases: [], fields: fields,
+        var object = try versioned(TypedObject(id: event.id, typeID: visible?.typeID ?? "event", kind: .event, name: event.name, summary: event.summary, aliases: [], fields: fields,
             latitude: nil, longitude: nil, locationNote: nil,
-            references: references, withheldReferenceCount: total - references.values.reduce(0) { $0 + $1.count }, evidence: event.evidence, sourceAnchorIDs: visible?.sourceAnchorIDs ?? [], temporalExtent: visible?.extent ?? legacyExtent(event), assertion: visible?.assertion, version: ""))
+            references: references, withheldReferenceCount: total - references.values.reduce(0) { $0 + $1.count }, evidence: event.evidence, sourceAnchorIDs: visible?.sourceAnchorIDs ?? [], temporalExtent: visible?.calendarOrRecordedExtent ?? legacyExtent(event), assertion: visible?.assertion, version: ""))
+        // Keep the saved-record identity independent of this display projection.
+        if object.temporalExtent?.precision == .monthDay { object.temporalExtent = visible?.readableExtent }
+        return object
     }
     private static func adapt(_ document: DocumentRecord, referenceIDs: Set<String>?) throws -> TypedObject {
         // A catalogue only: this never reads or copies the Markdown body.
@@ -481,7 +555,17 @@ public enum TemporalKnowledgeRuntime {
     }
     private static func visibleMetadata(_ metadata: EventTemporalMetadata?, anchors: [String: SourceAnchor], boundary: KnowledgeReadBoundary, referenceIDs: Set<String>?) -> EventTemporalMetadata? {
         guard let metadata, admits(metadata.sourceAnchorIDs, anchors: anchors, boundary: boundary) else { return nil }
-        return redactingHiddenParent(metadata, visibleIDs: referenceIDs)
+        return redactingHiddenSupportingEvidence(redactingHiddenParent(metadata, visibleIDs: referenceIDs), visibleIDs: referenceIDs) {
+            admits($0, anchors: anchors, boundary: boundary)
+        }
+    }
+    static func redactingHiddenSupportingEvidence(_ metadata: EventTemporalMetadata, visibleIDs: Set<String>?, permits: ([String]) -> Bool) -> EventTemporalMetadata {
+        var admitted = metadata
+        if let area = metadata.area,
+           !permits(area.sourceAnchorIDs) || visibleIDs.map({ !Set(area.placeIDs).isSubset(of: $0) }) == true { admitted.area = nil }
+        if let inference = metadata.inferredDate, !permits(inference.sourceAnchorIDs) { admitted.inferredDate = nil }
+        if let recordedDay = metadata.recordedDay, !permits([recordedDay.sourceAnchorID]) { admitted.recordedDay = nil }
+        return admitted
     }
     /// A parent's broader provenance does not revoke a child's independently
     /// admitted date/category. Redact only the unavailable relationship and
@@ -522,13 +606,27 @@ public enum TemporalKnowledgeRuntime {
 }
 
 public extension TemporalKnowledgeRuntime {
+    internal static func declaredLocationTypeIDs(in project: BookProject, adding proposed: [EntityType] = []) -> Set<String> {
+        let standard = PluginEngine.standardLocationType
+        let equivalents = (project.types + proposed).filter { $0.icon == standard.icon && $0.name == standard.name && $0.fields == standard.fields }
+        return Set(project.temporalKnowledge?.profile?.locationTypeIDs ?? []).union(equivalents.map(\.id)).union([standard.id, "location"])
+    }
+
     /// Place roles already declared in shared events survive generated type
     /// IDs. A separate, adopted book template is not required to use those
     /// same locations on a map. Participants alone do not acquire this role.
     static func locationEntityIDs(in project: BookProject, boundary: KnowledgeReadBoundary = .all) -> Set<String> {
-        let locationTypes = Set(project.temporalKnowledge?.profile?.locationTypeIDs ?? []).union(["place", "location"])
-        return Set(project.entities.filter { locationTypes.contains($0.typeID) }.map(\.id))
-            .union(project.events.filter { admits($0.evidence, boundary: boundary) }.flatMap(\.placeIDs))
+        let locationTypes = declaredLocationTypeIDs(in: project)
+        let events = project.events.filter { admits($0.evidence, boundary: boundary) }
+        var places = Set(project.entities.filter { locationTypes.contains($0.typeID) }.map(\.id)).union(events.flatMap(\.placeIDs))
+        if let metadata = project.temporalKnowledge?.eventMetadata.filter({ $0.area != nil }), !metadata.isEmpty {
+            let ids = Set(events.map(\.id)), anchors = anchorIndex(in: project)
+            for event in metadata where ids.contains(event.eventID) && admits(event.sourceAnchorIDs, anchors: anchors, boundary: boundary) {
+                guard let area = event.area, admits(area.sourceAnchorIDs, anchors: anchors, boundary: boundary) else { continue }
+                places.formUnion(area.placeIDs)
+            }
+        }
+        return places
     }
 
     /// Called by the package writer/loader. No state means no migration and no
@@ -601,11 +699,13 @@ public extension TemporalKnowledgeRuntime {
             try provenance(participation.sourceAnchorIDs, participation.assertion, participation.explanation, extent: participation.extent)
         }
         var parents: [String: String] = [:]
+        let eventNames = state.eventMetadata.contains { $0.recordedDay != nil }
+            ? Dictionary(project.events.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }) : [:]
         for event in state.eventMetadata {
             guard events.contains(event.eventID), event.typeID.map(types.contains) ?? true else { throw invalid("事件扩展引用了不存在的事件或类型。") }
             try text(event.kind, maximum: 80)
             if let parent = event.parentEventID {
-                guard events.contains(parent), parent != event.eventID else { throw invalid("战役阶段的父事件不存在或指向自身。") }
+                guard events.contains(parent), parent != event.eventID else { throw invalid("阶段须指向另一个已存在的父事件。") }
                 parents[event.eventID] = parent
             }
             if let order = event.phaseOrder {
@@ -613,13 +713,31 @@ public extension TemporalKnowledgeRuntime {
             }
             if let extent = event.extent { try validateExtent(extent) }
             try provenance(event.sourceAnchorIDs, event.assertion, event.explanation, extent: event.extent)
+            if let inference = event.inferredDate {
+                try validateInferredDate(inference.extent)
+                try provenance(inference.sourceAnchorIDs, .inferred, inference.extent.explanation ?? "", extent: inference.extent)
+            }
+            if let day = event.recordedDay {
+                try provenance([day.sourceAnchorID], .explicit, "")
+                guard let proof = anchors[day.sourceAnchorID], let title = eventNames[event.eventID],
+                      ReadingCalendarWriteReview.acceptsRecordedDay(day.text, role: day.role, title: title, quote: proof.quote) else {
+                    throw invalid("原文月日须引用含该月日的逐字短句，并区分约期与实际发生。")
+                }
+            }
+            if let area = event.area {
+                try text(area.title, maximum: 140); try ids(area.placeIDs, maximum: 16)
+                guard area.placeIDs.count >= 3, area.placeIDs.allSatisfy({ entities[$0] != nil }), area.sourceAnchorIDs.count <= 8 else {
+                    throw invalid("地图范围须引用3–16个不同的地点和至多8处原文锚点。")
+                }
+                try provenance(area.sourceAnchorIDs, .inferred, area.explanation)
+            }
         }
         // Iterative cycle detection remains bounded for very deep event trees.
         var completed = Set<String>()
         for id in parents.keys where !completed.contains(id) {
             var chain = Set<String>(), current = id
             while !completed.contains(current), let next = parents[current] {
-                guard chain.insert(current).inserted else { throw invalid("战役与阶段的父事件不能成环。") }
+                guard chain.insert(current).inserted else { throw invalid("父事件之间出现循环，请检查阶段归属。") }
                 current = next
             }
             completed.formUnion(chain)
@@ -645,11 +763,29 @@ public extension TemporalKnowledgeRuntime {
         }
     }
 
-    static func validateExtent(_ extent: TemporalExtent) throws {
+    static func validateInferredDate(_ extent: TemporalExtent) throws {
+        guard extent.isInferredDate, extent.start != nil, extent.kind == .point || extent.end != nil,
+              extent.uncertainty != .unknown, extent.narrativeStart == nil, extent.narrativeEnd == nil else {
+            throw invalid("推测日期须有同一历法下可定位的时间点或两端，标为inferred，并注明确定性和推测理由。只有先后线索时可保留原文顺序。")
+        }
+        try validateExtent(extent, allowsCrossEra: true)
+    }
+
+    static func validateExtent(_ extent: TemporalExtent, allowsCrossEra: Bool = false) throws {
+        guard extent.recordedRole == nil else { throw invalid("只有月日的原文日期请使用事件的recordedDay。") }
         try text(extent.sourceText, maximum: 4000, allowEmpty: true)
         if let explanation = extent.explanation { try text(explanation, maximum: 4000, allowEmpty: extent.assertion != .inferred) }
         if extent.assertion == .inferred { try text(extent.explanation ?? "", maximum: 4000) }
         if let calendar = extent.calendar { try text(calendar, maximum: 80) }
+        if let ending = extent.endCalendar {
+            guard allowsCrossEra, extent.isInferredDate, extent.kind == .uncertainRange,
+                  extent.uncertainty != .exact, extent.start != nil, extent.end != nil,
+                  extent.narrativeDomain == nil, let calendar = extent.calendar,
+                  calendar.caseInsensitiveCompare(ending) != .orderedSame, !TemporalAxis.sameCalendar(calendar, ending) else {
+                throw invalid("跨纪年推测须在inferredDate.extent中用uncertainRange，给出不同的calendar和endCalendar及起止边界。")
+            }
+            try text(ending, maximum: 80)
+        }
         if let domain = extent.narrativeDomain {
             try text(domain, maximum: 80)
             guard extent.precision == .narrative else { throw invalid("叙事基准仅用于叙事顺序，不替代日期历法。") }
@@ -659,8 +795,10 @@ public extension TemporalKnowledgeRuntime {
         if extent.precision != .unknown && !(extent.precision == .narrative && extent.narrativeDomain == "source-order") {
             try text(extent.sourceText, maximum: 4000)
         }
-        for date in [extent.start, extent.end].compactMap({ $0 }) { try validateDate(date, calendar: extent.calendar) }
-        if let start = extent.start, let end = extent.end, dateKey(start, upper: false) > dateKey(end, upper: true) { throw invalid("时间范围的结束早于开始。") }
+        if let start = extent.start { try validateDate(start, calendar: extent.calendar) }
+        if let end = extent.end { try validateDate(end, calendar: extent.endCalendar ?? extent.calendar) }
+        if !extent.isCrossEraRange, let start = extent.start, let end = extent.end,
+           dateKey(start, upper: false) > dateKey(end, upper: true) { throw invalid("时间范围的结束早于开始。") }
         for order in [extent.narrativeStart, extent.narrativeEnd].compactMap({ $0 }) {
             guard (0...1_000_000_000).contains(order) else { throw invalid("叙事次序超出范围。") }
         }
@@ -668,6 +806,7 @@ public extension TemporalKnowledgeRuntime {
             guard let start = extent.narrativeStart, end >= start else { throw invalid("叙事范围的结束早于开始或缺少起点。") }
         }
         switch extent.precision {
+        case .monthDay: throw invalid("只有月日的原文日期请使用事件的recordedDay。")
         case .unknown:
             guard extent.start == nil, extent.end == nil, extent.narrativeStart == nil, extent.narrativeEnd == nil,
                   extent.uncertainty == .unknown else { throw invalid("未知时间不能附带伪造的数字时间或精确性。") }
@@ -678,7 +817,8 @@ public extension TemporalKnowledgeRuntime {
             }
         case .year, .month, .day:
             guard extent.calendar != nil, extent.start != nil || extent.end != nil else { throw invalid("数字时间须明确历法与至少一个边界。") }
-            for date in [extent.start, extent.end].compactMap({ $0 }) {
+            let dates = extent.isCrossEraRange ? [extent.start] : [extent.start, extent.end]
+            for date in dates.compactMap({ $0 }) {
                 switch extent.precision {
                 case .year: guard date.month == nil, date.day == nil else { throw invalid("年份精度不能保存月日。") }
                 case .month: guard date.month != nil, date.day == nil else { throw invalid("月份精度须有月份且不能保存具体日。") }
@@ -753,6 +893,15 @@ extension TemporalKnowledgeRuntime {
         return windowMatch(extent, within: window)
     }
 
+    /// Match the same source/date choice and record assertion used by event
+    /// window projections. A numeric date alone cannot upgrade an inference.
+    public static func match(_ event: TemporalEventSnapshot, within window: TemporalQueryWindow) -> TemporalMatch {
+        do { try validate(window: window) } catch { return .unknown }
+        let source = TemporalSourceOrder.isSource(window)
+        let extent = source ? event.sourceExtent ?? event.extent : event.extent
+        return assertedMatch(extent, assertion: source ? extent.assertion : event.metadata?.assertion, within: window)
+    }
+
     /// Time classification only; use entitySnapshot to also enforce source and
     /// object visibility. Inferred presences never become known footprints.
     public static func match(_ presence: EntityPresence, within window: TemporalQueryWindow) -> TemporalMatch {
@@ -772,7 +921,8 @@ extension TemporalKnowledgeRuntime {
             if let to, to < lower { return .outside }
             if let from, let upper, from > upper { return .outside }
         case .date(let from, let to, let calendar):
-            guard extent.calendar == calendar, [.year, .month, .day].contains(extent.precision),
+            if extent.isCrossEraRange { return crossEraMatch(extent, from: from, to: to, calendar: calendar) }
+            guard TemporalAxis.sameCalendar(extent.calendar, calendar), [.year, .month, .day].contains(extent.precision),
                   extent.start != nil || extent.end != nil else { return .unknown }
             let lower = extent.start.map { dateKey($0, upper: false) }
             let upper = (extent.end ?? (extent.kind == .interval ? nil : extent.start)).map { dateKey($0, upper: true) }
@@ -785,11 +935,38 @@ extension TemporalKnowledgeRuntime {
         return extent.kind == .uncertainRange || extent.uncertainty != .exact ? .possible : .matches
     }
 
+    private static func crossEraMatch(_ extent: TemporalExtent, from: TemporalDate?, to: TemporalDate?, calendar: String) -> TemporalMatch {
+        if TemporalAxis.sameCalendar(calendar, extent.calendar), let earliest = extent.start {
+            return to.map { dateKey($0, upper: true) < dateKey(earliest, upper: false) } == true ? .outside : .possible
+        }
+        if TemporalAxis.sameCalendar(calendar, extent.endCalendar), let latest = extent.end {
+            return from.map { dateKey($0, upper: false) > dateKey(latest, upper: true) } == true ? .outside : .possible
+        }
+        return .unknown
+    }
+
     private static func assertedMatch(_ extent: TemporalExtent, assertion: KnowledgeAssertion?, within window: TemporalQueryWindow) -> TemporalMatch {
         let result = windowMatch(extent, within: window)
         guard result != .outside else { return result }
         if extent.assertion == .unknown || assertion == .unknown { return .unknown }
         return (extent.assertion == .inferred || assertion == .inferred) && result == .matches ? .possible : result
+    }
+
+    /// Shared by read-only participation graphs. A graph must apply the same
+    /// event/participant intersection as the temporal directory, including
+    /// source-order axes and uncertainty, rather than borrow a campaign date.
+    static func participationMatch(_ record: Participation, event: TemporalEventSnapshot, sourceExtent: TemporalExtent?,
+                                   at point: TemporalQueryPoint?, within window: TemporalQueryWindow?) -> TemporalMatch {
+        let source = window.map(TemporalSourceOrder.isSource) ?? TemporalSourceOrder.isSource(point)
+        guard let extent = source ? sourceExtent : record.extent else { return .unknown }
+        let state: TemporalMatch
+        if let window {
+            state = jointWindowMatch(source ? event.sourceExtent ?? event.extent : event.extent,
+                extent, assertion: record.assertion, within: window)
+        } else { state = assertedMatch(extent, assertion: record.assertion, at: point) }
+        if state == .outside || event.match == .outside { return .outside }
+        if state == .unknown || event.match == .unknown { return .unknown }
+        return state == .possible || event.match == .possible ? .possible : .matches
     }
 
     /// A wide window must not join an event at one time to a participant at a
@@ -812,7 +989,10 @@ extension TemporalKnowledgeRuntime {
                         participant.narrativeEnd ?? (participant.kind == .interval ? nil : participantStart), to]
             if let lower = starts.compactMap({ $0 }).max(), let upper = ends.compactMap({ $0 }).min(), lower > upper { return .outside }
         case .date(let from, let to, let calendar):
-            guard event.calendar == calendar, participant.calendar == calendar,
+            if event.isCrossEraRange {
+                return crossEraMatch(event, from: from, to: to, calendar: calendar)
+            }
+            guard TemporalAxis.sameCalendar(event.calendar, calendar), TemporalAxis.sameCalendar(participant.calendar, calendar),
                   [.year, .month, .day].contains(event.precision), [.year, .month, .day].contains(participant.precision),
                   event.start != nil || event.end != nil, participant.start != nil || participant.end != nil else { return .unknown }
             let starts = [event.start, participant.start, from].compactMap { $0 }.map { dateKey($0, upper: false) }
@@ -886,8 +1066,8 @@ extension TemporalKnowledgeRuntime {
             try Task.checkCancellation()
             guard admits(event.evidence, boundary: boundary), placeID.map({ event.placeIDs.contains($0) }) ?? true else { continue }
             let visible = visibleMetadata(metadata[event.id], anchors: index.anchors, boundary: boundary, referenceIDs: index.referenceIDs)
-            let extent = visible?.extent ?? legacyExtent(event)
-            let source = TemporalSourceOrder.extent(visible?.extent, evidence: event.evidence, orders: sourceOrders)
+            let extent = visible?.readableExtent ?? legacyExtent(event)
+            let source = TemporalSourceOrder.eventExtent(visible, evidence: event.evidence, anchors: index.anchors, orders: sourceOrders)
             let queryExtent = TemporalSourceOrder.isSource(window) ? source ?? extent : extent
             var state = assertedMatch(queryExtent, assertion: TemporalSourceOrder.isSource(window) ? queryExtent.assertion : visible?.assertion, within: window)
             guard state != .outside else { continue }

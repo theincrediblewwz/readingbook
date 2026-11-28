@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A user-started task, not the lifetime of a book or conversation. Finishing
 /// is synchronous so delayed progress cleanup cannot keep a dead task alive.
@@ -86,13 +87,9 @@ public actor AIRequestCoordinator {
     var queuedRequestCount: Int { waiting.count }
 
     func perform(_ prepared: ProviderClient.Prepared, lane: Lane, run: AIRequestRun? = nil,
-                 progress: (@Sendable (ProviderStreamSnapshot) -> Void)?, onStart: @Sendable (Int) -> Void) async throws -> ProviderClient.Result {
+                 progress: (@Sendable (ProviderStreamSnapshot) -> Void)?, onStart: @escaping @Sendable (Int) -> Void) async throws -> ProviderClient.Result {
         if let run { guard !run.isFinished, runs[run.id] === run else { throw CancellationError() } }
-        let body = prepared.request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let output = (body?["max_completion_tokens"] as? Int) ?? (body?["max_tokens"] as? Int) ?? 6000
-        let sum = prepared.estimatedInputTokens.addingReportingOverflow(output)
-        guard !sum.overflow, prepared.estimatedInputTokens >= 0, output >= 0 else { throw ReadingError.invalid("模型请求用量估算无效。") }
-        let reservation = sum.partialValue
+        let reservation = try prepared.budgetReservation()
         let id = UUID()
         let permit = try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
@@ -100,21 +97,29 @@ public actor AIRequestCoordinator {
                 waiting.append(Waiter(id: id, lane: lane, reservation: reservation, run: run, continuation: continuation)); drain()
             }
         }, onCancel: { Task { await self.cancel(id) } })
-        var beganTransport = false
+        let beganTransport = OSAllocatedUnfairLock(initialState: false)
+        let beginTransport: @Sendable () throws -> Void = {
+            onStart(permit.number)
+            try Task.checkCancellation()
+            beganTransport.withLock { $0 = true }
+        }
         do {
             try Task.checkCancellation()
             if let run, run.isFinished { throw CancellationError() }
-            onStart(permit.number)
-            try Task.checkCancellation()
-            beganTransport = true
             let result: ProviderClient.Result
-            if let transport { result = try await transport(prepared) }
-            else { result = try await ProviderClient.perform(prepared, progress: progress) }
+            if let transport {
+                try beginTransport()
+                result = try await transport(prepared)
+            } else {
+                result = try await ProviderClient.perform(prepared, onTransportStart: beginTransport, progress: progress)
+            }
             release(permit.id, cost: max(0, result.tokenCost))
             return result
         } catch {
             // Once transport starts, unknown usage retains the reservation.
-            release(permit.id, cost: beganTransport ? reservation : 0)
+            let spent = (error as? ProviderClient.OutputLimit)?.tokenCost
+                ?? (error as? ProviderClient.IncompleteStream)?.tokenCost ?? reservation
+            release(permit.id, cost: beganTransport.withLock { $0 } ? spent : 0)
             throw error
         }
     }

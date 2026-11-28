@@ -76,4 +76,39 @@ final class OnDemandRangeTests: XCTestCase {
         XCTAssertEqual(result.diagnostics.sourceReadIDs, ["u1", "u2"])
         XCTAssertEqual(result.diagnostics.toolCalls, 0)
     }
+
+    func testFirstOrganizationOfAShortNewRangeGetsTextAndDateFormTogether() async throws {
+        let newlyRead = "選定建\n興五年春三月出師。"
+        var book = fixture(); book.units[0].text = newlyRead
+        var context = ReadingContext(unitID: "u1", page: 1); context.queryRange = .init(pageStart: 1, pageEnd: 2)
+        let access = ReadingProposalToolAccess(proposalTools: ["knowledge_changes_propose"], prepare: { _, _ in Data() })
+        let view = ReadingWorkspaceSnapshot(bookID: book.id, sourceHash: book.sourceHash, rendererID: "reader")
+        for mode in ["new", "existing", "large"] {
+            var input = book
+            if mode == "existing" {
+                input.events = [.init(id: "saved", name: "出師", evidence: [.init(unitID: "u1", quote: newlyRead)])]
+            } else if mode == "large" {
+                input.units[1].text += String(repeating: "长段正文。", count: 900)
+            }
+            var requests = 0
+            _ = try await ReadingAnswerEngine.run(question: "整理这两页的时间资料", project: input,
+                settings: .init(model: "offline", maxOutputTokens: 1000, contextWindowTokens: 128000), documents: [:], context: context,
+                scope: .range, history: [], memory: nil, memoryEnabled: false, documentIDs: [], loader: nil, operationLimit: 128000,
+                remainingRequests: 2, workspace: view, proposalAccess: access, preferences: .init(interaction: .functional)) { messages, tools, _, _ in
+                    requests += 1
+                    let body = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+                    XCTAssertFalse(body.contains(book.units[2].text))
+                    guard requests == 1 else { return self.response("本轮检查时间资料。") }
+                    XCTAssertEqual(body.contains(newlyRead), mode == "new", mode)
+                    XCTAssertEqual(body.contains(ReadingCalendarFormContext.heading), mode == "new", mode)
+                    let tool = tools.compactMap { $0["function"] as? [String: Any] }.first { $0["name"] as? String == "knowledge_changes_propose" }
+                    let fields = (tool?["parameters"] as? [String: Any])?["properties"] as? [String: Any]
+                    let groups = (fields?["batch"] as? [String: Any])?["properties"] as? [String: Any]
+                    let knowledge = (groups?["knowledge"] as? [String: Any])?["properties"] as? [String: Any]
+                    XCTAssertEqual(knowledge?["eventMetadata"] != nil, mode == "new", mode)
+                    return self.response("本轮检查时间资料。")
+            }
+            XCTAssertGreaterThan(requests, 0)
+        }
+    }
 }

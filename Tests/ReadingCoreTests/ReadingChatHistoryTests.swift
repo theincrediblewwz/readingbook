@@ -3,6 +3,95 @@ import XCTest
 @testable import ReadingCore
 
 final class ReadingChatHistoryTests: XCTestCase {
+    func testExplicitlyAddingANoteKeepsTheSameFrozenSelectionHistory() throws {
+        for scope in [ReadingQueryScope.selection, .chapter, .range, .notes] {
+            var project = book()
+            project.documents = [.init(id: "old", title: "先前已分享"), .init(id: "new", title: "刚才的成果"), .init(id: "private", title: "未分享")]
+            var context = ReadingContext(unitID: "u1", selectedText: "开篇。", page: 1)
+            context.queryRange = .init(pageStart: 1, pageEnd: 2)
+            let first = try ReadingQuerySnapshot.freeze(scope: scope, in: project, context: context,
+                documentIDs: scope == .notes ? ["old"] : nil, appendedDocumentIDs: scope == .notes ? [] : ["old"])
+            project.chats = try pair("prior", context: ReadingChatContext(snapshot: first, avoidsSpoilers: true))
+            let next = try ReadingPreparedAnswer.freeze(project: project, scope: scope, context: context,
+                documentIDs: scope == .notes ? ["old", "new"] : nil, appendedDocumentIDs: scope == .notes ? [] : ["old", "new"])
+            XCTAssertEqual(next.history.map(\.id), ["prior-user", "prior-assistant"], "\(scope)")
+            XCTAssertEqual(Set(next.snapshot.documentIDs), ["old", "new"])
+            XCTAssertFalse(next.snapshot.documentIDs.contains("private"))
+            XCTAssertEqual(try bytes(ReadingChatHistory.automaticHistory(in: project, preferences: .init(), snapshot: next.snapshot)), try bytes(next.history))
+            var archived = project; archived.readerCollections = .init(); archived.readerCollections!.archivedChatIDs = ["prior-user", "prior-assistant"]
+            XCTAssertTrue(ReadingChatHistory.automaticHistory(in: archived, preferences: .init(), snapshot: next.snapshot).isEmpty)
+        }
+    }
+
+    func testAddingNotesCannotAdmitAnotherSliceUnsharedNoteOrChangedMaterial() throws {
+        var project = book(); project.documents = [.init(id: "old", title: "旧笔记"), .init(id: "new", title: "新成果"), .init(id: "private", title: "未分享")]
+        let context = ReadingContext(unitID: "u1", selectedText: "开篇。", page: 1)
+        let old = try ReadingQuerySnapshot.freeze(scope: .selection, in: project, context: context, appendedDocumentIDs: ["old"])
+        let valid = try ReadingChatContext(snapshot: old, avoidsSpoilers: true)
+        let forged = try changing(valid, key: "documentIDs", to: ["private"])
+        project.chats = pair("valid", context: valid) + pair("forged", context: forged)
+        let next = try ReadingQuerySnapshot.freeze(scope: .selection, in: project, context: context, appendedDocumentIDs: ["old", "new"])
+        XCTAssertEqual(ReadingChatHistory.automaticHistory(in: project, preferences: .init(), snapshot: next).map(\.id), ["valid-user", "valid-assistant"])
+        let other = try ReadingQuerySnapshot.freeze(scope: .selection, in: project, context: .init(unitID: "u1", selectedText: "另一句。", page: 1), appendedDocumentIDs: ["old", "new"])
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: project, preferences: .init(), snapshot: other).isEmpty)
+        var changedNote = project; changedNote.documents[0].updatedAt += 1
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: changedNote, preferences: .init(), snapshot: next).isEmpty)
+        var changedSource = project; changedSource.units[0].text = "原文已经修正。"
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: changedSource, preferences: .init(), snapshot: next).isEmpty)
+        var duplicate = project; duplicate.units.append(duplicate.units[0])
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: duplicate, preferences: .init(), snapshot: next).isEmpty)
+        let withoutOld = try ReadingQuerySnapshot.freeze(scope: .selection, in: project, context: context, appendedDocumentIDs: ["new"])
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: project, preferences: .init(), snapshot: withoutOld).isEmpty)
+    }
+
+    func testRepeatedAdmissionDoesNotTrustFingerprintWithDifferentFrozenIDs() throws {
+        var p = book()
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: p, context: .init(unitID: "u3", page: 3))
+        let old = try ReadingQuerySnapshot.freeze(scope: .page, in: p, context: .init(unitID: "u1", page: 1))
+        let valid = try ReadingChatContext(snapshot: old, avoidsSpoilers: true)
+        let altered = try changing(valid, key: "unitIDs", to: ["u2"])
+        let unsafe = try changing(valid, key: "avoidsSpoilers", to: false)
+        p.chats = pair("valid", context: valid) + pair("forged", context: altered) + pair("unsafe", context: unsafe) + pair("valid-again", context: valid)
+        let result = ReadingChatHistory.automaticHistory(in: p, preferences: .init(), snapshot: snapshot)
+        XCTAssertEqual(result.map(\.id), ["valid-user", "valid-assistant", "valid-again-user", "valid-again-assistant"])
+    }
+
+    func testRepeatedAdmissionKeepsQuestionAnswerGroupsAndArchiveBoundary() throws {
+        var p = book()
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: p, context: .init(unitID: "u3", page: 3))
+        let context = try ReadingChatContext(snapshot: snapshot, avoidsSpoilers: true)
+        p.chats = pair("first", context: context) + pair("mixed", context: nil) + pair("last", context: context)
+        p.chats[3].readingContext = context
+        var collections = ReaderCollectionState(); collections.archivedChatIDs = ["first-user", "first-assistant"]; p.readerCollections = collections
+        let before = try bytes(p)
+        XCTAssertEqual(ReadingChatHistory.automaticHistory(in: p, preferences: .init(), snapshot: snapshot).map(\.id), ["last-user", "last-assistant"])
+        XCTAssertEqual(try bytes(p), before)
+    }
+
+    func testRepeatedAdmissionRevalidatesSourceAndDocumentChangesOnNextCall() throws {
+        var p = book()
+        p.documents = [.init(id: "note", title: "已分享")]
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: p, context: .init(unitID: "u3", page: 3), appendedDocumentIDs: ["note"])
+        let context = try ReadingChatContext(snapshot: snapshot, avoidsSpoilers: true)
+        p.chats = pair("one", context: context) + pair("two", context: context)
+        XCTAssertEqual(ReadingChatHistory.automaticHistory(in: p, preferences: .init(), snapshot: snapshot).count, 4)
+        p.units[0].text += "后来修订。"
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: p, preferences: .init(), snapshot: snapshot).isEmpty)
+        p.units = book().units
+        p.documents[0].updatedAt += 1
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: p, preferences: .init(), snapshot: snapshot).isEmpty)
+        p.documents = []
+        XCTAssertTrue(ReadingChatHistory.automaticHistory(in: p, preferences: .init(), snapshot: snapshot).isEmpty)
+    }
+
+    func testRepeatedAdmissionSeparatesUnauthorizedNotesWithSameContextSizes() throws {
+        var p = book(); p.documents = [.init(id: "shared", title: "已分享"), .init(id: "private", title: "未分享")]
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .notes, in: p, context: .init(unitID: "u1", page: 1), documentIDs: ["shared"])
+        let context = try ReadingChatContext(snapshot: snapshot, avoidsSpoilers: true)
+        let privateContext = try changing(context, key: "documentIDs", to: ["private"])
+        p.chats = pair("one", context: context) + pair("private", context: privateContext) + pair("two", context: context)
+        XCTAssertEqual(ReadingChatHistory.automaticHistory(in: p, preferences: .init(), snapshot: snapshot).map(\.id), ["one-user", "one-assistant", "two-user", "two-assistant"])
+    }
     private func book() -> BookProject {
         BookProject(title: "对话", originalName: "book.txt", sourceHash: "source", units: [
             SourceUnit(id: "u1", order: 0, chapter: "一", page: 1, text: "开篇。另一句。"),

@@ -59,6 +59,24 @@ final class ComponentSourceScopeTests: XCTestCase {
         XCTAssertEqual(try ids(scope, in: book), ["a"])
         XCTAssertEqual(try ids(scope, in: book, binding: .current), ["a"])
     }
+
+    func testMixedComponentScopesReuseOnlyTheVerifiedSelection() throws {
+        var book = book()
+        let scope = try ReadingQuerySnapshot.freeze(scope: .selection, in: book,
+            context: .init(unitID: "u2", selectedText: "甲方说法。", page: 2))
+        let definition = CompositionDefinition(
+            sources: [.init(id: "all", collection: .objects, scope: .book), .init(id: "here", collection: .objects, scope: .current)],
+            parts: [.init(id: "list-a", primitive: .objectList, sourceID: "all"),
+                    .init(id: "list-h", primitive: .objectList, sourceID: "here")],
+            layout: [.init(id: "root", kind: .column, children: ["first", "second"]),
+                     .init(id: "first", kind: .part, partID: "list-a"), .init(id: "second", kind: .part, partID: "list-h")], rootID: "root")
+        let prepared = try CompositionRuntime.prepare(definition, in: book, sourceSnapshot: scope)
+        let items = try CompositionRuntime.project(prepared)
+        XCTAssertEqual(items["all"]?.items.map(\.id), ["a"])
+        XCTAssertEqual(items["here"]?.items.map(\.id), ["a"])
+        book.units[1].text = "甲方说法。已修改的其他文字。"
+        XCTAssertThrowsError(try CompositionRuntime.prepare(definition, in: book, sourceSnapshot: scope))
+    }
     func testDefaultCompositionRetainsItsExistingSpoilerBoundary() throws {
         let book = book(), cutoff = try KnowledgeReadBoundary.throughSourceUnit("u1", in: book)
         let result = try CompositionRuntime.project(definition(), in: book, context: .init(unitID: "u2", page: 2), boundary: cutoff)

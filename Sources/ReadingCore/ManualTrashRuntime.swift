@@ -299,7 +299,9 @@ public enum ManualTrashRuntime {
             case .participations:
                 let value = try decoder.decode(Participation.self, from: patch.before); add(.entities, value.entityID); add(.events, value.eventID); anchors(value.sourceAnchorIDs)
             case .eventMetadata:
-                let value = try decoder.decode(EventTemporalMetadata.self, from: patch.before); add(.events, value.eventID); add(.events, value.parentEventID); anchors(value.sourceAnchorIDs)
+                let value = try decoder.decode(EventTemporalMetadata.self, from: patch.before)
+                add(.events, value.eventID); add(.events, value.parentEventID); anchors(value.referencedSourceAnchorIDs)
+                for id in value.area?.placeIDs ?? [] { add(.entities, id) }
             case .relationMetadata:
                 let value = try decoder.decode(RelationTemporalMetadata.self, from: patch.before); add(.relations, value.relationID); anchors(value.sourceAnchorIDs)
                 for id in (value.spatial?.actorIDs ?? []) + (value.spatial?.viaPlaceIDs ?? []) { add(.entities, id) }; add(.events, value.spatial?.eventID)
@@ -329,7 +331,7 @@ public enum ManualTrashRuntime {
                 case .temporalAnchors, .experienceAnchors: result.insert(try decoder.decode(SourceAnchor.self, from: payload).unitID)
                 case .presences: result.formUnion(try decoder.decode(EntityPresence.self, from: payload).sourceAnchorIDs.compactMap { anchors[$0] })
                 case .participations: result.formUnion(try decoder.decode(Participation.self, from: payload).sourceAnchorIDs.compactMap { anchors[$0] })
-                case .eventMetadata: result.formUnion(try decoder.decode(EventTemporalMetadata.self, from: payload).sourceAnchorIDs.compactMap { anchors[$0] })
+                case .eventMetadata: result.formUnion(try decoder.decode(EventTemporalMetadata.self, from: payload).referencedSourceAnchorIDs.compactMap { anchors[$0] })
                 case .relationMetadata: result.formUnion(try decoder.decode(RelationTemporalMetadata.self, from: payload).sourceAnchorIDs.compactMap { anchors[$0] })
                 case .mentions: if let id = anchors[try decoder.decode(SourceMention.self, from: payload).anchorID] { result.insert(id) }
                 default: break

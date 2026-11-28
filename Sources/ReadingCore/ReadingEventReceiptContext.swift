@@ -2,9 +2,9 @@ import Foundation
 
 extension ReadingQuerySession {
     /// A small explanation of admitted saved facts next to the actual renderer
-    /// receipt. It never reads source text, adds citation rights, or invents a
-    /// second event/action store. Temporal variants keep their own record IDs.
-    func eventReceiptContext(_ plan: ReadingEventPresentationPlan, maximumBytes: Int) throws -> [String: Any]? {
+    /// receipt. Optional quotations reuse admitted event and date evidence.
+    /// Temporal variants keep their own record IDs.
+    func eventReceiptContext(_ plan: ReadingEventPresentationPlan, maximumBytes: Int, includePassages: Bool = false) throws -> [String: Any]? {
         guard let scoped = scopedKnowledgeProject() else { return nil }
         let boundary = KnowledgeReadBoundary(allowedUnitIDs: Set(snapshot.unitIDs))
         guard let event = try TemporalKnowledgeRuntime.events(in: scoped, boundary: boundary)
@@ -27,11 +27,19 @@ extension ReadingQuerySession {
         let observed = workspace?.observationStatus?.permitsVisibility == true && !matchingGroups.isEmpty
         let locations = Dictionary(snapshot.sources.map { ($0.unitID, $0.locator) }, uniquingKeysWith: { first, _ in first })
         let pages = Dictionary(scoped.units.compactMap { unit in unit.page.map { (unit.id, $0) } }, uniquingKeysWith: { first, _ in first })
-        let sources: [[String: Any]] = plan.sourceUnitIDs.prefix(8).map { id in
+        func location(_ id: String) -> [String: Any] {
             var row: [String: Any] = ["unitID": id, "locator": locations[id] ?? id]
             if let page = pages[id] { row["page"] = page }
             return row
         }
+        let sources = plan.sourceUnitIDs.prefix(8).map(location)
+        let sourceIDs = Set(plan.sourceUnitIDs)
+        let firstOrder = scoped.units.filter { sourceIDs.contains($0.id) }.map(\.order).min()
+        let preceding = firstOrder.flatMap { order -> [[String: Any]]? in
+            guard order > 0 else { return nil }
+            return scoped.units.filter { $0.order >= max(0, order - 2) && $0.order < order && locations[$0.id] != nil }
+                .sorted { $0.order > $1.order }.prefix(2).map { location($0.id) }
+        } ?? []
         var rows = [[String: Any]](), inWindow = 0, outside = 0, visibleRelations = Set<String>()
         for action in actions {
             try Task.checkCancellation()
@@ -53,6 +61,7 @@ extension ReadingQuerySession {
                 "windowMatch": matches ? "included" : excludedByTime ? "outside_window" : "not_admitted_in_window",
                 "relationLineVisible": lineVisible, "timeSummary": TemporalDatePresentation.summary(extent),
                 "assertion": metadata.assertion.rawValue]
+            if let progress = spatial.progress { row["progress"] = progress.rawValue }
             if action.relation.label.count > 160 { row["labelTruncated"] = true }
             if spatial.actorIDs.count > 8 { row["actorsPartial"] = true }
             rows.append(row)
@@ -64,16 +73,63 @@ extension ReadingQuerySession {
         }
         var kept = Array(rows.prefix(8))
         func envelope() -> [String: Any] {
-            ["basis": "saved_analysis_and_actual_view", "bodyProvided": false,
+            var result: [String: Any] = ["basis": "saved_analysis_and_actual_view", "bodyProvided": false,
              "event": ["id": plan.eventID, "name": String(event.object.name.prefix(200)),
-                       "timeSummary": TemporalDatePresentation.summary(TemporalAxis(plan.window.axis).isNarrative ? event.sourceExtent ?? event.extent : event.extent)],
+                       "timeSummary": TemporalDatePresentation.summary(event.extent.precision == .monthDay || !TemporalAxis(plan.window.axis).isNarrative
+                           ? event.extent : event.sourceExtent ?? event.extent)],
              "sourceLocations": sources, "sourceLocationsPartial": plan.sourceUnitIDs.count > sources.count,
              "actionRecordCount": rows.count, "recordsInWindow": inWindow, "recordsOutsideWindow": outside,
              "visibleRelationCount": visibleRelations.count, "actions": kept, "actionsPartial": kept.count < rows.count,
-             "note": "已有分析概览，不是新读正文或精确历史地理。同一关系可有不同时间的行动记录；relationLineVisible只说明该关系的线有部分实际可见。范围外的关联行动不因本次展示自动调宽时间。"]
+             "note": "已有分析概览。同一关系可有不同时间的行动记录，relationLineVisible只说明该关系的线有部分实际可见。previousSourceLocations是获准范围内紧邻事件出处的前文位置，只供按需补读。"]
+            if !preceding.isEmpty { result["previousSourceLocations"] = preceding }
+            return result
         }
         while !kept.isEmpty, try json(envelope()).utf8.count > maximumBytes { kept.removeLast() }
-        let result = envelope()
-        return try json(result).utf8.count <= maximumBytes ? result : nil
+        var result = envelope()
+        guard try json(result).utf8.count <= maximumBytes else { return nil }
+        if includePassages {
+            var dateProof: [Evidence] = []
+            if plan.usesInferredDate, let inference = event.metadata?.inferredDate {
+                let anchors = (scoped.readingExperience?.anchors ?? []) + (scoped.temporalKnowledge?.anchors ?? [])
+                let byID = Dictionary(anchors.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                dateProof = inference.sourceAnchorIDs.compactMap { id in
+                    byID[id].map { Evidence(unitID: $0.unitID, quote: $0.quote) }
+                }.filter(snapshot.admits)
+            }
+            let saved = event.object.evidence.filter(snapshot.admits)
+            let compact = ReadingEvidenceExcerpt.short(saved, near: event.extent.sourceText) { snapshot.sourceSlice(id: $0)?.text }
+            var references = saved
+            var reduced: Evidence?
+            if let compact, let index = saved.firstIndex(where: {
+                $0.unitID == compact.unitID && SourceTextLiteral.contains(compact.quote, in: $0.quote)
+            }), saved[index].quote.count > 110 {
+                references.remove(at: index)
+                references.insert(compact, at: 0)
+                reduced = compact
+            }
+            var provided = [[String: Any]](), seen = Set<Evidence>()
+            var partial = saved.count < event.object.evidence.count
+            for reference in dateProof + references {
+                guard seen.insert(reference).inserted else { continue }
+                guard provided.count < 3, let passage = workbenchCardPassage(reference, limit: 1_200) else { partial = true; continue }
+                let evidence = passage.evidence
+                var row: [String: Any] = ["unitID": evidence.unitID, "locator": passage.locator, "citation": "[unit:\(evidence.unitID)]"]
+                if sourceExcerpts.contains(where: { $0.0 == evidence.unitID && SourceTextLiteral.contains(evidence.quote, in: $0.1) }) {
+                    row["alreadyProvided"] = true
+                } else {
+                    row["quote"] = evidence.quote
+                    row["answerQuote"] = try answerQuoteMarker(for: evidence)
+                }
+                row["excerptTruncated"] = evidence != reference || reference == reduced
+                var candidate = result
+                candidate["sourcePassages"] = provided + [row]
+                candidate["sourcePassagesPartial"] = true
+                candidate["bodyProvided"] = candidate["bodyProvided"] as? Bool == true || row["quote"] != nil
+                guard try json(candidate).utf8.count + 1 <= maximumBytes else { partial = true; continue }
+                result = candidate; provided.append(row)
+            }
+            if !provided.isEmpty { result["sourcePassagesPartial"] = partial || provided.contains { $0["excerptTruncated"] as? Bool == true } }
+        }
+        return result
     }
 }

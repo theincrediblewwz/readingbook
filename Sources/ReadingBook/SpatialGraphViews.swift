@@ -36,7 +36,7 @@ struct EntityCardsView: View {
         }.padding(.top, 80).padding(.bottom, 92).background(Palette.canvas)
             .overlay(alignment: .bottom) { cardsDock(count: visibleEntities.count).padding(.horizontal, 24).padding(.bottom, 18) }
             .popover(item: $inspectedEntity) { entity in
-            ObjectInspector(id: entity.id, onClose: { inspectedEntity = nil }).environmentObject(store).frame(width: 330, height: 500)
+            ObjectInspector(id: entity.id, onClose: { inspectedEntity = nil }).environmentObject(store).frame(width: 330).readingFittedHeight(minimum: 220, maximum: 500)
         }.onChange(of: store.bookID) { _, _ in inspectedEntity = nil; query = ""; filter = "" }
             .onChange(of: typeIDs) { _, ids in if !ids.isEmpty && !ids.contains(filter) { filter = "" } }
     }
@@ -81,7 +81,7 @@ struct DocumentGraphView: View {
                 EmptyState(title: "从第一篇笔记开始", detail: "在“我的笔记”写一篇笔记，或主动保存 AI 回答。双击节点打开文档，从节点边缘的圆点拖出连线。", icon: "point.3.connected.trianglepath.dotted")
             }
         }.popover(isPresented: Binding(get: { inspectedID != nil }, set: { if !$0 { inspectedID = nil } })) {
-            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 330, height: 500) }
+            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 330).readingFittedHeight(minimum: 220, maximum: 500) }
         }.onChange(of: store.bookID) { _, _ in inspectedID = nil; physicalSelection = nil; focusRequest = nil; focusToken = nil }
     }
 
@@ -183,7 +183,7 @@ struct RelationGraphView: View {
                                 scopeTitle: store.componentSpatialScopeTitle, toggleScope: { store.toggleComponentSpatialScope() }, ambientMotion: true)
                 }.id(store.bookID) }
         }.popover(isPresented: Binding(get: { inspectedID != nil }, set: { if !$0 { inspectedID = nil } })) {
-            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 330, height: 500) }
+            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 330).readingFittedHeight(minimum: 220, maximum: 500) }
         }.onChange(of: store.bookID) { _, _ in inspectedID = nil; physicalSelection = nil; focusRequest = nil; focusToken = nil }
     }
 }
@@ -294,7 +294,7 @@ struct KnowledgeLibraryView: View {
         }.padding(.top, 80).padding(.bottom, 92).background(Palette.canvas)
             .overlay(alignment: .bottom) { libraryDock.padding(.horizontal, 24).padding(.bottom, 18) }
             .popover(isPresented: Binding(get: { inspectedID != nil }, set: { if !$0 { inspectedID = nil } })) {
-            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 330, height: 500) }
+            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 330).readingFittedHeight(minimum: 220, maximum: 500) }
         }.task(id: documentSearchKey) {
             matchingDocumentIDs = []; loadedDocumentKey = nil; documentSearchFailed = false
             // Opening needs metadata only. Stream matching on the repository

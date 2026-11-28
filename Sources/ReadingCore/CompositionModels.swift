@@ -1,6 +1,11 @@
 import Foundation
 
-public enum CompositionCollection: String, Codable, CaseIterable, Sendable { case objects, events, relations, documents, evidence }
+public enum CompositionCollection: String, Codable, CaseIterable, Sendable {
+    case objects, events, relations, documents, evidence
+    /// Read-only entity–event links from shared participation records. Rendering
+    /// these links must never create a second set of knowledge relations.
+    case participations
+}
 public enum CompositionScope: String, Codable, Hashable, Sendable { case current, book }
 /// Host query policy only. A word used to locate an inline card need not narrow
 /// its automatic component to that word; explicit selection queries stay exact.
@@ -83,12 +88,13 @@ public struct CompositionDataSource: Codable, Hashable, Identifiable, Sendable {
     public var sort: CompositionSort
     public var limit: Int
     public var traversal: CompositionTraversal?
-    public init(id: String, collection: CompositionCollection, scope: CompositionScope = .current, typeIDs: [String] = [], selectionGroup: String = "main", timeGroup: String = "main", relation: CompositionSelectionRelation = .none, filters: [CompositionFilter] = [], sort: CompositionSort = .sourceOrder, limit: Int = 100, traversal: CompositionTraversal? = nil) {
+    public var includeSelected: Bool?
+    public init(id: String, collection: CompositionCollection, scope: CompositionScope = .current, typeIDs: [String] = [], selectionGroup: String = "main", timeGroup: String = "main", relation: CompositionSelectionRelation = .none, filters: [CompositionFilter] = [], sort: CompositionSort = .sourceOrder, limit: Int = 100, traversal: CompositionTraversal? = nil, includeSelected: Bool? = nil) {
         self.id = id; self.collection = collection; self.scope = scope; self.typeIDs = typeIDs; self.selectionGroup = selectionGroup; self.timeGroup = timeGroup
         self.relation = relation; self.filters = filters; self.sort = sort; self.limit = limit
-        self.traversal = traversal
+        self.traversal = traversal; self.includeSelected = includeSelected
     }
-    private enum CodingKeys: String, CodingKey, CaseIterable { case id, collection, scope, typeIDs, selectionGroup, timeGroup, relation, filters, sort, limit, traversal }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case id, collection, scope, typeIDs, selectionGroup, timeGroup, relation, filters, sort, limit, traversal, includeSelected }
     public init(from decoder: Decoder) throws {
         try compositionKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -98,6 +104,29 @@ public struct CompositionDataSource: Codable, Hashable, Identifiable, Sendable {
         relation = try c.decodeIfPresent(CompositionSelectionRelation.self, forKey: .relation) ?? .none; filters = try c.decodeIfPresent([CompositionFilter].self, forKey: .filters) ?? []
         sort = try c.decodeIfPresent(CompositionSort.self, forKey: .sort) ?? .sourceOrder; limit = try c.decodeIfPresent(Int.self, forKey: .limit) ?? 100
         traversal = try c.decodeIfPresent(CompositionTraversal.self, forKey: .traversal)
+        includeSelected = try c.decodeIfPresent(Bool.self, forKey: .includeSelected)
+    }
+}
+
+/// Optional headings over shared events in this timeline's own scoped source.
+public struct TimelineProgressGroup: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var title: String
+    public var eventIDs: [String]
+
+    public init(id: String, title: String, eventIDs: [String]) {
+        self.id = id
+        self.title = title
+        self.eventIDs = eventIDs
+    }
+
+    private enum CodingKeys: String, CodingKey, CaseIterable { case id, title, eventIDs }
+    public init(from decoder: Decoder) throws {
+        try compositionKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        eventIDs = try container.decode([String].self, forKey: .eventIDs)
     }
 }
 
@@ -113,11 +142,15 @@ public struct CompositionPart: Codable, Hashable, Identifiable, Sendable {
     public var routeSourceID: String?
     /// Visual material choices only; kind names remain free shared knowledge.
     public var markerAssets: [String: String]?
-    public init(id: String, primitive: CompositionPrimitive, sourceID: String, title: String = "", selectionGroup: String = "main", timeGroup: String = "main", columns: [CompositionTableColumn]? = nil, routeSourceID: String? = nil, markerAssets: [String: String]? = nil) {
+    public var markerOverrides: SpatialMarkerOverrides?
+    public var timelineTracks: [CompositionTimelineTrack]?
+    public var progressGroups: [TimelineProgressGroup]?
+    public init(id: String, primitive: CompositionPrimitive, sourceID: String, title: String = "", selectionGroup: String = "main", timeGroup: String = "main", columns: [CompositionTableColumn]? = nil, routeSourceID: String? = nil, markerAssets: [String: String]? = nil, markerOverrides: SpatialMarkerOverrides? = nil, timelineTracks: [CompositionTimelineTrack]? = nil, progressGroups: [TimelineProgressGroup]? = nil) {
         self.id = id; self.primitive = primitive; self.sourceID = sourceID; self.title = title; self.selectionGroup = selectionGroup; self.timeGroup = timeGroup
-        self.columns = columns; self.routeSourceID = routeSourceID; self.markerAssets = markerAssets
+        self.columns = columns; self.routeSourceID = routeSourceID; self.markerAssets = markerAssets; self.markerOverrides = markerOverrides; self.timelineTracks = timelineTracks
+        self.progressGroups = progressGroups
     }
-    private enum CodingKeys: String, CodingKey, CaseIterable { case id, primitive, sourceID, title, selectionGroup, timeGroup, columns, routeSourceID, markerAssets }
+    private enum CodingKeys: String, CodingKey, CaseIterable { case id, primitive, sourceID, title, selectionGroup, timeGroup, columns, routeSourceID, markerAssets, markerOverrides, timelineTracks, progressGroups }
     public init(from decoder: Decoder) throws {
         try compositionKeys(decoder, allowed: Set(CodingKeys.allCases.map(\.rawValue)))
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -127,6 +160,9 @@ public struct CompositionPart: Codable, Hashable, Identifiable, Sendable {
         columns = try c.decodeIfPresent([CompositionTableColumn].self, forKey: .columns)
         routeSourceID = try c.decodeIfPresent(String.self, forKey: .routeSourceID)
         markerAssets = try c.decodeIfPresent([String: String].self, forKey: .markerAssets)
+        markerOverrides = try c.decodeIfPresent(SpatialMarkerOverrides.self, forKey: .markerOverrides)
+        timelineTracks = try c.decodeIfPresent([CompositionTimelineTrack].self, forKey: .timelineTracks)
+        progressGroups = try c.decodeIfPresent([TimelineProgressGroup].self, forKey: .progressGroups)
     }
 }
 
@@ -152,7 +188,10 @@ public struct CompositionLayoutNode: Codable, Hashable, Identifiable, Sendable {
         preferredHeight = try c.decodeIfPresent(Double.self, forKey: .preferredHeight)
         presentation = try c.decodeIfPresent(CompositionLayoutPresentation.self, forKey: .presentation)
         if let raw = try c.decodeIfPresent(String.self, forKey: .dock) {
-            guard let value = FloatingPanelDock(rawValue: raw) else { throw ReadingError.invalid("未知组合面板停靠位置。") }; dock = value
+            guard let value = FloatingPanelDock(rawValue: raw) else {
+                throw DecodingError.dataCorruptedError(forKey: .dock, in: c, debugDescription: "未知组合面板停靠位置。")
+            }
+            dock = value
         } else { dock = nil }
     }
     public func encode(to encoder: Encoder) throws {
@@ -195,6 +234,10 @@ public struct CompositionDefinition: Codable, Hashable, Sendable {
 }
 
 public struct CompositionItem: Identifiable, Hashable, Sendable {
+    struct SourcePosition: Hashable, Sendable {
+        let unitOrder: Int
+        let offsetUTF16: Int
+    }
     public var id: String
     public var objectID: String?
     public var documentID: String?
@@ -212,6 +255,9 @@ public struct CompositionItem: Identifiable, Hashable, Sendable {
     public var extent: TemporalExtent?
     public var sourceOrder: Int?
     public var sourceExtent: TemporalExtent? = nil
+    public var sourceDestinations: [ReadingEvidenceDestination] = []
+    public var dateInferenceDestinations: [ReadingEvidenceDestination] = []
+    var eventSourcePosition: SourcePosition? = nil
 }
 public struct CompositionEdge: Identifiable, Hashable, Sendable {
     public var id: String; public var fromID: String; public var toID: String; public var label: String; public var kind: String
@@ -224,6 +270,7 @@ public struct CompositionMapPoint: Identifiable, Hashable, Sendable {
     public var markerKind: String? = nil
     public var affinityID: String? = nil
     public var affinityTitle: String? = nil
+    static func eventLocationID(eventID: String, placeID: String) -> String { "event." + eventID + "." + placeID }
     public init(id: String, targetID: String, title: String, subtitle: String, latitude: Double, longitude: Double,
                 evidence: [Evidence], kind: String, markerKind: String? = nil, affinityID: String? = nil, affinityTitle: String? = nil) {
         self.id = id; self.targetID = targetID; self.title = title; self.subtitle = subtitle
@@ -235,6 +282,13 @@ public struct CompositionProjection: Sendable {
     public var items: [CompositionItem]; public var edges: [CompositionEdge]; public var mapPoints: [CompositionMapPoint]
     public var total: Int; public var partial: Bool; public var diagnostics: [String]
     public var mapRoutes: [SpatialRoute] = []
+    public var mapAreas: [SpatialArea] = []
+}
+
+extension CompositionPart {
+    public func mapRouteProjection(in projections: [String: CompositionProjection]) -> CompositionProjection? {
+        routeSourceID.flatMap { projections[$0] } ?? projections[sourceID]
+    }
 }
 
 private struct CompositionKey: CodingKey {

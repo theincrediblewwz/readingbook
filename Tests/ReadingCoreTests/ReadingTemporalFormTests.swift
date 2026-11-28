@@ -108,6 +108,31 @@ final class ReadingTemporalFormTests: XCTestCase {
         XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("已经天明"))
         XCTAssertThrowsError(try query.validateProposal(name: "knowledge_changes_propose", data: data))
     }
+    func testTwoOverlappingQuotesOfOneDateDoNotLookLikeTwoOccurrences() throws {
+        let exact = "建\n興五年春三月"
+        let folded = "建興五年春三月"
+        let unit = SourceUnit(id: "pdf", order: 0, chapter: "本紀", page: 7,
+            text: "先擇定" + exact + "出師。另記" + exact + "築壇。")
+        let book = BookProject(title: "本紀", originalName: "book.pdf", sourceHash: "source", units: [unit])
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .page, in: book, context: .init(unitID: unit.id))
+        var query = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: book)
+        query.recordSourceExcerpt(unit.id, text: unit.text)
+        let anchorTexts = ["先擇定" + exact + "出師。", "擇定" + exact, "另記" + exact + "築壇。"]
+        let anchors = try anchorTexts.map { try ReadingExperienceRuntime.createAnchor(sourceHash: book.sourceHash, unitID: unit.id, quote: $0, in: book) }
+        XCTAssertEqual(ReadingTemporalSourceText.canonical(folded, anchors: Array(anchors.prefix(2))), exact)
+        XCTAssertEqual(ReadingTemporalSourceText.canonical(folded, anchors: anchors), folded)
+        func check(_ ids: [String]) throws -> [[String: Any]] {
+            let time: [String: Any] = ["calendar": "建興", "start": ["year": 5, "month": 3], "precision": "month",
+                "uncertainty": "exact", "kind": "point", "assertion": "explicit", "explanation": "", "sourceText": folded]
+            let rows = anchorTexts.enumerated().map { ["clientID": "a\($0.offset)", "unitID": unit.id, "quote": $0.element] }
+            let wire = try JSONSerialization.data(withJSONObject: ["batch": ["knowledge": ["anchors": rows,
+                "eventMetadata": [["eventID": "departure", "extent": time, "sourceAnchorIDs": ids]]]]])
+            return try query.temporalFormIssues(in: wire)
+        }
+        XCTAssertTrue(try check(["a0", "a1"]).isEmpty)
+        XCTAssertEqual(try check(["a0", "a1", "a2"]).first?["path"] as? String, "$.batch.knowledge.eventMetadata[0].extent.sourceText")
+    }
+
     func testOnlyNewlineBreaksCanBeCanonicalizedInTimeQuote() throws {
         let query = try session(); var time = extent(); time["sourceText"] = "忽聽風聲響"
         let data = try resolved(time, query: query)
@@ -200,4 +225,36 @@ final class ReadingTemporalFormTests: XCTestCase {
         XCTAssertEqual(extent.narrativeStart, 605); XCTAssertEqual(extent.sourceText, "")
         XCTAssertFalse(String(decoding: submitted, as: UTF8.self).contains("sourceSpan"))
     }
+    func testSourceSpanConflictTargetsTheExtentAndReportsAllTwentyFiveRows() throws {
+        let query = try session()
+        var time = extent(); time["narrativeDomain"] = "independent-stages"; time["narrativeStart"] = 1
+        var raw = try JSONSerialization.jsonObject(with: payload(time)) as! [String: Any]
+        var batch = raw["batch"] as! [String: Any], knowledge = batch["knowledge"] as! [String: Any]
+        let row = (knowledge["eventMetadata"] as! [[String: Any]])[0]
+        knowledge["eventMetadata"] = Array(repeating: row, count: 25); batch["knowledge"] = knowledge; raw["batch"] = batch
+        let data = try JSONSerialization.data(withJSONObject: raw)
+        do { _ = try query.resolveTemporalSourceSpans(in: data); XCTFail("Mixed scales must be rejected") }
+        catch let error as ReadingProposalTemporalError {
+            XCTAssertEqual(error.issues.count, 25); XCTAssertEqual(error.totalIssueCount, 25)
+            XCTAssertEqual(error.issues.last?["path"] as? String, "$.batch.knowledge.eventMetadata[24].extent")
+            XCTAssertEqual(error.issues.first?["conflictingFields"] as? [String], ["narrativeDomain", "narrativeStart"])
+            XCTAssertFalse(String(describing: error.issues).contains("秘密后文"))
+        }
+        XCTAssertEqual(query.project?.temporalKnowledge?.eventMetadata.first?.extent, nil)
+        time.removeValue(forKey: "sourceSpan")
+        // Choosing an independent scale remains possible; this transport pass
+        // must not coerce that choice to source-order or rewrite its values.
+        let independent = try query.resolveTemporalSourceSpans(in: payload(time))
+        XCTAssertTrue(String(decoding: independent, as: UTF8.self).contains("independent-stages"))
+    }
+    func testSourceSpanConflictOverflowIsExplicitAndBounded() throws {
+        let query = try session(); var time = extent(); time["calendar"] = "invented"
+        var raw = try JSONSerialization.jsonObject(with: payload(time)) as! [String: Any]
+        var batch = raw["batch"] as! [String: Any], knowledge = batch["knowledge"] as! [String: Any]
+        knowledge["eventMetadata"] = Array(repeating: (knowledge["eventMetadata"] as! [[String: Any]])[0], count: 33)
+        batch["knowledge"] = knowledge; raw["batch"] = batch
+        do { _ = try query.resolveTemporalSourceSpans(in: JSONSerialization.data(withJSONObject: raw)); XCTFail("Mixed dates must be rejected") }
+        catch let error as ReadingProposalTemporalError { XCTAssertEqual(error.issues.count, 32); XCTAssertEqual(error.totalIssueCount, 33) }
+    }
+
 }

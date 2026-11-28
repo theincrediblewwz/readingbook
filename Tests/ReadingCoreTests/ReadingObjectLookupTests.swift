@@ -118,7 +118,7 @@ final class ReadingObjectLookupTests: XCTestCase {
         let book = try fixture(), snapshot = try ReadingQuerySnapshot.freeze(scope: .page, in: book, context: .init(unitID: "one", page: 1))
         let host = ReadingHostToolAccess(viewActions: ReadingQueryToolCatalog.viewNames, performViewAction: { _, _ in Data() })
         let schemas = ReadingQueryToolCatalog.schemas(snapshot: snapshot, host: host, proposals: nil)
-        let expected: [String: Set<String>] = ["view_select": ["rendererID"], "view_focus": ["objectID", "anchorID", "documentID"],
+        let expected: [String: Set<String>] = ["view_select": ["rendererID"], "view_focus": ["objectID", "anchorID", "documentID", "partID"],
             "view_set_time_window": ["at", "from", "to", "fromDate", "toDate"], "map_fit_objects": ["objectIDs"],
             "graph_focus": ["nodeID", "nodeIDs"], "panel_present": ["panelID", "state"]]
         for (name, keys) in expected {

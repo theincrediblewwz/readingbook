@@ -698,6 +698,12 @@ public actor LibraryRepository {
         guard requests.count <= 1000, Set(requests.map(\.id)).count == requests.count,
               requests.allSatisfy({ UUID(uuidString: $0.id) != nil && $0.title.count <= 160 && $0.number > 0 &&
                   ["returned", "paused", "failed"].contains($0.status) && $0.reasoningCharacters >= 0 && $0.answerCharacters >= 0 &&
+                  $0.taskTiming?.isValid != false && $0.requestTiming?.isValid != false &&
+                  ($0.reusedDates?.count ?? 0) <= 64 && $0.reusedDates?.allSatisfy(\.isValid) != false &&
+                  ($0.calendarReviewItems?.count ?? 0) <= AICalendarReviewItem.maximumPerRequest &&
+                  ($0.calendarReviewItems == nil || $0.purpose == .review) &&
+                  $0.calendarReviewItems?.allSatisfy(\.isValid) != false &&
+                  Set(($0.calendarReviewItems ?? []).map(\.id)).count == ($0.calendarReviewItems?.count ?? 0) &&
                   $0.startedAt.timeIntervalSince1970.isFinite && $0.finishedAt.timeIntervalSince1970.isFinite && $0.finishedAt >= $0.startedAt }) else {
             throw ReadingError.invalid("请求历史记录无效，原数据保留。")
         }
@@ -1197,8 +1203,9 @@ extension LibraryRepository {
         var documentFiles: [String: (url: URL, size: Int)] = [:]
         // Inspect every size before reading any old body. Long notes replaced by
         // tiny output still occupy complete before/diff previews in this grant.
+        let editableDocuments = grant.editableDocuments(in: project)
         for edit in edits {
-            guard grant.editableDocumentIDs.contains(edit.documentID), let document = project.activeDocuments.first(where: { $0.id == edit.documentID }) else { throw ControlledChangeError.denied("本次未获准编辑此笔记。") }
+            guard editableDocuments.contains(edit.documentID), let document = project.activeDocuments.first(where: { $0.id == edit.documentID }) else { throw ControlledChangeError.denied("本次未获准编辑此笔记。") }
             let url = try documentURL(document, in: directory), size = try regularFileSize(url, limit: Self.documentLimit)
             documentFiles[edit.documentID] = (url, size)
             projectedBytes += size + edit.markdown.utf8.count + (edit.mode == .append ? size : 0)
@@ -1479,7 +1486,7 @@ extension LibraryRepository {
         return matches
     }
 
-    private func scanDocumentsForSearch(bookID: String, sourceHash: String, documents: [DocumentRecord], consume: (DocumentRecord, String) -> Void) throws {
+    func scanDocumentsForSearch(bookID: String, sourceHash: String, documents: [DocumentRecord], consume: (DocumentRecord, String) -> Void) throws {
         try Task.checkCancellation()
         guard !documents.isEmpty else { return }
         guard Set(documents.map(\.id)).count == documents.count else {
@@ -1500,7 +1507,16 @@ extension LibraryRepository {
             }
             return current
         }
-        let records = try checkedRecords(readProject(in: directory))
+        let metadataURL = try child(directory, "project.json")
+        // Request-local proof only: keep the validated records and a strong
+        // digest, not another project/body cache or a file-stat freshness hint.
+        let initial: (records: [String: DocumentRecord], hash: String) = try {
+            let data = try readLimited(metadataURL, limit: Self.metadataLimit)
+            let hash = try BookImporter.sha256(data)
+            let project: BookProject = try decode(data)
+            return (try checkedRecords(project), hash)
+        }()
+        let records = initial.records
         var total = 0
         for document in documents {
             try Task.checkCancellation()
@@ -1514,7 +1530,12 @@ extension LibraryRepository {
         }
         try Task.checkCancellation()
         try recoverDocument(in: directory)
-        _ = try checkedRecords(readProject(in: directory))
+        // Recreate and revalidate the URL too: URL resource values can cache
+        // the previous size or regular-file state across an external replace.
+        let finalMetadata = try readLimited(try child(directory, "project.json"), limit: Self.metadataLimit)
+        if try BookImporter.sha256(finalMetadata) != initial.hash {
+            _ = try checkedRecords(decode(finalMetadata))
+        }
     }
 }
 

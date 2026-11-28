@@ -1,6 +1,6 @@
 import Foundation
 
-/// Transport metadata only: no prompts, reasoning text, credentials or arguments.
+/// Request counters, timing, and bounded labels for dates kept by the host.
 public struct AIRequestHistoryRecord: Codable, Identifiable, Hashable, Sendable {
     public var id: String
     public var title: String
@@ -10,11 +10,22 @@ public struct AIRequestHistoryRecord: Codable, Identifiable, Hashable, Sendable 
     public var status: String
     public var reasoningCharacters: Int
     public var answerCharacters: Int
+    public var purpose: AITaskRequestPurpose?
+    public var taskTiming: AITaskTimingReport?
+    public var requestTiming: AIRequestTimingReport?
+    public var reusedDates: [AICalendarDateReuse]?
+    public var calendarReviewItems: [AICalendarReviewItem]?
     public init(id: String, title: String, number: Int, startedAt: Date, finishedAt: Date, status: String,
-                reasoningCharacters: Int, answerCharacters: Int) {
+                reasoningCharacters: Int, answerCharacters: Int, purpose: AITaskRequestPurpose? = nil,
+                taskTiming: AITaskTimingReport? = nil, requestTiming: AIRequestTimingReport? = nil,
+                reusedDates: [AICalendarDateReuse]? = nil, calendarReviewItems: [AICalendarReviewItem]? = nil) {
         self.id = id; self.title = String(title.prefix(160)); self.number = number
         self.startedAt = startedAt; self.finishedAt = finishedAt; self.status = status
         self.reasoningCharacters = reasoningCharacters; self.answerCharacters = answerCharacters
+        self.purpose = purpose; self.taskTiming = taskTiming
+        self.requestTiming = requestTiming
+        self.reusedDates = reusedDates
+        self.calendarReviewItems = calendarReviewItems
     }
 }
 

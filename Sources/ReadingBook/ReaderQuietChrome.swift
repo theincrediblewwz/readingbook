@@ -29,6 +29,33 @@ struct CoverGlyphButtonStyle: ButtonStyle {
     }
 }
 
+struct PositionNotesGlyph: Shape {
+    var expansion: CGFloat
+
+    var animatableData: CGFloat {
+        get { expansion }
+        set { expansion = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let page = rect.insetBy(dx: 0.8, dy: 0.8)
+        let divider = page.maxX - page.width * (0.16 + 0.27 * expansion)
+        var path = Path(roundedRect: page, cornerRadius: 3.3)
+        path.move(to: CGPoint(x: divider, y: page.minY))
+        path.addLine(to: CGPoint(x: divider, y: page.maxY))
+
+        if expansion > 0 {
+            let right = page.maxX - 2.4
+            let left = right - 4.0 * expansion
+            path.move(to: CGPoint(x: right, y: page.midY - 1.7))
+            path.addLine(to: CGPoint(x: left, y: page.midY - 1.7))
+            path.move(to: CGPoint(x: right - expansion, y: page.midY + 1.7))
+            path.addLine(to: CGPoint(x: left, y: page.midY + 1.7))
+        }
+        return path
+    }
+}
+
 /// The outside slot stays fixed, so revealing the label never resizes the
 /// document or moves the adjacent reading controls.
 struct ReaderCompanionLauncher: View {

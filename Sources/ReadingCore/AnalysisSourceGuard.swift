@@ -68,7 +68,7 @@ enum AnalysisSourceGuard {
         }
         for value in after.temporalKnowledge?.presences ?? [] where !(before.temporalKnowledge?.presences.contains(value) ?? false) { try temporal(value.sourceAnchorIDs) }
         for value in after.temporalKnowledge?.participations ?? [] where !(before.temporalKnowledge?.participations.contains(value) ?? false) { try temporal(value.sourceAnchorIDs) }
-        for value in after.temporalKnowledge?.eventMetadata ?? [] where !(before.temporalKnowledge?.eventMetadata.contains(value) ?? false) { try temporal(value.sourceAnchorIDs) }
+        for value in after.temporalKnowledge?.eventMetadata ?? [] where !(before.temporalKnowledge?.eventMetadata.contains(value) ?? false) { try temporal(value.referencedSourceAnchorIDs) }
         for value in after.temporalKnowledge?.relationMetadata ?? [] where !(before.temporalKnowledge?.relationMetadata.contains(value) ?? false) { try temporal(value.sourceAnchorIDs) }
     }
 

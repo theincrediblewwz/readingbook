@@ -64,7 +64,7 @@ struct SourceIndexWorkspaceView: View {
             .onChange(of: selectedID) { _, _ in selectedSourceID = nil; sourceLimit = 36 }
             .onChange(of: store.bookID) { _, _ in selectedID = nil; selectedSourceID = nil; inspectedID = nil; query = ""; typeFilter = "all"; projection = nil; projectionToken = UUID(); visibleEntries = [] }
             .popover(isPresented: Binding(get: { inspectedID != nil }, set: { if !$0 { inspectedID = nil } })) {
-                if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 390, height: 580) }
+                if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 390).readingFittedHeight(minimum: 220, maximum: 580) }
             }
             .companionGenerationConfirmation($generationReview, generate: startEnhancement)
     }

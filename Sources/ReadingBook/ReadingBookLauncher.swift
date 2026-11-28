@@ -94,6 +94,9 @@ private enum PackagedResourceVerification {
         guard let catalogURL = bundle.url(forResource: "provider-catalog", withExtension: "json") else {
             throw Failure(message: "缺少 provider-catalog.json。")
         }
+        guard ModernMapReferences.hasPlaces else {
+            throw Failure(message: "现代地名目录缺少资料或无法加载。")
+        }
         guard let symbolsURL = bundle.url(forResource: "symbols", withExtension: "json", subdirectory: "Brand"),
               let symbols = try JSONSerialization.jsonObject(with: read(symbolsURL, inside: expected)) as? [String: Any],
               let glyphs = symbols["glyphs"] as? [String: Any],

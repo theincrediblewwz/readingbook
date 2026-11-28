@@ -91,6 +91,30 @@ final class AIRequestCoordinatorTests: XCTestCase {
         await coordinator.endRun(run)
     }
 
+    func testTruncatedResponseChargesReportedUsageAndReleasesSlotForReviewRetry() async throws {
+        let result = response()
+        let coordinator = AIRequestCoordinator(transport: { request in
+            if request.request.url?.lastPathComponent == "truncated" { throw ProviderClient.OutputLimit(tokenCost: 100) }
+            return result
+        })
+        let run = try await coordinator.beginManagedRun(settings: settings, maximumConcurrency: 1)
+        defer { run.finish() }
+        do {
+            _ = try await coordinator.perform(prepared("truncated", input: 500), lane: .foreground, progress: nil, onStart: { _ in })
+            XCTFail("截断必须向调用者报告。")
+        } catch {
+            XCTAssertEqual((error as? ProviderClient.OutputLimit)?.tokenCost, 100)
+        }
+        do {
+            _ = try await coordinator.perform(prepared("over-budget", input: 900), lane: .foreground, progress: nil, onStart: { _ in })
+            XCTFail("已报告的截断用量也应计入预算。")
+        } catch { XCTAssertTrue(error is ReadingWorkflowBudgetPause) }
+        _ = try await coordinator.perform(prepared("review-retry", input: 500), lane: .foreground, progress: nil, onStart: { _ in })
+        let used = await coordinator.requestsUsed
+        XCTAssertEqual(used, 2)
+        await coordinator.endRun(run)
+    }
+
     func testFinishedRunResetsBeforeDelayedCleanupAndCleanupCannotFinishAnotherRun() async throws {
         let result = response(), coordinator = AIRequestCoordinator(transport: { _ in result })
         var limited = settings; limited.maxRequestsPerRun = 1

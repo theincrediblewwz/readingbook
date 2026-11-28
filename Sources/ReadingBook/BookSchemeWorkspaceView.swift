@@ -153,25 +153,37 @@ private struct BookSchemeWorkspaceContent: View {
             Label(pending == nil ? "当前生效" : "待确认", systemImage: pending == nil ? "checkmark.seal" : "circle.dashed")
                 .font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.accent)
             Text(pending?.title ?? "\(store.book?.title ?? "本书")的阅读配置").font(.system(size: 16, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-            Text(configuration.plan?.rationale ?? "尚未选择读书法。可以生成 AI 预读方案，或导入适合的模板。")
-                .font(.system(size: 15)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            if let focus = configuration.plan?.focus, !focus.isEmpty {
-                Divider()
-                Text("本次关注").font(.system(size: 14, weight: .semibold))
-                ForEach(Array(focus.enumerated()), id: \.offset) { item in
-                    Label(item.element, systemImage: "smallcircle.filled.circle").font(.system(size: 15)).fixedSize(horizontal: false, vertical: true)
+            if let pending, pending.origin == "plugin" {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("确认后应用到当前这本书。").font(.system(size: 15))
+                    proposalNotes(pending.notes.dropFirst())
+                }
+            } else {
+                Text(configuration.plan?.rationale ?? "尚未选择读书法。可以生成 AI 预读方案，或导入适合的模板。")
+                    .font(.system(size: 15)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                if let focus = configuration.plan?.focus, !focus.isEmpty {
+                    Divider()
+                    Text("本次关注").font(.system(size: 14, weight: .semibold))
+                    ForEach(Array(focus.enumerated()), id: \.offset) { item in
+                        Label(item.element, systemImage: "smallcircle.filled.circle").font(.system(size: 15)).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let pending {
+                    DisclosureGroup("方案说明") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            proposalNotes(pending.notes[...])
+                            Text("逐段回执与已完成覆盖不会因方案切换而增加。")
+                                .font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.accent).fixedSize(horizontal: false, vertical: true)
+                        }.padding(.top, 10)
+                    }.font(.system(size: 14))
                 }
             }
-            if let pending {
-                DisclosureGroup("方案说明") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Array(pending.notes.enumerated()), id: \.offset) { item in Text(item.element).font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                        Text("逐段回执与已完成覆盖不会因方案切换而增加。")
-                            .font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.accent).fixedSize(horizontal: false, vertical: true)
-                    }.padding(.top, 10)
-                }.font(.system(size: 14))
-            }
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Palette.paper.opacity(0.6), in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.line.opacity(0.6), lineWidth: 0.6))
+    }
+    private func proposalNotes(_ notes: ArraySlice<String>) -> some View {
+        ForEach(Array(notes.enumerated()), id: \.offset) { item in
+            Text(item.element).font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
     private func definitions(_ configuration: BookSchemeConfiguration) -> some View {
         VStack(alignment: .leading, spacing: 24) {

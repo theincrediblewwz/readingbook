@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Keep real traffic-light controls, with content underneath a transparent titlebar.
+/// Content under a transparent titlebar; host-bound glass controls keep native actions.
 struct FrostWindowAppearance: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowProbe { WindowProbe() }
     func updateNSView(_ view: WindowProbe, context: Context) { view.configureWindow() }

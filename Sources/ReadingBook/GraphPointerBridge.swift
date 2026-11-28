@@ -6,12 +6,15 @@ import AppKit
 struct GraphPointerBridge: NSViewRepresentable {
     var enabled: Bool
     var movable: Bool
+    var docksWindow = false
+    @Environment(\.workspaceWindowDock) private var dock
     var reservePorts = false
     var resetID = 0
     var exclusion: CGRect? = nil
     var additionalExclusions: [CGRect] = []
     var canvasID: UUID? = nil
     var requiresUnobscuredDragEnd = false
+    var clickAt: ((CGPoint) -> Bool)? = nil
     var click: (Bool) -> Void
     var drag: (CGSize, Bool) -> Void
     var cancel: () -> Void
@@ -19,7 +22,8 @@ struct GraphPointerBridge: NSViewRepresentable {
     func updateNSView(_ view: PointerView, context: Context) {
         view.configure(enabled: enabled, movable: movable, reservePorts: reservePorts, resetID: resetID, exclusion: exclusion,
                        additionalExclusions: additionalExclusions, canvasID: canvasID, requiresUnobscuredDragEnd: requiresUnobscuredDragEnd)
-        view.click = click; view.drag = drag; view.cancel = cancel
+        view.clickAt = clickAt; view.click = click; view.drag = drag; view.cancel = cancel
+        view.dock = docksWindow && movable ? dock : nil
     }
     static func dismantleNSView(_ view: PointerView, coordinator: ()) { view.invalidate() }
     final class PointerView: NSView, WorkspaceCanvasInputTarget {
@@ -30,9 +34,11 @@ struct GraphPointerBridge: NSViewRepresentable {
         var additionalExclusions: [CGRect] = []
         var canvasInputID: UUID?
         var requiresUnobscuredDragEnd = false
+        var clickAt: ((CGPoint) -> Bool)?
         var click: ((Bool) -> Void)?
         var drag: ((CGSize, Bool) -> Void)?
         var cancel: (() -> Void)?
+        var dock: WorkspaceWindowDockContext?
         private var origin: CGPoint?
         private var resetID = 0
         private var didDrag = false
@@ -50,7 +56,7 @@ struct GraphPointerBridge: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             guard enabled, permitsHit(convert(event.locationInWindow, from: nil)) else { stopTracking(); return }
             stopTracking()
-            origin = event.locationInWindow; didDrag = false
+            origin = event.locationInWindow; didDrag = false; dock?.beginDrag()
             escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard event.keyCode == 53, let self, self.origin != nil,
                       let window = self.window, event.window === window,
@@ -68,7 +74,7 @@ struct GraphPointerBridge: NSViewRepresentable {
             let delta = CGSize(width: event.locationInWindow.x - origin.x, height: origin.y - event.locationInWindow.y)
             guard didDrag || hypot(delta.width, delta.height) >= 4 else { return }
             didDrag = true
-            if movable { drag?(delta, false) }
+            if movable { drag?(delta, false); dock?.drag(delta, ended: false) }
         }
         override func mouseUp(with event: NSEvent) {
             guard let start = origin else { return }
@@ -79,11 +85,19 @@ struct GraphPointerBridge: NSViewRepresentable {
             if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor); self.escapeMonitor = nil }
             for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }; focusObservers = []
             guard enabled else { didDrag = false; cancel?(); return }
-            if didDrag { if movable { drag?(CGSize(width: event.locationInWindow.x - start.x, height: start.y - event.locationInWindow.y), true) } }
-            else { click?(event.clickCount >= 2) }
+            if didDrag { if movable {
+                let delta = CGSize(width: event.locationInWindow.x - start.x, height: start.y - event.locationInWindow.y)
+                drag?(delta, true); dock?.drag(delta, ended: true)
+            } }
+            else {
+                dock?.cancelDrag()
+                let local = convert(event.locationInWindow, from: nil)
+                if clickAt?(local) != true { click?(event.clickCount >= 2) }
+            }
             didDrag = false
         }
         private func stopTracking() {
+            if origin != nil { dock?.cancelDrag() }
             origin = nil; didDrag = false
             if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor); self.escapeMonitor = nil }
             for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }; focusObservers = []
@@ -102,7 +116,7 @@ struct GraphPointerBridge: NSViewRepresentable {
         }
         override func cancelOperation(_ sender: Any?) { stopTracking(); cancel?() }
         override func viewDidMoveToWindow() { if window == nil { stopTracking() } }
-        func invalidate() { stopTracking(); click = nil; drag = nil; cancel = nil; canvasInputID = nil }
+        func invalidate() { stopTracking(); clickAt = nil; click = nil; drag = nil; cancel = nil; canvasInputID = nil }
         deinit {
             if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
             for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }

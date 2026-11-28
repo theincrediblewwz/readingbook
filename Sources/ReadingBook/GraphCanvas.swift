@@ -15,14 +15,22 @@ struct GraphItem: Identifiable, Equatable {
 }
 struct GraphLine: Identifiable, Equatable { var id: String; var from: String; var to: String; var label: String }
 
+struct GraphRelationFocus: Equatable {
+    let id: UUID
+    let partID: String
+    let edgeID: String
+}
+
 /// Camera movement reuses data indices and edge lanes. These caches are only
 /// presentation data and never publish a model change during a render.
 private final class GraphRenderCache {
+    private struct Lane { var offset: CGFloat = 0; var port: CGFloat = 0 }
     private var items: [GraphItem] = []
     private var lines: [GraphLine] = []
+    private var readingLayout = false
     var byID: [String: GraphItem] = [:]
     var identities = GraphIdentityIndex(nodes: [])
-    var lanes: [String: CGFloat] = [:]
+    private var lanes: [String: Lane] = [:]
     var incident: [String: [GraphLine]] = [:]
     var renderedEdges: [RenderedGraphLine] = []
     var motionPhase: Double?
@@ -47,9 +55,10 @@ private final class GraphRenderCache {
         }
     }
     deinit { memorySave?.cancel() }
-    func update(items: [GraphItem], lines: [GraphLine], nodeSize: CGSize) {
+    func update(items: [GraphItem], lines: [GraphLine], nodeSize: CGSize, readingLayout: Bool) {
         let itemsChanged = self.items != items, linesChanged = self.lines != lines
-        let geometryChanged = itemsChanged || linesChanged
+        let geometryChanged = itemsChanged || linesChanged || self.readingLayout != readingLayout
+        self.readingLayout = readingLayout
         if itemsChanged {
             self.items = items
             byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -60,8 +69,9 @@ private final class GraphRenderCache {
             for line in lines { incident[line.from, default: []].append(line); if line.to != line.from { incident[line.to, default: []].append(line) } }
             for group in Dictionary(grouping: lines, by: { [$0.from, $0.to].sorted().joined(separator: "|") }).values {
                 for (offset, line) in group.sorted(by: { $0.id < $1.id }).enumerated() {
-                    let lane = (CGFloat(offset) - CGFloat(group.count - 1) / 2) * 32
-                    lanes[line.id] = line.from < line.to ? lane : -lane
+                    let half = CGFloat(group.count - 1) / 2
+                    let lane = (CGFloat(offset) - half) * (line.from < line.to ? 1 : -1)
+                    lanes[line.id] = Lane(offset: lane * 32, port: lane / max(1, half))
                 }
             }
         }
@@ -71,12 +81,30 @@ private final class GraphRenderCache {
                 guard let from = byID[line.from], let to = byID[line.to] else { return nil }
                 let aRect = CGRect(x: from.x, y: from.y, width: nodeSize.width, height: nodeSize.height)
                 let bRect = CGRect(x: to.x, y: to.y, width: nodeSize.width, height: nodeSize.height)
-                let a = graphAnchor(aRect, towards: CGPoint(x: bRect.midX, y: bRect.midY))
-                let b = graphAnchor(bRect, towards: CGPoint(x: aRect.midX, y: aRect.midY))
-                return RenderedGraphLine(line: line, curve: GraphCurve(start: a.point, end: b.point,
-                    startNormal: a.normal, endNormal: b.normal, lane: lanes[line.id] ?? 0))
+                return RenderedGraphLine(line: line, curve: curve(for: line, from: aRect, to: bRect))
             }
         }
+    }
+    func curve(for line: GraphLine, from: CGRect, to: CGRect) -> GraphCurve {
+        let dx = to.midX - from.midX, dy = to.midY - from.midY
+        let lane = lanes[line.id] ?? Lane()
+        let horizontal = readingLayout && abs(dx) > (from.width + to.width) / 2 + 60
+        var a = graphAnchor(from, towards: CGPoint(x: to.midX, y: to.midY), horizontal: horizontal)
+        var b = graphAnchor(to, towards: CGPoint(x: from.midX, y: from.midY), horizontal: horizontal)
+        if readingLayout {
+            if line.from == line.to {
+                a = GraphAnchor(point: CGPoint(x: from.maxX, y: from.midY - 18), normal: CGVector(dx: 1, dy: 0))
+                b = GraphAnchor(point: CGPoint(x: to.maxX, y: to.midY + 18), normal: CGVector(dx: 1, dy: 0))
+            } else if abs(dx) < 10, abs(dy) > from.height + 65 {
+                // A long same-column connection goes around the cards in between.
+                a = graphAnchor(from, towards: CGPoint(x: from.maxX + 1, y: from.midY), horizontal: true)
+                b = graphAnchor(to, towards: CGPoint(x: to.maxX + 1, y: to.midY), horizontal: true)
+            }
+            a.separatePort(lane.port, dx: dx, dy: dy, in: from)
+            b.separatePort(lane.port, dx: dx, dy: dy, in: to)
+        }
+        return GraphCurve(start: a.point, end: b.point, startNormal: a.normal, endNormal: b.normal,
+                          lane: readingLayout ? lane.port * 12 : lane.offset, arrowLength: readingLayout ? 12 : 8)
     }
 }
 
@@ -111,6 +139,12 @@ struct GraphSurface: View {
     var scopeTitle: String? = nil
     var toggleScope: (() -> Void)? = nil
     var ambientMotion = false
+    /// The first related group in an automatically arranged reading graph.
+    var readingGraphFocus: [String]? = nil
+    var selectedLineID: String? = nil
+    var inspectLine: ((String?) -> Void)? = nil
+    var relationFocus: GraphRelationFocus? = nil
+    var didFocusRelation: ((GraphRelationFocus) -> Void)? = nil
     var openPhysicalNode: ((String) -> Void)? = nil
     @Environment(\.readingReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -172,8 +206,15 @@ struct GraphSurface: View {
         var status: CGRect?
         var mergesStatus = false
     }
-    private let nodeSize = CGSize(width: 232, height: 100)
+    static let nodeSize = CGSize(width: 232, height: 100)
+    private var nodeSize: CGSize { Self.nodeSize }
+    private var cameraMemoryID: String {
+        let id = title ?? store.route
+        // Previous reading-graph coordinates were on a spiral.
+        return readingGraphFocus == nil ? id : id + ".related-layout"
+    }
     private var acceptsCanvasInput: Bool { isEnabled && !workspaceCanvasBlocked }
+    private var edgeCaptionWidth: CGFloat { inspectLine == nil ? 180 : 116 }
     private var canNavigate: Bool {
         acceptsCanvasInput && nodeDragState == nil && !draggingConnection && !savingPosition && !savingConnection && !savingLine && editingLineID == nil
     }
@@ -205,14 +246,13 @@ struct GraphSurface: View {
             let line = cached.line
             if phase == nil, incidentIDs?.contains(line.id) != true { return cached }
             guard let from = renderCache.byID[line.from], let to = renderCache.byID[line.to] else { return nil }
-            let a = anchor(rect(from, phase: phase), towards: point(to, phase: phase)), b = anchor(rect(to, phase: phase), towards: point(from, phase: phase))
-            return RenderedGraphLine(line: line, curve: GraphCurve(start: a.point, end: b.point, startNormal: a.normal, endNormal: b.normal, lane: renderCache.lanes[line.id] ?? 0))
+            return RenderedGraphLine(line: line, curve: renderCache.curve(for: line, from: rect(from, phase: phase), to: rect(to, phase: phase)))
         }
         if nodeDragState == nil, let phase { renderCache.motionPhase = phase; renderCache.motionEdges = rendered }
         return rendered
     }
     var body: some View {
-        let _ = renderCache.update(items: items, lines: lines, nodeSize: nodeSize)
+        let _ = renderCache.update(items: items, lines: lines, nodeSize: nodeSize, readingLayout: readingGraphFocus != nil)
         let _ = renderCache.updatePreviewOwner(book: store.componentDataBook, revision: store.currentBookRevision,
                                                repository: store.repository.publicationOwner, scope: store.componentDataScopeID)
         GeometryReader { geometry in
@@ -230,40 +270,39 @@ struct GraphSurface: View {
             ZStack(alignment: .topLeading) {
                 Palette.canvas
                 grid(in: geometry.size)
-                GraphPointerBridge(enabled: canNavigate, movable: true, resetID: gestureEpoch, exclusion: interactionExclusion,
-                                   additionalExclusions: workspaceExclusions + localChrome, canvasID: canvasInputID,
-                                   click: { _ in backgroundTapped() }, drag: { updatePan(delta: $0, ended: $1) },
-                                   cancel: { cancelPan() })
-                    .contextMenu { if let createDocument { Button("新建笔记") { createDocument() } } }
                 GraphViewportInput(enabled: canNavigate, canvasID: canvasInputID,
                                    exclusions: workspaceExclusions + [interactionExclusion].compactMap { $0 } + localChrome,
                                    prefersPageScroll: workspacePageScroll,
                                    scroll: { panViewport(by: $0) }, zoom: { zoomViewport(by: $0, at: $1) })
                 GraphAmbientLayer(active: ambientMotion && !reduceMotion && scenePhase == .active && canNavigate
-                                  && !canvasHovered && selectedID == nil && focus == nil && items.count <= 80) { phase in
+                                  && !canvasHovered && selectedID == nil && selectedLineID == nil && focus == nil && items.count <= 80) { phase in
                 let motion = ambientMotion && !reduceMotion && items.count <= 80 ? phase : nil
                 let viewport = worldViewport(in: geometry.size).insetBy(dx: -12 / camera.scale, dy: -12 / camera.scale)
                 let edges = renderedLines(phase: motion)
                 let rendered = edges.filter { $0.curve.bounds.intersects(viewport) }
-                let labels = edges.filter { labelVisible($0, in: geometry.size) }
+                let labels = visibleLabels(edges, nodes: visibleNodes, in: geometry.size, phase: motion)
 
                 ZStack(alignment: .topLeading) {
+                canvasPointer(in: geometry.size, exclusions: workspaceExclusions + localChrome, edges: rendered)
                 Canvas { context, _ in
                     context.translateBy(x: geometry.size.width / 2 - camera.center.x * camera.scale,
                                         y: geometry.size.height / 2 - camera.center.y * camera.scale)
                     context.scaleBy(x: camera.scale, y: camera.scale)
                     for edge in rendered {
-                        context.stroke(edge.curve.path, with: .color(Palette.accent.opacity(0.55)), lineWidth: 1.5)
-                        context.fill(edge.curve.arrow, with: .color(Palette.accent.opacity(0.65)))
+                        let selected = edge.id == selectedLineID
+                        let reading = readingGraphFocus != nil
+                        context.stroke(edge.curve.path, with: .color(Palette.accent.opacity(selected ? 1 : reading ? 0.72 : 0.55)),
+                                       lineWidth: selected ? max(2.2, 2.8 / camera.scale) : reading ? 1.85 : 1.5)
+                        context.fill(edge.curve.arrow, with: .color(Palette.accent.opacity(selected ? 1 : reading ? 0.86 : 0.65)))
                     }
                     if let curve = previewCurve {
                         context.stroke(curve.path, with: .color(Palette.copper), style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
                         context.fill(curve.arrow, with: .color(Palette.copper))
                     }
                 }.allowsHitTesting(false).accessibilityHidden(true)
-                ForEach(labels) { edge in
-                    edgeLabel(edge).scaleEffect(camera.scale)
-                        .position(camera.screen(CGPoint(x: edge.curve.middle.x, y: edge.curve.middle.y - 11), in: geometry.size))
+                ForEach(labels) { label in
+                    edgeLabel(label.edge).scaleEffect(camera.scale)
+                        .position(label.center)
                 }
                 ForEach(visibleNodes) { item in
                     ReusedNode(key: nodeReuseKey(item)) { nodeShell(item) }.equatable().scaleEffect(camera.scale)
@@ -272,7 +311,7 @@ struct GraphSurface: View {
                 }
                 }
             }
-            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading).clipped()
             .transaction { $0.animation = nil }
             .overlay(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
@@ -328,7 +367,8 @@ struct GraphSurface: View {
                     restoreCameraMemory()
                     // Widely separated saved nodes remain untouched. Show a
                     // readable starting area; “show all” remains explicit.
-                    if store.workspaceMemory.graphs[title ?? store.route] == nil, camera.scale < 0.72, let first = items.first(where: { $0.targetID == selectedID }) ?? items.first {
+                    if readingGraphFocus == nil, store.workspaceMemory.graphs[cameraMemoryID] == nil, camera.scale < 0.72,
+                       let first = items.first(where: { $0.targetID == selectedID }) ?? items.first {
                         camera.scale = 0.9
                         camera.focus(point(first), in: viewportSize, obscuredLeadingWidth: obscuredLeadingWidth, obscuredTrailingWidth: obscuredTrailingWidth)
                     }
@@ -339,6 +379,21 @@ struct GraphSurface: View {
                 cancelTransientInteractions(); viewportSize = size
                 // Center remains a world point when the window resizes. Never
                 // refit automatically and move a user's carefully arranged view.
+            }
+            .task(id: relationFocus?.id) {
+                guard let relationFocus else { return }
+                await Task.yield()
+                guard !Task.isCancelled, store.workspaceAICommand?.id == relationFocus.id, selectedLineID == relationFocus.edgeID,
+                      let line = renderedLines().first(where: { $0.id == relationFocus.edgeID }),
+                      let first = renderCache.byID[line.line.from], let last = renderCache.byID[line.line.to] else { return }
+                let bounds = rect(first).union(rect(last)).union(line.curve.bounds)
+                let frame = readingFrameRegion(in: geometry.size)
+                guard geometry.size.width > 0, geometry.size.height > 0 else { return }
+                let topLeft = camera.world(frame.origin, in: geometry.size)
+                let bottomRight = camera.world(CGPoint(x: frame.maxX, y: frame.maxY), in: geometry.size)
+                let visible = CGRect(x: topLeft.x, y: topLeft.y, width: bottomRight.x - topLeft.x, height: bottomRight.y - topLeft.y)
+                if !visible.contains(bounds) { camera.fit(bounds, in: geometry.size, within: frame) }
+                didFocusRelation?(relationFocus)
             }
         }
         .onExitCommand {
@@ -351,7 +406,7 @@ struct GraphSurface: View {
             guard cameraInitialized, let memoryScope else { return }
             // Keep high-frequency camera changes local to this surface; the
             // whole AppStore need not republish on every wheel/pinch frame.
-            renderCache.queueCameraMemory(store: store, scope: memoryScope, id: title ?? store.route, camera: camera)
+            renderCache.queueCameraMemory(store: store, scope: memoryScope, id: cameraMemoryID, camera: camera)
         }
         .onChange(of: store.workspaceMemoryRevision) { _, _ in cancelTransientInteractions(); restoreCameraMemory() }
         .onChange(of: workspaceCanvasBlocked) { _, blocked in if blocked { cancelTransientInteractions() } }
@@ -406,23 +461,78 @@ struct GraphSurface: View {
             if !rendererIdentity.isEmpty, store.renderedWorkspaceVisibility?.rendererID == rendererIdentity { store.renderedWorkspaceVisibility = nil; store.renderedSelectedNodeIDs = [] }
         }
     }
+    private func canvasPointer(in size: CGSize, exclusions: [CGRect], edges: [RenderedGraphLine]) -> some View {
+        GraphPointerBridge(enabled: canNavigate, movable: true, resetID: gestureEpoch, exclusion: interactionExclusion,
+            additionalExclusions: exclusions, canvasID: canvasInputID,
+            clickAt: inspectLine.map { inspect in { location in
+                guard CGRect(origin: .zero, size: size).contains(location),
+                      interactionExclusion?.contains(location) != true, !exclusions.contains(where: { $0.contains(location) }),
+                      let edge = edge(at: location, in: size, among: edges) else { return false }
+                inspect(edge.id)
+                return true
+            } }, click: { _ in backgroundTapped() }, drag: { updatePan(delta: $0, ended: $1) }, cancel: { cancelPan() })
+            .contextMenu { if let createDocument { Button("新建笔记") { createDocument() } } }
+    }
+    private func edge(at location: CGPoint, in size: CGSize, among edges: [RenderedGraphLine]) -> RenderedGraphLine? {
+        let point = camera.world(location, in: size), radius = 8 / camera.scale
+        var nearest: RenderedGraphLine?
+        var distance = radius * radius
+        for edge in edges where edge.curve.bounds.insetBy(dx: -radius, dy: -radius).contains(point) {
+            let squared = edge.curve.distanceSquared(to: point)
+            if squared < distance { nearest = edge; distance = squared }
+        }
+        return nearest
+    }
     private func restoreCameraMemory() {
         renderCache.cancelMemorySave()
         memoryScope = store.workspaceMemoryKey
         let savedDock = store.workspaceMemory.panels["dock.graph.tools." + (title ?? store.route)]?.dock.flatMap(FloatingPanelDock.init(rawValue:))
         controlsDock = [.bottomLeading, .bottomCenter, .bottomTrailing].contains(savedDock ?? .bottomCenter) ? (savedDock ?? .bottomCenter) : .bottomCenter
-        if let saved = store.workspaceMemory.graphs[title ?? store.route], saved.isValid {
+        if let saved = store.workspaceMemory.graphs[cameraMemoryID], saved.isValid {
             camera = GraphCamera(center: CGPoint(x: saved.center.x, y: saved.center.y), scale: saved.scale)
+        } else if let group = readingGraphFocus {
+            frameReadingGraph(group)
         } else {
             let bounds = items.map { rect($0) }.reduce(CGRect.null) { $0.union($1) }
             camera.fit(bounds.isNull ? CGRect(origin: .zero, size: nodeSize) : bounds, in: viewportSize, obscuredLeadingWidth: obscuredLeadingWidth, obscuredTrailingWidth: obscuredTrailingWidth)
+        }
+    }
+    private func readingFrame(for nodes: [GraphItem]) -> GraphCamera {
+        let bounds = nodes.reduce(CGRect.null) { $0.union(rect($1)) }
+        var frame = GraphCamera()
+        frame.fit(bounds, in: viewportSize, within: readingFrameRegion(in: viewportSize))
+        return frame
+    }
+    private func readingFrameRegion(in size: CGSize) -> CGRect {
+        let usable = GraphCamera.usableRect(in: size, obscuredLeadingWidth: obscuredLeadingWidth, obscuredTrailingWidth: obscuredTrailingWidth)
+        return CGRect(x: usable.minX + 16, y: 12, width: max(1, usable.width - 32), height: max(1, usable.height - 84))
+    }
+    private func frameReadingGraph(_ group: [String]) {
+        let readableScale: CGFloat = 0.64
+        camera = readingFrame(for: items)
+        guard camera.scale < readableScale,
+              let primary = items.first(where: { $0.targetID == selectedID })
+                ?? group.first.flatMap({ renderCache.byID[$0] }) else { return }
+        let adjacent = (renderCache.incident[primary.id] ?? []).compactMap { edge in
+            let id = edge.from == primary.id ? edge.to : edge.from
+            return id == primary.id ? nil : renderCache.byID[id]
+        }
+        let cluster = selectedID == nil ? group.compactMap { renderCache.byID[$0] } : [primary] + adjacent
+        let overview = readingFrame(for: cluster)
+        if overview.scale >= readableScale || cluster.count <= 2 {
+            camera = overview
+        } else {
+            let neighbor = adjacent.min {
+                hypot($0.x - primary.x, $0.y - primary.y) < hypot($1.x - primary.x, $1.y - primary.y)
+            }
+            camera = readingFrame(for: [primary] + (neighbor.map { [$0] } ?? []))
         }
     }
     private func saveCameraMemory() {
         renderCache.cancelMemorySave()
         guard cameraInitialized, let memoryScope else { return }
         let saved = WorkspaceGraphCamera(center: WorkspacePoint(x: camera.center.x, y: camera.center.y), scale: camera.scale)
-        store.updateWorkspaceMemory({ $0.graphs[title ?? store.route] = saved }, expectedKey: memoryScope)
+        store.updateWorkspaceMemory({ $0.graphs[cameraMemoryID] = saved }, expectedKey: memoryScope)
     }
     private func visibleItems(in size: CGSize) -> [GraphItem] {
         let viewport = CGRect(origin: .zero, size: size).insetBy(dx: -max(240, nodeSize.width / 2 * camera.scale + 24), dy: -max(100, nodeSize.height / 2 * camera.scale + 24))
@@ -469,6 +579,66 @@ struct GraphSurface: View {
         let viewport = CGRect(origin: .zero, size: size).insetBy(dx: -max(180, 90 * camera.scale), dy: -max(60, 25 * camera.scale))
         return viewport.contains(camera.screen(edge.curve.middle, in: size))
     }
+    private struct EdgeLabelPosition: Identifiable {
+        let edge: RenderedGraphLine
+        let center: CGPoint
+        var id: String { edge.id }
+    }
+
+    private func visibleLabels(_ edges: [RenderedGraphLine], nodes: [GraphItem], in size: CGSize, phase: Double?) -> [EdgeLabelPosition] {
+        func center(_ edge: RenderedGraphLine, at t: CGFloat = 0.5) -> CGPoint {
+            let point = edge.curve.point(at: t)
+            return camera.screen(CGPoint(x: point.x, y: point.y - 11), in: size)
+        }
+        guard readingGraphFocus != nil else {
+            return edges.filter { labelVisible($0, in: size) }.map { .init(edge: $0, center: center($0)) }
+        }
+        let focused = selectedPhysicalID
+        guard camera.scale >= 0.32 || focused != nil || editingLineID != nil || selectedLineID != nil else { return [] }
+        let candidates = edges.filter { edge in
+            editingLineID == edge.id || selectedLineID == edge.id ||
+                labelVisible(edge, in: size) && (camera.scale >= 0.32 || focused != nil) &&
+                (focused == nil || edge.line.from == focused || edge.line.to == focused)
+        }.sorted { lhs, rhs in
+            let active = editingLineID ?? selectedLineID
+            if (lhs.id == active) != (rhs.id == active) { return lhs.id == active }
+            return lhs.id < rhs.id
+        }
+        let nodeRects = nodes.map { item -> CGRect in
+            let centre = camera.screen(point(item, phase: phase), in: size)
+            return CGRect(x: centre.x - nodeSize.width * camera.scale / 2, y: centre.y - nodeSize.height * camera.scale / 2,
+                          width: nodeSize.width * camera.scale, height: nodeSize.height * camera.scale)
+                .insetBy(dx: -3 * camera.scale, dy: -3 * camera.scale)
+        }
+        let viewport = CGRect(origin: .zero, size: size)
+        var occupied = nodeRects, result: [EdgeLabelPosition] = []
+        for edge in candidates.prefix(128) {
+            let width = (min(edgeCaptionWidth, max(22, CGFloat(edge.line.label.count) * 11)) + 14) * camera.scale
+            let height = 25 * camera.scale
+            // A selected arrow can share both endpoints with its neighbor.
+            // Find room along that same curve before laying out other captions.
+            let trials: [CGFloat] = edge.id == selectedLineID ? [0.5, 0.4, 0.6, 0.3, 0.7] : [0.5]
+            for position in trials {
+                let point = center(edge, at: position)
+                let rect = CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height)
+                    .insetBy(dx: -2 * camera.scale, dy: -2 * camera.scale)
+                if edge.id != editingLineID, (!viewport.contains(rect) || occupied.contains(where: { $0.intersects(rect) })) { continue }
+                occupied.append(rect); result.append(.init(edge: edge, center: point))
+                break
+            }
+            if edge.id == selectedLineID, result.last?.id != edge.id,
+               viewport.width > width + 20, viewport.height > height + 16,
+               edge.curve.bounds.intersects(worldViewport(in: size)) {
+                // Dense intersections can cover every position on the curve.
+                // Keep its label visible in the graph's top margin.
+                let point = CGPoint(x: viewport.midX, y: 10 + height / 2)
+                occupied.append(CGRect(x: point.x - width / 2, y: 8, width: width, height: height + 4))
+                result.append(.init(edge: edge, center: point))
+            }
+            if result.count >= (focused == nil ? 6 : 12) { break }
+        }
+        return result
+    }
     private func grid(in size: CGSize) -> some View {
         // One small cached image repeats only across the viewport. Its phase
         // follows the camera, with adaptive spacing at distant zoom levels.
@@ -478,7 +648,8 @@ struct GraphSurface: View {
         let x = origin.x.truncatingRemainder(dividingBy: period), y = origin.y.truncatingRemainder(dividingBy: period)
         return Rectangle().fill(ImagePaint(image: Image(nsImage: GraphGridTile.image), scale: period / 24))
             .frame(width: size.width + period * 4, height: size.height + period * 4)
-            .offset(x: x - period * 2, y: y - period * 2).opacity(0.18)
+            .offset(x: x - period * 2, y: y - period * 2)
+            .frame(width: size.width, height: size.height, alignment: .topLeading).clipped().opacity(0.18)
             .allowsHitTesting(false).accessibilityHidden(true)
     }
     private func cameraControls(mode: ControlsMode, mergingStatus: Bool = false) -> some View {
@@ -632,8 +803,11 @@ struct GraphSurface: View {
     }
     private func fitAll() {
         guard canNavigate, viewportSize.width > 0 else { return }
-        let bounds = items.map { rect($0) }.reduce(CGRect.null) { $0.union($1) }
-        camera.fit(bounds.isNull ? CGRect(origin: .zero, size: nodeSize) : bounds, in: viewportSize, obscuredLeadingWidth: obscuredLeadingWidth, obscuredTrailingWidth: obscuredTrailingWidth)
+        if readingGraphFocus != nil { camera = readingFrame(for: items) }
+        else {
+            let bounds = items.map { rect($0) }.reduce(CGRect.null) { $0.union($1) }
+            camera.fit(bounds.isNull ? CGRect(origin: .zero, size: nodeSize) : bounds, in: viewportSize, obscuredLeadingWidth: obscuredLeadingWidth, obscuredTrailingWidth: obscuredTrailingWidth)
+        }
         connectionPoint = nil; connectionTargetID = nil
     }
     private func centerSelection() {
@@ -898,6 +1072,7 @@ struct GraphSurface: View {
     }
     private func backgroundTapped() {
         guard acceptsCanvasInput, !savingConnection, !savingLine else { return }
+        if selectedLineID != nil, let inspectLine { inspectLine(nil); return }
         cancelConnection(); message = ""
         if editingLineID == nil { setPhysicalSelection(nil); focus = nil; deselect?() }
     }
@@ -943,14 +1118,22 @@ struct GraphSurface: View {
             TextField("关系名称", text: $lineDraft).textFieldStyle(.roundedBorder).font(.system(size: 12))
                 .frame(width: 150).focused($focus, equals: .line(edge.id)).onSubmit { saveRename(edge.line) }.disabled(savingLine)
                 .accessibilityLabel("关系名称，回车保存，Esc取消")
+        } else if let inspectLine {
+            Button { inspectLine(edge.id) } label: { lineCaption(edge.line, selected: edge.id == selectedLineID) }
+                .buttonStyle(.plain).disabled(!acceptsCanvasInput).help(edge.line.label)
+                .accessibilityLabel("查看关系出处，" + edge.line.label).accessibilityIdentifier("graph-relationship-" + edge.id)
         } else {
             ReusedLineLabel(key: lineReuseKey(edge.line)) { edgeLabelContent(edge.line) }.equatable()
         }
     }
+    private func lineCaption(_ line: GraphLine, selected: Bool = false) -> some View {
+        Text(line.label).font(.system(size: 11, weight: selected ? .semibold : .regular))
+            .foregroundStyle(selected ? Palette.accent : Color.secondary).lineLimit(1)
+            .frame(maxWidth: readingGraphFocus != nil ? edgeCaptionWidth : nil)
+            .padding(.horizontal, 7).padding(.vertical, 4).background(Palette.canvas.opacity(0.96), in: Capsule()).contentShape(Capsule())
+    }
     private func edgeLabelContent(_ line: GraphLine) -> some View {
-        Text(line.label).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-            .padding(.horizontal, 7).padding(.vertical, 4).background(Palette.canvas.opacity(0.96), in: Capsule())
-            .contentShape(Capsule()).overlay {
+        lineCaption(line).overlay {
                 if renameLine != nil || removeLine != nil {
                     GraphPointerBridge(enabled: acceptsCanvasInput && !savingPosition && !savingConnection && !savingLine,
                                        movable: false, resetID: gestureEpoch, canvasID: canvasInputID,
@@ -1030,10 +1213,17 @@ private enum GraphGridTile {
     }
 }
 
-private struct GraphAnchor { let point: CGPoint; let normal: CGVector }
-private func graphAnchor(_ rect: CGRect, towards point: CGPoint) -> GraphAnchor {
+private struct GraphAnchor {
+    var point: CGPoint
+    let normal: CGVector
+    mutating func separatePort(_ lane: CGFloat, dx: CGFloat, dy: CGFloat, in rect: CGRect) {
+        if normal.dx != 0 { point.y += (dx < 0 ? -lane : lane) * rect.height * 0.34 }
+        else { point.x += (dy < 0 ? lane : -lane) * rect.width * 0.28 }
+    }
+}
+private func graphAnchor(_ rect: CGRect, towards point: CGPoint, horizontal: Bool = false) -> GraphAnchor {
     let dx = point.x - rect.midX, dy = point.y - rect.midY
-    if abs(dx) / rect.width >= abs(dy) / rect.height {
+    if horizontal || abs(dx) / rect.width >= abs(dy) / rect.height {
         return GraphAnchor(point: CGPoint(x: dx >= 0 ? rect.maxX : rect.minX, y: rect.midY), normal: CGVector(dx: dx >= 0 ? 1 : -1, dy: 0))
     }
     return GraphAnchor(point: CGPoint(x: rect.midX, y: dy >= 0 ? rect.maxY : rect.minY), normal: CGVector(dx: 0, dy: dy >= 0 ? 1 : -1))
@@ -1049,7 +1239,7 @@ private struct GraphCurve {
     /// A cubic stays in its control-point hull. This conservative rectangle
     /// retains crossing curves even when both endpoint cards are offscreen.
     let bounds: CGRect
-    init(start: CGPoint, end: CGPoint, startNormal: CGVector, endNormal: CGVector, lane: CGFloat = 0) {
+    init(start: CGPoint, end: CGPoint, startNormal: CGVector, endNormal: CGVector, lane: CGFloat = 0, arrowLength: CGFloat = 8) {
         self.start = start; self.end = end
         let dx = end.x - start.x, dy = end.y - start.y
         let length = max(1, hypot(dx, dy)), distance = min(180, max(40, length * 0.4))
@@ -1061,10 +1251,36 @@ private struct GraphCurve {
         let ex = end.x - second.x, ey = end.y - second.y, tail = max(1, hypot(ex, ey))
         let ux = ex / tail, uy = ey / tail
         var arrow = Path(); arrow.move(to: end)
-        arrow.addLine(to: CGPoint(x: end.x - ux * 8 - uy * 3.5, y: end.y - uy * 8 + ux * 3.5))
-        arrow.addLine(to: CGPoint(x: end.x - ux * 8 + uy * 3.5, y: end.y - uy * 8 - ux * 3.5)); arrow.closeSubpath(); self.arrow = arrow
+        let halfWidth = arrowLength * (3.5 / 8)
+        arrow.addLine(to: CGPoint(x: end.x - ux * arrowLength - uy * halfWidth, y: end.y - uy * arrowLength + ux * halfWidth))
+        arrow.addLine(to: CGPoint(x: end.x - ux * arrowLength + uy * halfWidth, y: end.y - uy * arrowLength - ux * halfWidth)); arrow.closeSubpath(); self.arrow = arrow
         let xs = [start.x, first.x, second.x, end.x], ys = [start.y, first.y, second.y, end.y]
         bounds = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!).insetBy(dx: -10, dy: -10)
     }
-    var middle: CGPoint { CGPoint(x: (start.x + first.x * 3 + second.x * 3 + end.x) / 8, y: (start.y + first.y * 3 + second.y * 3 + end.y) / 8) }
+    var middle: CGPoint { point(at: 0.5) }
+    func point(at t: CGFloat) -> CGPoint {
+        let s = 1 - t, a = s * s * s, b = 3 * s * s * t, c = 3 * s * t * t, d = t * t * t
+        return CGPoint(x: start.x * a + first.x * b + second.x * c + end.x * d,
+                       y: start.y * a + first.y * b + second.y * c + end.y * d)
+    }
+    func distanceSquared(to point: CGPoint) -> CGFloat {
+        // Only called for curves near a click. Approximate each cubic by short
+        // segments and choose the closest stroke when parallel lanes overlap.
+        var previous = start
+        var best = CGFloat.infinity
+        for step in 1...24 {
+            let t = CGFloat(step) / 24, u = 1 - t
+            let a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t
+            let next = CGPoint(x: start.x * a + first.x * b + second.x * c + end.x * d,
+                               y: start.y * a + first.y * b + second.y * c + end.y * d)
+            let dx = next.x - previous.x, dy = next.y - previous.y
+            let widthSquared = dx * dx + dy * dy
+            let projection = widthSquared > 0
+                ? max(0, min(1, ((point.x - previous.x) * dx + (point.y - previous.y) * dy) / widthSquared)) : 0
+            let x = point.x - previous.x - projection * dx, y = point.y - previous.y - projection * dy
+            best = min(best, x * x + y * y)
+            previous = next
+        }
+        return best
+    }
 }

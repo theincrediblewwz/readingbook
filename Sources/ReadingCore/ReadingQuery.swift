@@ -27,13 +27,21 @@ public struct ReadingQuerySnapshot: Sendable {
     public let sourceHash: String
     public let scopeFingerprint: String
     public let displayTitle: String
+    let sourceIsPDF: Bool
     /// Physical layout identities explicitly shared by the host, never inferred from visibility.
     public let authorizedNodeIDs: [String]
     public var unitIDs: [String] { sources.map(\.unitID) }
     public var documentIDs: [String] { documents.map(\.id) }
+    /// A restored display range can have the same permissions as the query
+    /// that opened it, without carrying that conversation's identity.
+    public func sharesReadingScope(with other: Self) -> Bool {
+        scope == other.scope && bookID == other.bookID && sourceHash == other.sourceHash && sources == other.sources
+            && documents == other.documents && authorizedNodeIDs == other.authorizedNodeIDs
+    }
     let sources: [QuerySourceSlice]
     let documents: [DocumentRecord]
     private let sourceByID: [String: QuerySourceSlice]
+    func sourceSlice(id: String) -> QuerySourceSlice? { sourceByID[id] }
     public func admits(_ evidence: Evidence) -> Bool {
         guard !evidence.quote.isEmpty, let source = sourceByID[evidence.unitID],
               let range = source.text.range(of: evidence.quote, options: .literal) else { return false }
@@ -43,46 +51,89 @@ public struct ReadingQuerySnapshot: Sendable {
     /// Exact, disposable reader projection. A unit shared by two chapters
     /// does not grant its other text merely because its ID is in the scope.
     public func sourceRanges(in project: BookProject, unitIDs: Set<String>? = nil) throws -> [ReadingSourceRange] {
+        try validatedSources(in: project, unitIDs: unitIDs).ranges
+    }
+
+    struct ValidatedSources {
+        fileprivate struct Match {
+            let unit: SourceUnit
+            let slice: QuerySourceSlice
+            let range: ReadingSourceRange?
+        }
+
+        fileprivate let matches: [Match]
+        var ranges: [ReadingSourceRange] { matches.compactMap(\.range) }
+        var scopedUnits: [SourceUnit] {
+            matches.map { match in
+                var unit = match.unit
+                unit.text = match.slice.text
+                unit.chapter = match.slice.chapter
+                return unit
+            }
+        }
+        var completeUnitIDs: Set<String> {
+            Set(matches.compactMap { match in
+                guard let range = match.range, range.startUTF16 == 0, range.endUTF16 == match.unit.text.utf16.count else { return nil }
+                return match.unit.id
+            })
+        }
+        private var units: [String: SourceUnit] {
+            Dictionary(matches.map { ($0.unit.id, $0.unit) }, uniquingKeysWith: { first, _ in first })
+        }
+        func anchorAdmitter(bookID: String, sourceHash: String) -> (SourceAnchor) -> Bool {
+            ReadingQuerySnapshot.makeAnchorAdmitter(bookID: bookID, sourceHash: sourceHash, units: units, ranges: ranges)
+        }
+        func savedEvidenceAdmitter() -> (Evidence) -> Bool {
+            ReadingQuerySnapshot.makeSavedEvidenceAdmitter(units: units, ranges: ranges)
+        }
+    }
+
+    /// Keep the verified unit, range and bytes together for one projection.
+    /// Each new publication still checks its current copy of the original.
+    func validatedSources(in project: BookProject, unitIDs: Set<String>? = nil) throws -> ValidatedSources {
         guard project.id == bookID, project.sourceHash == sourceHash else { throw ReadingError.invalid("提问范围属于其他原书。") }
         guard unitIDs?.allSatisfy({ sourceByID[$0] != nil }) ?? true else { throw ReadingError.invalid("原文不属于已冻结的提问范围。") }
-        let units = Dictionary(grouping: project.units, by: \.id)
-        return try sources.filter { unitIDs?.contains($0.unitID) ?? true }.compactMap { source in
+        let selected = sources.filter { unitIDs?.contains($0.unitID) ?? true }
+        if selected.isEmpty { return ValidatedSources(matches: []) }
+        let selectedIDs = Set(selected.map(\.unitID))
+        var units: [String: SourceUnit] = [:], repeated = Set<String>()
+        for unit in project.units where selectedIDs.contains(unit.id) {
+            if units.updateValue(unit, forKey: unit.id) != nil { repeated.insert(unit.id) }
+        }
+        let matches = try selected.map { source -> ValidatedSources.Match in
             try Task.checkCancellation()
-            guard let matches = units[source.unitID], matches.count == 1, let unit = matches.first else { throw ReadingError.invalid("提问原文单元不存在或身份重复。") }
-            if unit.text.isEmpty, source.text.isEmpty { return nil }
-            let range = source.sourceRange ?? ReadingSourceRange(unitID: unit.id, startUTF16: 0, endUTF16: (unit.text as NSString).length)
-            guard try range.text(in: unit).utf8.elementsEqual(source.text.utf8),
+            guard !repeated.contains(source.unitID), let unit = units[source.unitID] else { throw ReadingError.invalid("提问原文单元不存在或身份重复。") }
+            if unit.text.isEmpty, source.text.isEmpty { return .init(unit: unit, slice: source, range: nil) }
+            let length = unit.text.utf16.count
+            let range = source.sourceRange ?? ReadingSourceRange(unitID: unit.id, startUTF16: 0, endUTF16: length)
+            let whole = range.unitID == unit.id && range.startUTF16 == 0 && range.endUTF16 == length && length > 0
+            let text = try whole ? unit.text : range.text(in: unit)
+            guard text.utf8.elementsEqual(source.text.utf8),
                   source.canonicalTextHash.map({ $0 == (try? BookImporter.sha256(Data(unit.text.utf8))) }) ?? true else {
                 throw ReadingError.invalid("提问原文已变化，请重新选择范围。")
             }
-            return range
+            return .init(unit: unit, slice: source, range: range)
         }
+        return ValidatedSources(matches: matches)
     }
     public func scopedSourceUnits(in project: BookProject) throws -> [SourceUnit] {
-        let ranges = try sourceRanges(in: project)
-        let units = Dictionary(project.units.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let byID = Dictionary(uniqueKeysWithValues: ranges.map { ($0.unitID, $0) })
-        return try sources.map { source in
-            guard var unit = units[source.unitID] else { throw ReadingError.invalid("提问原文不存在。") }
-            if let range = byID[source.unitID] { unit.text = try range.text(in: unit) }
-            else { guard source.text.isEmpty, unit.text.isEmpty else { throw ReadingError.invalid("提问原文范围不存在。") } }
-            unit.chapter = source.chapter
-            return unit
-        }
+        try validatedSources(in: project).scopedUnits
     }
     /// Reuse one canonical unit resolver for all anchors of a frozen scope.
     /// Equal quotations elsewhere in a shared unit are not the same position.
     public func anchorAdmitter(in project: BookProject) throws -> (SourceAnchor) -> Bool {
-        let ranges = Dictionary(grouping: try sourceRanges(in: project), by: \.unitID)
-        let units = Dictionary(project.units.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        try validatedSources(in: project).anchorAdmitter(bookID: bookID, sourceHash: sourceHash)
+    }
+    private static func makeAnchorAdmitter(bookID: String, sourceHash: String, units: [String: SourceUnit], ranges: [ReadingSourceRange]) -> (SourceAnchor) -> Bool {
+        let byID = Dictionary(grouping: ranges, by: \.unitID)
         var resolvers: [String: (SourceAnchor) throws -> ResolvedSourceAnchor] = [:]
         var failed = Set<String>()
         return { anchor in
-            guard !Task.isCancelled, let allowed = ranges[anchor.unitID], !failed.contains(anchor.unitID),
-                  anchor.sourceHash == project.sourceHash, let unit = units[anchor.unitID] else { return false }
+            guard !Task.isCancelled, let allowed = byID[anchor.unitID], !failed.contains(anchor.unitID),
+                  anchor.sourceHash == sourceHash, let unit = units[anchor.unitID] else { return false }
             if resolvers[unit.id] == nil {
-                let local = BookProject(id: project.id, title: project.title, originalName: project.originalName, sourceHash: project.sourceHash, units: [unit])
-                guard let resolve = try? ReadingExperienceRuntime.anchorResolver(sourceHash: project.sourceHash, unitID: unit.id, in: local) else {
+                let local = BookProject(id: bookID, title: "", originalName: "", sourceHash: sourceHash, units: [unit])
+                guard let resolve = try? ReadingExperienceRuntime.anchorResolver(sourceHash: sourceHash, unitID: unit.id, in: local) else {
                     failed.insert(unit.id); return false
                 }
                 resolvers[unit.id] = resolve
@@ -96,16 +147,19 @@ public struct ReadingQuerySnapshot: Sendable {
     /// A repeated name outside this excerpt cannot prove which occurrence
     /// supplied an old aggregate summary. Keep its identity, withhold that prose.
     public func savedEvidenceAdmitter(in project: BookProject) throws -> (Evidence) -> Bool {
-        try Self.savedEvidenceAdmitter(in: project, ranges: sourceRanges(in: project))
+        try validatedSources(in: project).savedEvidenceAdmitter()
     }
     public static func savedEvidenceAdmitter(in project: BookProject, ranges: [ReadingSourceRange]) throws -> (Evidence) -> Bool {
-        let grouped = Dictionary(grouping: ranges, by: \.unitID)
         let units = Dictionary(project.units.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for range in ranges {
             try Task.checkCancellation()
             guard let unit = units[range.unitID] else { throw ReadingError.invalid("原文证据的章节范围不存在。") }
             try range.validate(in: unit)
         }
+        return makeSavedEvidenceAdmitter(units: units, ranges: ranges)
+    }
+    private static func makeSavedEvidenceAdmitter(units: [String: SourceUnit], ranges: [ReadingSourceRange]) -> (Evidence) -> Bool {
+        let grouped = Dictionary(grouping: ranges, by: \.unitID)
         struct Key: Hashable { var unitID: String; var quote: Data }
         var checked: [Key: Bool] = [:]
         return { evidence in
@@ -146,21 +200,20 @@ public struct ReadingQuerySnapshot: Sendable {
         let payload = ["scope": scopeFingerprint, "conversation": identity, "version": "1"]
         let fingerprint = try BookImporter.sha256(JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
         return ReadingQuerySnapshot(scope: scope, bookID: bookID, sourceHash: sourceHash,
-            scopeFingerprint: fingerprint, displayTitle: displayTitle, authorizedNodeIDs: authorizedNodeIDs,
+            scopeFingerprint: fingerprint, displayTitle: displayTitle, sourceIsPDF: sourceIsPDF, authorizedNodeIDs: authorizedNodeIDs,
             sources: sources, documents: documents, sourceByID: sourceByID)
     }
 
     /// Local presentation may include already saved, source-bound documents.
     /// This derived snapshot is never returned as a model or write grant.
-    func componentSnapshot(in project: BookProject) throws -> ReadingQuerySnapshot {
-        _ = try sourceRanges(in: project)
+    func includingComponentDocuments(in project: BookProject) -> ReadingQuerySnapshot {
         let explicit = Set(documentIDs)
         let visible = project.activeDocuments.filter { document in
             explicit.contains(document.id) || scope == .book ||
                 (!document.evidence.isEmpty && document.evidence.allSatisfy(admits))
         }
         return ReadingQuerySnapshot(scope: scope, bookID: bookID, sourceHash: sourceHash,
-            scopeFingerprint: scopeFingerprint, displayTitle: displayTitle, authorizedNodeIDs: [],
+            scopeFingerprint: scopeFingerprint, displayTitle: displayTitle, sourceIsPDF: sourceIsPDF, authorizedNodeIDs: [],
             sources: sources, documents: visible, sourceByID: sourceByID)
     }
 
@@ -172,9 +225,17 @@ public struct ReadingQuerySnapshot: Sendable {
         let context: ReadingContext?
         if scope == .selection { context = suppliedContext }
         else { context = try suppliedContext.map { try ReadingExperienceRuntime.validatedContext($0, in: project) } }
-        // A notes-only question does not use source ordering. In particular,
-        // opening a short note must not sort a very large book first.
-        let ordered = scope == .notes ? [] : project.units.sorted { $0.order == $1.order ? $0.id < $1.id : $0.order < $1.order }
+        // Page questions need the same canonical ordering within that page,
+        // not a sorted copy of the whole book. Context validation above and
+        // duplicate/range checks below still use the original project.
+        let candidates: [SourceUnit]
+        if scope == .notes { candidates = [] }
+        else if scope == .page {
+            if let id = context?.unitID, let selected = project.units.first(where: { $0.id == id }) {
+                candidates = selected.page.map { page in project.units.filter { $0.page == page } } ?? [selected]
+            } else { candidates = [] }
+        } else { candidates = project.units }
+        let ordered = candidates.sorted { $0.order == $1.order ? $0.id < $1.id : $0.order < $1.order }
         let current = context.flatMap { value in value.unitID.flatMap { id in ordered.first { $0.id == id } } }
         var units: [SourceUnit] = [], documents: [DocumentRecord] = []
         var selectedSlices: [QuerySourceSlice]?
@@ -278,7 +339,8 @@ public struct ReadingQuerySnapshot: Sendable {
         let fingerprint = try BookImporter.sha256(JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
         try Task.checkCancellation()
         return ReadingQuerySnapshot(scope: scope, bookID: project.id, sourceHash: project.sourceHash,
-            scopeFingerprint: fingerprint, displayTitle: title, authorizedNodeIDs: sortedLayoutIDs, sources: sources, documents: documents,
+            scopeFingerprint: fingerprint, displayTitle: title, sourceIsPDF: URL(fileURLWithPath: project.originalName).pathExtension.lowercased() == "pdf",
+            authorizedNodeIDs: sortedLayoutIDs, sources: sources, documents: documents,
             sourceByID: Dictionary(uniqueKeysWithValues: sources.map { ($0.unitID, $0) }))
     }
 
@@ -372,6 +434,8 @@ public struct ReadingAnswerDiagnostics: Sendable {
     public var sourceReadIDs: [String]
     public var documentReadIDs: [String]
     public var awaitingReview: Bool = false
+    public var completionReview: ReadingTaskCompletionAudit? = nil
+    public var layoutSavePending = false
 }
 
 public struct ReadingAnswerResult: Sendable {
@@ -411,7 +475,7 @@ enum QueryBudget {
     static func fitHistory(_ history: [ChatMessage], maximumBytes: Int) -> [[String: Any]] {
         var result: [[String: Any]] = [], used = 0
         for message in history.reversed() where ["user", "assistant"].contains(message.role) && !message.content.isEmpty {
-            let value: [String: Any] = ["role": message.role, "content": message.content]
+            let value: [String: Any] = ["role": message.role, "content": message.modelReadableContent]
             let bytes = (try? JSONSerialization.data(withJSONObject: value).count) ?? Int.max
             guard bytes <= max(0, maximumBytes - used) else { break }
             result.append(value); used += bytes
@@ -435,6 +499,7 @@ struct ReadingQuerySession {
     var project: BookProject?
     var workspace: ReadingWorkspaceSnapshot?
     let hostTools: ReadingHostToolAccess?
+    let workbenchAtStart: ViewDefinition?
     let proposalAccess: ReadingProposalToolAccess?
     /// Host-only authority. A .book snapshot over a pre-cropped component
     /// project is not permission to expose the original canonical identity.
@@ -447,12 +512,33 @@ struct ReadingQuerySession {
     let anchorAdmission: ((SourceAnchor) -> Bool)?
     let savedEvidenceAdmission: ((Evidence) -> Bool)?
     var hostReceipts: [String] = []
+    var graphTargetsRead: [String: [String: ReadingAnswerGraphTarget]] = [:]
+    var routeTargetsRead: [String: [String: ReadingAnswerRouteTarget]] = [:]
+    var mapCardsAtQuestion: ReadingMapCardObservation?
+    var timelineAtQuestion: ReadingTimelineObservation?
+    var suppliedWorkbenchCardPassages: [ReadingWorkbenchCard.Reference: Set<ReadingEvidenceDestination>] = [:]
     var lastComponentReceipt: String?
+    var initialWorkbenchReceipt: String?
+    var preparedRelations: String?
+    var expectedCardMove: ReadingComponentDeclaration.NamedCardMove?
+    var preparedCardSelections: (viewID: String, revision: String, rows: [[String: Any]])?
     var rejectedToolDraft: ReadingToolDraft?
-    var lastRepairOffer: [String: Any]?
+    var rejectedComponentDraft: ReadingToolDraft?
+    var lastRepairDraft: ReadingToolDraft?
+    var lastRepairOffer: [String: Any]? { lastRepairDraft?.offer }
     var lastEffectiveTool: String?
     var taskCreatedNodeIDs = Set<String>()
+    let initialDocumentIDs: Set<String>
+    var taskDocumentHashes: [String: String] = [:]
+    var readableDocuments: [DocumentRecord] {
+        snapshot.documents + (project?.activeDocuments ?? []).filter { taskDocumentHashes[$0.id] != nil && !snapshot.documentIDs.contains($0.id) }
+    }
+    var readableDocumentIDs: Set<String> { Set(readableDocuments.map(\.id)) }
     var sourceExcerpts: [(String, String)] = []
+    var requestedNewReading = false
+    var workbenchDateExcerpts: [Evidence] = []
+    var checksContextualQuotations = false
+    var answerQuoteReferences: [String: ReadingAnswerQuote] = [:]
     var sourceReferences: [String: Evidence] = [:]
     private var toolReferencedSourceIDs = Set<String>()
     private var sourceWasPreloaded = false
@@ -460,8 +546,13 @@ struct ReadingQuerySession {
     var documentExcerpts: [(String, String)] = []
     var conversationExcerpts: [(String, String)] = []
     var returnedObjectDirectory = ReadingReturnedObjectDirectory()
+    var emptyQueryCounts: [String: Int] = [:]
+    private var absentConversationTerms: Set<String> = []
     var eventPresentationFailures: [String: Int] = [:]
     var pendingEventPresentation: ReadingEventPresentationPlan?
+    var pendingEventPresentationRendererID: String?
+    var eventCloseout: ReadingEventCloseout?
+    var presentedEventSourceIDs = Set<String>()
     var toolCalls = 0
     var hasOnlyPreloadedSources: Bool {
         sourceWasPreloaded && !modelRequestedSource && !sourceExcerpts.isEmpty && documentExcerpts.isEmpty && conversationExcerpts.isEmpty
@@ -472,7 +563,10 @@ struct ReadingQuerySession {
         // were already supplied. Cache de-duplication is a separate concern.
         modelRequestedSource = true
         toolReferencedSourceIDs.insert(id)
-        guard !sourceExcerpts.contains(where: { $0.0 == id && $0.1.range(of: text, options: .literal) != nil }) else { return }
+        guard !sourceExcerpts.contains(where: { $0.0 == id && SourceTextLiteral.contains(text, in: $0.1) }) else { return }
+        // Short and long excerpts of the same passage can arrive in either
+        // order. Keep the superset so its line wraps resolve as one occurrence.
+        sourceExcerpts.removeAll { $0.0 == id && SourceTextLiteral.contains($0.1, in: text) }
         sourceExcerpts.append((id, text))
     }
     private var cache: [String: String] = [:]
@@ -485,14 +579,27 @@ struct ReadingQuerySession {
         cache.removeAll(keepingCapacity: true); cachedBytes = 0
     }
 
+    mutating func invalidateTaskDocument(_ id: String) {
+        if let body = cache.removeValue(forKey: id) { cachedBytes -= body.utf8.count }
+        documentHashes.removeValue(forKey: id)
+        documentExcerpts.removeAll { $0.0 == id }
+    }
+
+    var workspaceRequest: ReadingWorkspaceQuestion = .automatic
+
     init(snapshot: ReadingQuerySnapshot, history: [ChatMessage], loader: ReadingDocumentLoader?, providedDocuments: [String: String],
          project: BookProject? = nil, workspace: ReadingWorkspaceSnapshot? = nil, hostTools: ReadingHostToolAccess? = nil, proposalAccess: ReadingProposalToolAccess? = nil,
          allowsFullIdentity: Bool = false,
          answerPreferences: ReadingAnswerPreferences = .init(style: .research, avoidsSpoilers: true),
          anchorAdmission: ((SourceAnchor) -> Bool)? = nil,
          savedEvidenceAdmission: ((Evidence) -> Bool)? = nil) {
+        self.initialDocumentIDs = Set((project?.documents ?? snapshot.documents).map(\.id))
         self.snapshot = snapshot; self.history = history; self.loader = loader; self.providedDocuments = providedDocuments
         self.project = project; self.workspace = workspace; self.hostTools = hostTools; self.proposalAccess = proposalAccess
+        self.workbenchAtStart = hostTools?.initialWorkbenchContents.flatMap { contents in
+            guard contents.bookID == snapshot.bookID, contents.sourceHash == snapshot.sourceHash else { return nil }
+            return project?.views.first { $0.id == contents.rendererID && $0.composition != nil }
+        }
         self.allowsFullIdentity = allowsFullIdentity && snapshot.scope == .book
         self.answerPreferences = answerPreferences
         self.anchorAdmission = anchorAdmission
@@ -505,8 +612,181 @@ struct ReadingQuerySession {
     /// An explicit bounded range may be supplied in full if its entire encoded
     /// body fits. Large ranges/book/notes keep on-demand reads; there is no
     /// arbitrary subset masquerading as the chosen range.
-    mutating func initialSource(maximumBytes: Int) throws -> String? {
-        if snapshot.scope == .range {
+    /// Only a small, explicit notes selection is eager. Stage excerpts until
+    /// every complete body fits; a failed preload cannot grant citations for
+    /// text that was read locally but never sent to the model.
+    mutating func initialSelectedNotes(explicit: Bool, maximumBytes: Int) async throws -> String? {
+        guard explicit, snapshot.scope == .notes, (1...4).contains(snapshot.documents.count), maximumBytes >= 512,
+              loader != nil || snapshot.documents.allSatisfy({ providedDocuments[$0.id] != nil }) else { return nil }
+        var candidate = self, rows: [[String: Any]] = []
+        let limit = min(8_000, maximumBytes)
+        for document in snapshot.documents {
+            try Task.checkCancellation()
+            let body: String
+            do { body = try await candidate.load(document) }
+            catch {
+                try QueryBudget.propagateControl(error)
+                // Preloading is optional. Keep the normal per-document tool
+                // error path available instead of failing the whole question
+                // because one selected file could not be prepared eagerly.
+                return nil
+            }
+            guard body.utf8.count <= limit else { return nil }
+            rows.append(["kind": "doc", "id": document.id, "title": document.title, "hash": candidate.documentHashes[document.id] ?? "",
+                         "text": body, "fragmentTruncated": false, "citation": "[doc:\(document.id)]"])
+            guard try json(["actualReadFragments": rows, "hostToolReceipts": []]).utf8.count <= limit else { return nil }
+        }
+        let payload = try json(["actualReadFragments": rows, "hostToolReceipts": []])
+        // Verify the exact wire presentation before committing any permission.
+        _ = try candidate.modelSourceText(payload)
+        candidate.documentExcerpts = rows.compactMap { row in
+            guard let id = row["id"] as? String, let body = row["text"] as? String, !body.isEmpty else { return nil }
+            return (id, body)
+        }
+        self = candidate
+        return payload
+    }
+
+    /// These short passages are kept outside the persistent screen brief so a
+    /// compressed request can repack them with its other admitted quotations.
+    func workbenchCardPassage(_ source: ReadingEvidenceDestination, limit: Int) -> (source: ReadingEvidenceDestination, locator: String)? {
+        let evidence = source.evidence
+        guard limit > 0, snapshot.admits(evidence), let slice = snapshot.sourceSlice(id: evidence.unitID) else { return nil }
+        let quote = String(evidence.quote.prefix(limit))
+        let unit = project?.units.first { $0.id == evidence.unitID }
+        if case .anchor(let anchor) = source {
+            // A repeated sentence elsewhere in an admitted slice does not
+            // admit the position stored by this card.
+            guard let project, let resolved = try? ReadingExperienceRuntime.resolve(anchor, in: project) else { return nil }
+            let start = slice.sourceRange?.startUTF16 ?? 0
+            let end = slice.sourceRange?.endUTF16 ?? slice.text.utf16.count
+            guard resolved.range.location >= start, NSMaxRange(resolved.range) <= end else { return nil }
+        }
+        var passage = source
+        if quote.utf8.count < evidence.quote.utf8.count {
+            if let project, let anchor = ReadingExperienceRuntime.excerptAnchor(quote, within: source, in: project) {
+                passage = .anchor(anchor)
+            } else {
+                passage = .quotation(Evidence(unitID: evidence.unitID, quote: quote))
+            }
+        }
+        let locator = unit.map { passage.locators(in: $0).full } ?? slice.locator
+        return (passage, Self.workbenchLabel(locator, limit: 140))
+    }
+
+    func workbenchCardPassage(_ evidence: Evidence, limit: Int) -> (evidence: Evidence, locator: String)? {
+        workbenchCardPassage(.quotation(evidence), limit: limit).map { ($0.source.evidence, $0.locator) }
+    }
+
+    mutating func initialMapCardSources(_ cards: [ReadingWorkbenchCard], maximumBytes: Int) throws -> String? {
+        let header = "以下是当前地图卡的原文摘引。按卡内顺序逐条解释。逐字引用用给出的原句编号，或在各原句后分别附[unit:ID]，软件会生成可点的原文链接。需要卡外原文时按本次范围补读。"
+        return try initialWorkbenchCardSources(cards, header: header, maximumBytes: maximumBytes)
+    }
+
+    mutating func initialWorkbenchCardSources(_ cards: [ReadingWorkbenchCard], header: String, maximumBytes: Int,
+                                              balanceCardSpace: Bool = false, includeAdjacentEventText: Bool = false) throws -> String? {
+        var sections = [header], bytes = header.utf8.count
+        let cardRoom = balanceCardSpace ? max(0, maximumBytes - bytes) / max(1, cards.count) : Int.max
+        var admitted: [Evidence] = []
+        for card in cards {
+            try Task.checkCancellation()
+            let firstSource = admitted.count
+            var label = "当前卡\(card.panel)\n"
+            let cardEnd = bytes + min(cardRoom, max(0, maximumBytes - bytes))
+            let sources = card.sources.prefix(6)
+            let canUseEventContext = includeAdjacentEventText && snapshot.sourceIsPDF && !card.isPartial
+                && Set(sources.map(\.evidence.unitID)).count >= 2
+            var longerPassages: [ReadingEvidenceDestination] = []
+            for (index, source) in sources.enumerated() {
+                guard let normal = workbenchCardPassage(source, limit: card.quoteLimit) else { continue }
+                var passage = normal
+                if canUseEventContext, source.evidence.quote.count > card.quoteLimit, let project {
+                    let context = ReadingEvidenceExcerpt.eventContext(in: source, around: Array(sources), book: project) ?? source
+                    let room = max(0, cardEnd - bytes - 480 * (sources.count - index - 1))
+                    if let expanded = workbenchCardPassage(context, limit: 1_800),
+                       expanded.source.evidence.quote.utf8.count + label.utf8.count + 220 <= room {
+                        passage = expanded
+                    }
+                }
+                let evidence = passage.source.evidence
+                let excerpt = "【卡内出处 \(index + 1) · \(passage.locator) [unit:\(evidence.unitID)]｜节选】\n" + evidence.quote
+                var section = label + excerpt
+                guard bytes + section.utf8.count + 2 <= cardEnd else { continue }
+                if let offer = try workbenchQuoteOffer(for: passage.source, locator: passage.locator) {
+                    let useMarker = label + "答复可用原句：[quote:\(offer.id)]\n" + excerpt
+                    if bytes + useMarker.utf8.count + 2 <= cardEnd {
+                        section = useMarker
+                        answerQuoteReferences[offer.id] = offer.quote
+                    }
+                }
+                sections.append(section); bytes += section.utf8.count + 2; label = ""
+                suppliedWorkbenchCardPassages[card.reference, default: []].insert(passage.source)
+                admitted.append(evidence)
+                if passage.source != normal.source { longerPassages.append(passage.source) }
+            }
+            if let project {
+                // Long passages carry exact, independently citable sentences
+                // as well as the context. Do not assign a paragraph's link to
+                // the short reference in a different part of that page.
+                let suggestions = longerPassages.map { ReadingEvidenceExcerpt.eventQuoteSentences(in: $0, book: project) }
+                for position in 0..<(suggestions.map(\.count).max() ?? 0) {
+                    for page in suggestions where position < page.count {
+                        guard let passage = workbenchCardPassage(page[position], limit: 180),
+                              let offer = try workbenchQuoteOffer(for: passage.source, locator: passage.locator),
+                              answerQuoteReferences[offer.id] == nil else { continue }
+                        let quote = passage.source.evidence
+                        let section = "【可引用原句 · \(passage.locator) [unit:\(quote.unitID)]】[quote:\(offer.id)]\n" + quote.quote
+                        guard bytes + section.utf8.count + 2 <= cardEnd else { continue }
+                        sections.append(section); bytes += section.utf8.count + 2
+                        answerQuoteReferences[offer.id] = offer.quote
+                    }
+                }
+            }
+            let admittedUnits = Set(admitted[firstSource...].map(\.unitID))
+            if includeAdjacentEventText, admittedUnits.count >= 2 {
+                for source in nearbyEventText(for: card) {
+                    guard let passage = workbenchCardPassage(source, limit: 130) else { continue }
+                    let evidence = passage.source.evidence
+                    guard admittedUnits.contains(evidence.unitID),
+                          let offer = try workbenchQuoteOffer(for: passage.source, locator: passage.locator) else { continue }
+                    let section = "【卡内引文的相邻正文 · \(passage.locator) [unit:\(evidence.unitID)]｜节选】\n"
+                        + evidence.quote + "\n答复可用原句：[quote:\(offer.id)]"
+                    guard bytes + section.utf8.count + 2 <= cardEnd else { break }
+                    sections.append(section); bytes += section.utf8.count + 2
+                    answerQuoteReferences[offer.id] = offer.quote
+                    admitted.append(evidence)
+                }
+            }
+        }
+        guard !admitted.isEmpty else { return nil }
+        for evidence in admitted where !sourceExcerpts.contains(where: {
+            $0.0 == evidence.unitID && SourceTextLiteral.contains(evidence.quote, in: $0.1)
+        }) {
+            sourceExcerpts.append((evidence.unitID, evidence.quote))
+        }
+        sourceWasPreloaded = true
+        return sections.joined(separator: "\n\n")
+    }
+
+    private func nearbyEventText(for card: ReadingWorkbenchCard) -> [ReadingEvidenceDestination] {
+        guard snapshot.sourceIsPDF, !card.isPartial, case .event(let id) = card.reference, let project,
+              let event = project.events.first(where: { $0.id == id }) else { return [] }
+        let unitIDs = Set(card.sources.prefix(6).map(\.evidence.unitID))
+        guard unitIDs.count >= 2 else { return [] }
+        let admits = savedKnowledgeEvidenceAdmitter(in: project)
+        let anchorIDs = Set(project.temporalKnowledge?.eventMetadata.first(where: { $0.eventID == id })?.sourceAnchorIDs ?? [])
+        let admitAnchor = anchorAdmission ?? (try? snapshot.anchorAdmitter(in: project)) ?? { _ in false }
+        let anchors = ((project.temporalKnowledge?.anchors ?? []) + (project.readingExperience?.anchors ?? []))
+            .filter { unitIDs.contains($0.unitID) && anchorIDs.contains($0.id) && admitAnchor($0) }
+        let saved = ReadingEvidenceDestination.ordered(evidence: event.evidence.filter { unitIDs.contains($0.unitID) && admits($0) },
+                                                       anchors: anchors, unitOrder: [:])
+        return ReadingEvidenceExcerpt.adjacentEventText(shown: card.sources, saved: saved, in: project)
+    }
+
+    mutating func initialSource(maximumBytes: Int, preloadWholeScope: Bool = false) throws -> String? {
+        // The entire authorized collection must fit. A short work is sent
+        // together or remains available through the ordinary source tools.
+        if snapshot.scope == .range || (preloadWholeScope && snapshot.scope == .book) {
             guard maximumBytes >= 512 else { return nil }
             let sourceOrders = Dictionary((project?.units ?? []).map { ($0.id, $0.order) }, uniquingKeysWith: { first, _ in first })
             var rows: [[String: Any]] = [], bytes = try json(["actualReadFragments": [], "hostToolReceipts": []]).utf8.count
@@ -530,23 +810,38 @@ struct ReadingQuerySession {
         guard snapshot.scope == .page || snapshot.scope == .selection, maximumBytes >= 512 else { return nil }
         var candidate = self
         candidate.sourceExcerpts = snapshot.sources.prefix(32).reversed().map { ($0.unitID, $0.text) }
+        if snapshot.scope == .selection {
+            for (id, text) in candidate.sourceExcerpts {
+                let proof = Evidence(unitID: id, quote: text)
+                if try candidate.answerQuoteMarker(for: proof) != nil { try candidate.retainAnswerQuote(proof) }
+            }
+        }
         let supplied = try candidate.finalEvidence(maximumBytes: maximumBytes)
-        if supplied != nil {
+        if let supplied {
             sourceExcerpts = candidate.sourceExcerpts; sourceWasPreloaded = !sourceExcerpts.isEmpty
             try registerInitialSourceReferences()
+            if snapshot.scope == .selection,
+               let rows = (try JSONSerialization.jsonObject(with: Data(supplied.utf8)) as? [String: Any])?["actualReadFragments"] as? [[String: Any]] {
+                for row in rows {
+                    if row["answerQuote"] != nil, let id = row["id"] as? String, let text = row["text"] as? String {
+                        try retainAnswerQuote(.init(unitID: id, quote: text))
+                    }
+                }
+            }
         }
         return supplied
     }
 
     /// Repack only genuinely supplied text for a standalone final request.
     /// Dropped/truncated fragments lose their citation permission as well.
-    mutating func finalEvidence(maximumBytes: Int) throws -> String? {
-        var receipts = closingHostReceiptSummaries()
+    mutating func finalEvidence(maximumBytes: Int, includeHostReceipts: Bool = true, includeReadObjects: Bool = true,
+                                preferredSourceIDs: Set<String> = [], preferredQuotes: [Evidence] = []) throws -> String? {
+        var receipts = includeHostReceipts ? closingHostReceiptSummaries() : []
         while !receipts.isEmpty {
             if try json(["hostToolReceipts": receipts, "actualReadFragments": []]).utf8.count <= maximumBytes { break }
             receipts.removeFirst()
         }
-        var directory = try returnedObjectDirectory.rows(maximumBytes: min(12_000, maximumBytes / 2))
+        var directory = try returnedObjectDirectory.rows(maximumBytes: includeReadObjects ? min(12_000, maximumBytes / 2) : 0)
         func payload(_ rows: [[String: Any]]) -> [String: Any] {
             var value: [String: Any] = ["hostToolReceipts": receipts, "actualReadFragments": rows]
             if !directory.values.isEmpty {
@@ -563,8 +858,20 @@ struct ReadingQuerySession {
         var sources: [(String, String)] = [], documents: [(String, String)] = [], conversation: [(String, String)] = []
         var seen = Set<String>()
         let recentSources = Array(sourceExcerpts.reversed())
-        let prioritizedSources = recentSources.filter { toolReferencedSourceIDs.contains($0.0) }
-            + recentSources.filter { !toolReferencedSourceIDs.contains($0.0) }
+        let answerQuotes = answerQuoteReferences.values.map(\.evidence).sorted { ($0.unitID, $0.quote) < ($1.unitID, $1.quote) }
+        func supplied(_ proof: Evidence) -> Bool {
+            sourceExcerpts.contains { $0.0 == proof.unitID && SourceTextLiteral.contains(proof.quote, in: $0.1) }
+        }
+        let retainedQuotes = (workbenchDateExcerpts.reversed() + answerQuotes).filter(supplied).map { ($0.unitID, $0.quote) }
+        let quoteReferences = Dictionary(grouping: answerQuoteReferences.sorted { $0.key < $1.key }) { $0.value.evidence }
+        let remainingSources = recentSources.filter { !preferredSourceIDs.contains($0.0) }
+        let otherSources = remainingSources.filter { !presentedEventSourceIDs.contains($0.0) }
+        let prioritizedSources = preferredQuotes.filter(supplied).map { ($0.unitID, $0.quote) }
+            + recentSources.filter { preferredSourceIDs.contains($0.0) }
+            + retainedQuotes
+            + remainingSources.filter { presentedEventSourceIDs.contains($0.0) }
+            + otherSources.filter { toolReferencedSourceIDs.contains($0.0) }
+            + otherSources.filter { !toolReferencedSourceIDs.contains($0.0) }
         let all = prioritizedSources.map { ("unit", $0.0, $0.1) }
             + documentExcerpts.reversed().map { ("doc", $0.0, $0.1) }
             + conversationExcerpts.reversed().map { ("message", $0.0, $0.1) }
@@ -574,13 +881,24 @@ struct ReadingQuerySession {
             guard seen.insert(kind + ":" + id + ":" + text).inserted else { continue }
             var low = 0, high = text.count
             let hash: String
-            if kind == "unit" { hash = snapshot.sources.first { $0.unitID == id }?.textHash ?? "" }
+            if kind == "unit" { hash = snapshot.sourceSlice(id: id)?.textHash ?? "" }
             else if kind == "doc" { hash = documentHashes[id] ?? "" }
             else if let message = history.first(where: { $0.id == id }) { hash = try BookImporter.sha256(Data(message.content.utf8)) }
             else { hash = "" }
+            let coversOriginalSlice = kind != "unit" || (snapshot.sourceSlice(id: id)?.text.utf8.elementsEqual(text.utf8) ?? false)
             func row(_ length: Int) -> [String: Any] {
-                var value: [String: Any] = ["kind": kind, "id": id, "hash": hash, "text": String(text.prefix(length)), "fragmentTruncated": length < text.count, "citation": "[\(kind):\(id)]"]
-                if kind == "unit", let order = sourceOrders[id] { value["order"] = order }
+                var value: [String: Any] = ["kind": kind, "id": id, "hash": hash, "text": String(text.prefix(length)),
+                    "fragmentTruncated": length < text.count || !coversOriginalSlice, "citation": "[\(kind):\(id)]"]
+                if kind == "unit" {
+                    value["order"] = sourceOrders[id]
+                    if length == text.count, let references = quoteReferences[Evidence(unitID: id, quote: text)] {
+                        value["answerQuote"] = references.map { reference, quote in
+                            let marker = "[quote:\(reference)]"
+                            guard references.count > 1, let locator = quote.locator else { return marker }
+                            return marker + "（" + locator + "）"
+                        }.joined(separator: " / ")
+                    }
+                }
                 return value
             }
             while low < high {
@@ -615,37 +933,60 @@ struct ReadingQuerySession {
         return [
             tool("source_outline", "仅列当前冻结范围内原文单元索引，并非PDF书签目录；nextOffset分页。索引不代表正文已读。", paging),
             tool("source_search", "检索当前范围原文，自动简繁互搜，1至8关键词any/all；返回有界原文字形和定位，范围外无法读取。", search, ["keywords"]),
-            tool("source_read", "id/offset读取一页，ids一次读几页已选原文；同一总预算、逐页保留引用和续读位置。只返回冻结范围实际片段，不隐式扩页或增加阅读覆盖。", sourceReading),
+            tool("source_read", "用id/offset读一页、ids批读几页获准原文，逐页保留引用和续读位置。先用本轮已提供的原文与工具回执中可引用的原句，缺少具体文字或读者要求重读时再读取。", sourceReading),
             tool("source_locate", "按已知原文ID查询本范围的页码、章回和实际叙事序号；不重读正文，不增加引用或阅读覆盖。", ["ids": ["type": "array", "items": string, "minItems": 1, "maxItems": 20]], ["ids"]),
-            tool("documents_list", "只列本次显式授权的笔记目录；原文范围不会自动附加笔记。目录不是正文。", paging),
+            tool("documents_list", "列本次分享及本任务新建的笔记目录；不附加未分享的旧笔记。目录不是正文。", paging),
             tool("documents_search", "按需检索已授权笔记全文，每批最多32篇，nextScanOffset续查后续文档，offset只在本批命中中分页；笔记不能冒充原书。", documentSearch, ["keywords"]),
-            tool("document_read", "按id/offset读取已授权笔记片段，返回内容hash和续读位置，不修改文档。", reading, ["id"]),
+            tool("document_read", "按id/offset读取本次分享或本任务新建的笔记片段，返回内容hash和续读位置，不修改文档。", reading, ["id"]),
             tool("conversation_search", "检索当前会话原始问答，返回消息id/角色/片段；旧AI回答不是原书证据。", search, ["keywords"]),
             tool("conversation_read", "按消息id/offset重读当前会话；不传id分页读消息目录。记忆不是原文。", reading)
         ]
     }
 
-    mutating func execute(name: String, arguments: [String: Any], maximumBytes: Int) async throws -> String {
-        let (effectiveName, effectiveArguments) = try resolveToolDraft(name: name, arguments: arguments)
+    mutating func execute(name: String, arguments: [String: Any], maximumBytes: Int,
+                          reviewDates: ((ReadingCalendarWriteReview) async throws -> [[String: Any]])? = nil,
+                          reviewAttribution: ((ReadingSourceAttributionReview) async throws -> [[String: Any]])? = nil) async throws -> String {
+        let (effectiveName, proposedArguments) = try resolveToolDraft(name: name, arguments: arguments)
+        let unwrapped = effectiveName == "component_show" ? ReadingComponentRequest.unwrapDefinitions(proposedArguments)
+            : ReadingProposalShape.unwrapBatch(name: effectiveName, arguments: proposedArguments)
+        let batchUnwrapped = proposedArguments["batch"] is String && unwrapped["batch"] is [String: Any]
+        let (effectiveArguments, normalizedDateFields) = ReadingProposalShape.normalizeEventDateFields(name: effectiveName, arguments: unwrapped)
         let before = (sourceExcerpts.count, documentExcerpts.count, conversationExcerpts.count)
         let requestedBefore = modelRequestedSource
         var result: String
         do {
+            if effectiveName == "component_show" { try expectedCardMove?.check(effectiveArguments) }
             result = try await perform(name: effectiveName, arguments: effectiveArguments,
-                maximumBytes: name == ReadingQueryToolCatalog.draftRepairName ? max(0, maximumBytes - 256) : maximumBytes)
+                maximumBytes: name == ReadingQueryToolCatalog.draftRepairName ? max(0, maximumBytes - 256) : maximumBytes,
+                reviewDates: reviewDates, reviewAttribution: reviewAttribution)
         } catch {
             retainRejectedDraft(name: effectiveName, arguments: effectiveArguments, error: error)
             throw error
         }
+        result = try addEmptyQueryFeedback(result, tool: effectiveName, arguments: effectiveArguments, maximumBytes: maximumBytes)
         if repairableToolNames.contains(effectiveName), let data = result.data(using: .utf8),
            var receipt = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let acceptedForReview = ReadingQueryToolCatalog.proposalNames.contains(effectiveName)
                 && receipt["status"] as? String == "needs_confirmation" && receipt["proposalID"] is String
             if acceptedForReview || (receipt["ok"] as? Bool != false && receipt["budgetLimited"] as? Bool != true
-                && !["busy", "unsupported", "failed", "needs_confirmation"].contains(receipt["status"] as? String ?? "")) { rejectedToolDraft = nil }
+                && !["busy", "unsupported", "failed", "needs_confirmation"].contains(receipt["status"] as? String ?? "")) {
+                if effectiveName == "component_show" {
+                    // Opening an existing view to inspect it does not abandon
+                    // a pending edit. A new or repaired declaration supersedes it.
+                    if name == ReadingQueryToolCatalog.draftRepairName || ReadingComponentRequest.layoutMutationKeys.contains(where: { effectiveArguments[$0] != nil }) {
+                        rejectedComponentDraft = nil
+                    }
+                } else { rejectedToolDraft = nil }
+            }
             if name == ReadingQueryToolCatalog.draftRepairName {
                 receipt["repairedTool"] = effectiveName
                 result = try json(receipt)
+            }
+            if normalizedDateFields > 0 || batchUnwrapped {
+                if normalizedDateFields > 0 { receipt["normalizedDateFields"] = normalizedDateFields }
+                if batchUnwrapped { receipt["batchUnwrapped"] = true }
+                let annotated = try json(receipt)
+                if annotated.utf8.count <= maximumBytes { result = annotated }
             }
         }
         guard result.utf8.count <= max(400, maximumBytes) else {
@@ -654,12 +995,18 @@ struct ReadingQuerySession {
             return try json(["ok": false, "budgetLimited": true, "message": "本轮空间不足以返回完整结果，正文未提供给模型。"])
         }
         try recordReturnedEvidence(result)
-        try returnedObjectDirectory.record(result, tool: effectiveName, allowedUnits: Set(snapshot.unitIDs))
+        if ["source_search", "source_read", "document_read", "documents_search", "conversation_read", "conversation_search"].contains(effectiveName) {
+            requestedNewReading = true
+        }
+        let sourceSnapshot = snapshot
+        try returnedObjectDirectory.record(result, tool: effectiveName, allowedUnits: Set(sourceSnapshot.unitIDs))
         if name == "workspace_context_get" { try recordHostReceipt(result, tool: name) }
         if sourceExcerpts.count > before.0 { modelRequestedSource = true }
         return result
     }
-    private mutating func perform(name: String, arguments: [String: Any], maximumBytes: Int) async throws -> String {
+    private mutating func perform(name: String, arguments: [String: Any], maximumBytes: Int,
+                                  reviewDates: ((ReadingCalendarWriteReview) async throws -> [[String: Any]])?,
+                                  reviewAttribution: ((ReadingSourceAttributionReview) async throws -> [[String: Any]])?) async throws -> String {
         try Task.checkCancellation(); toolCalls += 1
         let cap = min(16_000, max(0, maximumBytes))
         guard cap >= 700 else { return try json(["ok": false, "budgetLimited": true, "message": "剩余空间不足，未继续读取；请说明尚未完成范围。"] ) }
@@ -667,10 +1014,15 @@ struct ReadingQuerySession {
         case "source_locate":
             guard let ids = arguments["ids"] as? [String], (1...20).contains(ids.count), Set(ids).count == ids.count,
                   Set(arguments.keys) == ["ids"] else { throw invalid("定位需1至20个不重复的原文ID。") }
-            let sources = Dictionary(snapshot.sources.map { ($0.unitID, $0) }, uniquingKeysWith: { first, _ in first })
-            let orders = Dictionary((project?.units ?? []).map { ($0.id, $0.order) }, uniquingKeysWith: { first, _ in first })
+            guard ids.allSatisfy({ snapshot.sourceSlice(id: $0) != nil }) else { throw invalid("原文ID不在本次冻结范围内。") }
+            var remaining = Set(ids), orders: [String: Int] = [:]
+            for (index, unit) in (project?.units ?? []).enumerated() {
+                if index.isMultiple(of: 64) { try Task.checkCancellation() }
+                if remaining.remove(unit.id) != nil { orders[unit.id] = unit.order }
+                if remaining.isEmpty { break }
+            }
             var rows: [[String: Any]] = try ids.map { id in
-                guard let source = sources[id] else { throw invalid("原文ID不在本次冻结范围内。") }
+                guard let source = snapshot.sourceSlice(id: id) else { throw invalid("原文ID不在本次冻结范围内。") }
                 var row: [String: Any] = ["id": id, "locator": source.locator, "chapter": source.chapter]
                 if let order = orders[id] { row["order"] = order }
                 return row
@@ -683,18 +1035,18 @@ struct ReadingQuerySession {
         case "source_outline", "source_list":
             return try page(snapshot.sources.map { ["id": $0.unitID, "locator": $0.locator, "chapter": $0.chapter, "characters": $0.text.count, "hash": $0.textHash] as [String: Any] }, arguments, cap)
         case "documents_list":
-            return try page(snapshot.documents.map { ["id": $0.id, "title": $0.title, "origin": $0.origin] as [String: Any] }, arguments, cap)
+            return try page(readableDocuments.map { ["id": $0.id, "title": $0.title, "origin": $0.origin] as [String: Any] }, arguments, cap)
         case "source_read":
             if arguments["ids"] != nil { return try readSourceBatch(arguments, maximumBytes: cap) }
             let id = try identifier(arguments)
-            guard let source = snapshot.sources.first(where: { $0.unitID == id }) else { throw invalid("原文ID不在本次冻结范围内。") }
+            guard let source = snapshot.sourceSlice(id: id) else { throw invalid("原文ID不在本次冻结范围内。") }
             try checkHash(arguments, actual: source.textHash)
             let slice = try readSlice(source.text, arguments, cap, metadata: ["ok": true, "id": id, "citation": "[unit:\(id)]", "locator": source.locator, "hash": source.textHash, "scope": snapshot.scope.rawValue])
             recordSourceExcerpt(id, text: slice.text)
             return slice.result
         case "document_read":
             let id = try identifier(arguments)
-            guard let document = snapshot.documents.first(where: { $0.id == id }) else { throw invalid("文档ID不在本次授权笔记范围内。") }
+            guard let document = readableDocuments.first(where: { $0.id == id }) else { throw invalid("文档ID不在本次分享或本任务新建的笔记范围内。") }
             let body = try await load(document)
             try checkHash(arguments, actual: documentHashes[id] ?? "")
             let slice = try readSlice(body, arguments, cap, metadata: ["ok": true, "id": id, "title": document.title, "origin": document.origin, "hash": documentHashes[id] ?? ""])
@@ -710,11 +1062,12 @@ struct ReadingQuerySession {
             return slice.result
         case "source_search", "documents_search", "conversation_search":
             return try await search(name: name, arguments: arguments, cap: cap)
-        default: return try await executeExtended(name: name, arguments: arguments, maximumBytes: cap)
+        default: return try await executeExtended(name: name, arguments: arguments, maximumBytes: cap,
+            reviewDates: reviewDates, reviewAttribution: reviewAttribution)
         }
     }
 
-    private mutating func load(_ document: DocumentRecord) async throws -> String {
+    mutating func load(_ document: DocumentRecord) async throws -> String {
         if let body = cache[document.id] { return body }
         let body: String
         if let provided = providedDocuments[document.id] { body = provided }
@@ -723,6 +1076,7 @@ struct ReadingQuerySession {
         try Task.checkCancellation()
         guard body.utf8.count <= 2 * 1024 * 1024 else { throw invalid("该笔记超过单篇2 MiB读取上限；未把截断内容冒充完整文档。") }
         let hash = try BookImporter.sha256(Data(body.utf8))
+        if let expected = taskDocumentHashes[document.id], expected != hash { throw invalid("本任务新建笔记的正文与保存回执不一致，请基于新版本重试。") }
         if let old = documentHashes[document.id], old != hash { throw invalid("笔记在本次问答中发生变化，请基于新版本重试。") }
         documentHashes[document.id] = hash
         if cachedBytes + body.utf8.count <= 8 * 1024 * 1024 { cache[document.id] = body; cachedBytes += body.utf8.count }
@@ -737,6 +1091,10 @@ struct ReadingQuerySession {
         let limit = try number(arguments, "limit", fallback: 8, maximum: 20)
         guard limit > 0 else { throw invalid("limit须为1至20。") }
         let all = arguments["mode"] as? String == "all"
+        let conversation = name == "conversation_search"
+        let knownEmpty = conversation && (all
+            ? terms.contains(where: absentConversationTerms.contains)
+            : terms.allSatisfy(absentConversationTerms.contains))
         var hits: [[String: Any]] = [], total = 0, failures = 0, scanned = 0
         var nextScan: Int?, scanStart = 0
         var matcher = try LibraryTextSearch.Matcher(queries: terms)
@@ -748,26 +1106,33 @@ struct ReadingQuerySession {
             let end = text.index(start, offsetBy: 320, limitedBy: text.endIndex) ?? text.endIndex
             return (text.distance(from: text.startIndex, to: start), String(text[start..<end]))
         }
-        func add(_ id: String, _ text: String, _ metadata: [String: Any]) throws {
+        func add(_ id: String, _ text: String, _ metadata: @autoclosure () throws -> [String: Any]) throws {
             guard let (start, snippet) = try match(text) else { return }
             defer { total += 1 }
             guard total >= offset, hits.count < limit else { return }
-            var value = metadata; value["id"] = id; value["offset"] = start; value["snippet"] = snippet
+            // Hash full chat messages only when this page actually returns
+            // their snippet. Nonmatches and skipped pages grant no evidence.
+            var value = try metadata(); value["id"] = id; value["offset"] = start; value["snippet"] = snippet
             hits.append(value)
         }
         if name == "source_search" {
             for source in snapshot.sources { try Task.checkCancellation(); try add(source.unitID, source.text, ["locator": source.locator, "hash": source.textHash]) }
         } else if name == "documents_search" {
-            scanStart = try number(arguments, "scanOffset", fallback: 0, maximum: snapshot.documents.count)
-            let batch = Array(snapshot.documents.dropFirst(scanStart).prefix(32))
-            if scanStart + batch.count < snapshot.documents.count { nextScan = scanStart + batch.count }
+            scanStart = try number(arguments, "scanOffset", fallback: 0, maximum: readableDocuments.count)
+            let batch = Array(readableDocuments.dropFirst(scanStart).prefix(32))
+            if scanStart + batch.count < readableDocuments.count { nextScan = scanStart + batch.count }
             for document in batch {
                 try Task.checkCancellation()
                 do { let text = try await load(document); scanned += 1; try add(document.id, text, ["title": document.title, "origin": document.origin, "hash": documentHashes[document.id] ?? ""]) }
                 catch { try QueryBudget.propagateControl(error); failures += 1 }
             }
-        } else {
+        } else if !knownEmpty {
             for message in history { try Task.checkCancellation(); try add(message.id, message.content, ["role": message.role, "hash": try BookImporter.sha256(Data(message.content.utf8))]) }
+        }
+        if conversation, total == 0, !all || terms.count == 1 {
+            // History is immutable for the lifetime of this query. Zero
+            // matches in OR mode proves that every supplied term is absent.
+            if absentConversationTerms.count + terms.count <= 64 { absentConversationTerms.formUnion(terms) }
         }
         while !hits.isEmpty {
             if try json(["hits": hits]).utf8.count <= cap - 450 { break }
@@ -779,23 +1144,31 @@ struct ReadingQuerySession {
             else { conversationExcerpts.append((id, text)) }
         } }
         let next: Any = !hits.isEmpty && offset + hits.count < total ? offset + hits.count : NSNull()
-        return try json(["ok": true, "hits": hits, "totalMatches": total, "nextOffset": next, "unreadableDocuments": failures,
+        var result: [String: Any] = ["ok": true, "hits": hits, "totalMatches": total, "nextOffset": next, "unreadableDocuments": failures,
             "scannedDocuments": scanned, "scanOffset": scanStart, "nextScanOffset": nextScan as Any? ?? NSNull(),
             "complete": failures == 0 && nextScan == nil && scanStart == 0, "budgetLimited": hits.isEmpty && offset < total,
-            "note": "仅当前范围/当前扫描批次的命中片段，不代表全文已读；后续笔记按nextScanOffset继续检索，不增加覆盖。无法返回完整条目时不提供重复游标。"])
+            "note": "仅当前范围/当前扫描批次的命中片段，不代表全文已读；后续笔记按nextScanOffset继续检索，不增加覆盖。无法返回完整条目时不提供重复游标。"]
+        if conversation, total == 0 {
+            result["note"] = "已核对当前会话全部\(history.count)条可检索问答，此次词组无命中。工具表单、操作回执和已保存事件请查看相应资料。只有需要其他原问答时才换词。"
+            if knownEmpty { result["reusedEmptySearch"] = true }
+        }
+        return try json(result)
     }
 
-    func page(_ rows: [[String: Any]], _ arguments: [String: Any], _ cap: Int) throws -> String {
+    func page(_ rows: [[String: Any]], _ arguments: [String: Any], _ cap: Int, metadata: [String: Any] = [:]) throws -> String {
         let offset = try number(arguments, "offset", fallback: 0, maximum: rows.count)
-        let limit = try number(arguments, "limit", fallback: 12, maximum: 20)
+        let limit = try number(arguments, "limit", fallback: 12, maximum: 20, minimum: 1)
         guard limit > 0 else { throw invalid("limit须为1至20。") }
+        let room = cap - 250 - (metadata.isEmpty ? 0 : try json(metadata).utf8.count)
         var selected = Array(rows.dropFirst(offset).prefix(limit))
         while !selected.isEmpty {
-            if try json(["items": selected]).utf8.count <= cap - 250 { break }
+            if try json(["items": selected]).utf8.count <= room { break }
             selected.removeLast()
         }
-        return try json(["ok": true, "items": selected, "total": rows.count, "nextOffset": !selected.isEmpty && offset + selected.count < rows.count ? (offset + selected.count) as Any : NSNull(),
-            "budgetLimited": selected.isEmpty && offset < rows.count, "bodyProvided": false])
+        let result: [String: Any] = ["ok": true, "items": selected, "total": rows.count,
+            "nextOffset": !selected.isEmpty && offset + selected.count < rows.count ? (offset + selected.count) as Any : NSNull(),
+            "budgetLimited": selected.isEmpty && offset < rows.count, "bodyProvided": false]
+        return try json(metadata.merging(result) { _, item in item })
     }
     func readSlice(_ text: String, _ args: [String: Any], _ cap: Int, metadata: [String: Any]) throws -> (text: String, result: String) {
         let offset = try number(args, "offset", fallback: 0, maximum: text.count)
@@ -833,10 +1206,12 @@ struct ReadingQuerySession {
             guard let hash = expected as? String, hash == actual else { throw invalid("正文hash与请求版本不同，未返回正文；请重新读取目录。") }
         }
     }
-    func number(_ args: [String: Any], _ key: String, fallback: Int, maximum: Int) throws -> Int {
+    func number(_ args: [String: Any], _ key: String, fallback: Int, maximum: Int, minimum: Int = 0) throws -> Int {
         guard let raw = args[key] else { return fallback }
         guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite, value.doubleValue.rounded(.towardZero) == value.doubleValue,
-              value.doubleValue >= 0, value.doubleValue <= Double(min(maximum, Int.max - 1024)) else { throw invalid("\(key)超出范围或不是整数。") }
+              value.doubleValue >= Double(minimum), value.doubleValue <= Double(min(maximum, Int.max - 1024)) else {
+            throw invalid("\(key)须为\(minimum)至\(maximum)的整数；未自动改写参数。")
+        }
         return value.intValue
     }
     func json(_ value: Any) throws -> String { String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self) }

@@ -103,6 +103,7 @@ struct PDFReaderView: NSViewRepresentable {
 /// The PDF fills the reader; navigation is controlled by the window toolbar.
 /// Search and mark controls appear only when explicitly requested.
 @MainActor final class PDFReaderContainerView: NSView, NSSearchFieldDelegate {
+    private static let windowChromeClearance: CGFloat = 76
     private let paperSurface = ReadingPaperNativeVeil(frame: .zero)
     private let bookEdges = PDFBookEdges(frame: .zero)
     private var paperBookMode = false
@@ -125,7 +126,15 @@ struct PDFReaderView: NSViewRepresentable {
     private var noteMarginWidth: CGFloat = 0
     private var noteMarginTargetWidth: CGFloat = 0
     private var noteMarginAnimation: Timer?
-    private var noteMarginDestination: PDFDestination?
+    private struct NoteMarginViewport {
+        let page: PDFPage
+        let point: CGPoint
+        let offset: CGPoint?
+        let navigationID: Int
+    }
+    private var noteMarginViewport: NoteMarginViewport?
+    private var pendingNoteWidthTransition = false
+    private var noteWidthTransition: PDFNoteWidthTransition?
     private var reducedMotion = false
     func setReducedMotion(_ value: Bool) {
         reducedMotion = value
@@ -343,7 +352,7 @@ struct PDFReaderView: NSViewRepresentable {
     private var markRecordsRevision = 0
     private enum FitMode: Int { case page, width, actual, custom }
     private let pdfView = AnnotationPDFView()
-    private let notePageGutters = PDFNotePageGutters()
+    private var notePageGutters: PDFNotePageGutters? { (document as? PDFNoteGutterDocument)?.notePageGutters }
     private var usesPageGutters: Bool { pdfView.displayMode == .singlePageContinuous && !paperBookMode }
     private let thumbnails = PDFThumbnailView()
     private let thumbnailScroll = NSScrollView()
@@ -655,7 +664,7 @@ struct PDFReaderView: NSViewRepresentable {
         header.translatesAutoresizingMaskIntoConstraints = false; header.isHidden = true
         thumbnailPanel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentStack); addSubview(paperSurface); addSubview(bookEdges); bookEdges.isHidden = true; addSubview(sourceCanvas); addSubview(thumbnailPanel); addSubview(header)
-        let thumbnailTop = thumbnailPanel.topAnchor.constraint(equalTo: topAnchor, constant: 76)
+        let thumbnailTop = thumbnailPanel.topAnchor.constraint(equalTo: topAnchor, constant: Self.windowChromeClearance)
         self.thumbnailTop = thumbnailTop
         NSLayoutConstraint.activate([
             contentStack.leadingAnchor.constraint(equalTo: leadingAnchor), contentStack.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -663,7 +672,7 @@ struct PDFReaderView: NSViewRepresentable {
             header.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 18),
             header.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -18),
             header.centerXAnchor.constraint(equalTo: centerXAnchor),
-            header.topAnchor.constraint(equalTo: topAnchor, constant: 76),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: Self.windowChromeClearance),
             header.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
             thumbnailPanel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             thumbnailTop,
@@ -894,7 +903,10 @@ struct PDFReaderView: NSViewRepresentable {
         dismissSearch(restoreFocus: false)
         document?.delegate = nil
         thumbnails.pdfView = nil
-        notePageGutters.restore()
+        noteMarginAnimation?.invalidate(); noteMarginAnimation = nil; noteMarginViewport = nil
+        pendingNoteWidthTransition = false; clearNoteWidthTransition()
+        noteMarginWidth = noteMarginTargetWidth
+        notePageGutters?.restore()
         pdfView.document = nil; document = nil
         if securityScoped { loadedURL?.stopAccessingSecurityScopedResource() }
         securityScoped = false; loadedURL = url
@@ -903,7 +915,7 @@ struct PDFReaderView: NSViewRepresentable {
         passwordField.stringValue = ""
         guard url.isFileURL else { showError("无法打开 PDF", "请选择本地 PDF 文件；查看器不会从远程地址载入文件。"); return }
         securityScoped = url.startAccessingSecurityScopedResource()
-        guard let pdf = PDFDocument(url: url) else {
+        guard let pdf = PDFNoteGutterDocument(url: url) else {
             showError("PDF 无法读取", "文件可能不可访问、已经移动或格式损坏。原文件没有被修改。")
             return
         }
@@ -1040,7 +1052,7 @@ struct PDFReaderView: NSViewRepresentable {
     private func noteMarginFrame(for page: PDFPage) -> CGRect {
         let rect = convert(pdfView.convert(page.readingSourceBounds(for: .cropBox), from: page), from: pdfView)
         if usesPageGutters {
-            guard notePageGutters.contains(page) else { return .zero }
+            guard page is PDFNoteGutterPage, (notePageGutters?.widthRatio ?? 0) > 0 else { return .zero }
             let sheet = convert(pdfView.convert(page.bounds(for: .cropBox), from: page), from: pdfView)
             return CGRect(x: rect.maxX, y: rect.minY, width: max(0, sheet.maxX - rect.maxX), height: rect.height)
         }
@@ -1091,7 +1103,7 @@ struct PDFReaderView: NSViewRepresentable {
             pdfView.displayMode = previous.1; fitMode = previous.2
             isApplyingFit = true; pdfView.scaleFactor = previous.3; isApplyingFit = false
         }
-        notePageGutters.restore(); noteInsetsNeedLayout = true
+        notePageGutters?.restore(); noteInsetsNeedLayout = true
         paperBookMode = enabled; flatBookMode = enabled ? flatBookMode : nil
         resetPageGesture(); pdfView.layoutDocumentView(); navigate(to: page, notifyParent: false)
         layoutPaperSurface(); refreshControls(); scheduleWorkspaceCapture()
@@ -1101,6 +1113,7 @@ struct PDFReaderView: NSViewRepresentable {
         invalidateSourcePress()
         cancelSourceQuotePreparation()
         clearQuoteFocusHighlight()
+        pendingNoteWidthTransition = false; clearNoteWidthTransition()
         awaitingSourceFocusProof = false
         navigationRequestID &+= 1; pageObservationID &+= 1; pendingNavigation = nil; pendingQuote = nil
     }
@@ -1208,7 +1221,7 @@ struct PDFReaderView: NSViewRepresentable {
         installingDocument = true
         resetPageGesture()
         if mode == .singlePage { fitMode = .page }
-        notePageGutters.restore(); noteInsetsNeedLayout = true
+        notePageGutters?.restore(); noteInsetsNeedLayout = true
         pdfView.displayMode = mode
         pdfView.layoutDocumentView()
         installingDocument = false
@@ -1466,7 +1479,7 @@ struct PDFReaderView: NSViewRepresentable {
         updateThumbnailTop()
     }
     private func updateThumbnailTop() {
-        let nextTop: CGFloat = header.isHidden ? 76 : 76 + (searchPanelHeight?.constant ?? 64) + 12
+        let nextTop = Self.windowChromeClearance + (header.isHidden ? 0 : (searchPanelHeight?.constant ?? 64) + 12)
         if let thumbnailTop, abs(thumbnailTop.constant - nextTop) > 0.5 { thumbnailTop.constant = nextTop; needsLayout = true }
     }
     override func layout() {
@@ -1478,6 +1491,14 @@ struct PDFReaderView: NSViewRepresentable {
         // SwiftUI can resize the representable before the nested stack/PDFView
         // has laid out. Always measure the settled child, including a first note.
         contentStack.layoutSubtreeIfNeeded()
+        let noteViewport = convert(pdfView.bounds, from: pdfView).intersection(bounds)
+        if let transition = noteWidthTransition,
+           [transition.frame.minX - noteViewport.minX, transition.frame.minY - noteViewport.minY,
+            transition.frame.width - noteViewport.width, transition.frame.height - noteViewport.height].contains(where: { abs($0) > 0.5 }) {
+            clearNoteWidthTransition()
+        }
+        let before = pendingNoteWidthTransition ? (noteWidthTransition?.presentedSheets ?? noteWidthSheets()) : []
+        pendingNoteWidthTransition = false
         let changedInsets = layoutNoteInsets()
         sourceCanvas.frame = bounds; sourceCanvas.needsDisplay = true
         scheduleVisiblePages()
@@ -1494,6 +1515,7 @@ struct PDFReaderView: NSViewRepresentable {
             }
             scheduleSourceHoverRefresh()
         }
+        if !before.isEmpty { presentNoteWidthTransition(in: noteViewport, before: before) }
         layoutPaperSurface()
         refreshControls()
     }
@@ -1502,43 +1524,117 @@ struct PDFReaderView: NSViewRepresentable {
         guard noteMarginTargetWidth != target else { return }
         pageCurl?.cancel(); pageCurl = nil; sourceCanvas.isHidden = false
         noteMarginTargetWidth = target; noteMarginAnimation?.invalidate(); noteMarginAnimation = nil
-        // At a continuous-page boundary PDFKit's destination may name the
-        // preceding page, even though currentPage and the visible text belong
-        // to the next one. Keep that exact viewport point in the displayed
-        // page's coordinates; replaying the raw destination changes its page.
-        if let destination = pdfView.currentDestination, let destinationPage = destination.page,
-           let page = pdfView.currentPage {
-            let point = destinationPage === page ? destination.point
-                : pdfView.convert(pdfView.convert(destination.point, from: destinationPage), to: page)
-            noteMarginDestination = PDFDestination(page: page, at: point)
-        } else { noteMarginDestination = nil }
-        guard !reduceReadingMotion, !reducedMotion, document != nil, bounds.width > 40 else {
-            noteMarginWidth = target; noteInsetsNeedLayout = true; needsLayout = true; return
+        noteMarginViewport = captureNoteMarginViewport()
+        if fitMode == .width || reduceReadingMotion || reducedMotion || document == nil || bounds.width <= 40 {
+            // Changing the display boxes more than once invalidates the PDF
+            // tiles still being drawn. Keep native fitting to a single layout.
+            pendingNoteWidthTransition = fitMode == .width && pdfView.currentPage != nil
+            noteMarginWidth = target
+            noteInsetsNeedLayout = true; needsLayout = true
+            return
         }
         let start = noteMarginWidth, began = ProcessInfo.processInfo.systemUptime
         let generation = documentGeneration
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-            guard let self, self.documentGeneration == generation else { timer.invalidate(); return }
-            let t = min(1, (ProcessInfo.processInfo.systemUptime - began) / 0.38)
-            let eased = t * t * (3 - 2 * t)
-            self.noteMarginWidth = start + (target - start) * eased
-            self.noteInsetsNeedLayout = true; self.needsLayout = true; self.layoutSubtreeIfNeeded()
-            self.scheduleVisiblePages()
-            if t >= 1 {
-                timer.invalidate(); self.noteMarginAnimation = nil
-                self.restoreNoteMarginViewport()
-                self.scheduleVisiblePages(); self.scheduleWorkspaceCapture()
-            }
+                guard let self, self.documentGeneration == generation else { timer.invalidate(); return }
+                let t = min(1, (ProcessInfo.processInfo.systemUptime - began) / 0.38)
+                let eased = t * t * (3 - 2 * t)
+                self.noteMarginWidth = start + (target - start) * eased
+                self.noteInsetsNeedLayout = true; self.needsLayout = true; self.layoutSubtreeIfNeeded()
+                self.scheduleVisiblePages()
+                if t >= 1 {
+                    timer.invalidate(); self.noteMarginAnimation = nil
+                    self.restoreNoteMarginViewport()
+                    self.scheduleVisiblePages(); self.scheduleWorkspaceCapture()
+                }
             }
         }
         noteMarginAnimation = timer; RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func captureNoteMarginViewport() -> NoteMarginViewport? {
+        guard let page = pdfView.currentPage else { return nil }
+        if fitMode == .width, readingDirection == .horizontal, let clip = observedClip {
+            let pageFrame = convert(pdfView.convert(page.readingSourceBounds(for: .cropBox), from: page), from: pdfView)
+            let visible = pageFrame.intersection(convert(clip.bounds, from: clip))
+            if !visible.isNull, visible.width > 1, visible.height > 1 {
+                let inset = min(40, visible.height * 0.25)
+                let visiblePoint = CGPoint(x: visible.minX + min(20, visible.width * 0.25),
+                                           y: isFlipped ? visible.minY + inset : visible.maxY - inset)
+                let pagePoint = pdfView.convert(pdfView.convert(visiblePoint, from: self), to: page)
+                let clipPoint = clip.convert(visiblePoint, from: self)
+                let offset = CGPoint(x: clipPoint.x - clip.bounds.minX, y: clipPoint.y - clip.bounds.minY)
+                return .init(page: page, point: pagePoint, offset: offset, navigationID: navigationRequestID)
+            }
+        }
+        // At a continuous-page boundary PDFKit's destination may name the
+        // preceding page, even though currentPage and the visible text belong
+        // to the next one. Keep that exact viewport point in the displayed
+        // page's coordinates; replaying the raw destination changes its page.
+        guard let destination = pdfView.currentDestination, let destinationPage = destination.page else { return nil }
+        let point = destinationPage === page ? destination.point
+            : pdfView.convert(pdfView.convert(destination.point, from: destinationPage), to: page)
+        return .init(page: page, point: point, offset: nil, navigationID: navigationRequestID)
+    }
+
+    private func noteWidthSheets(including pages: [PDFPage] = []) -> [PDFNoteWidthTransition.Sheet] {
+        var seen = Set<ObjectIdentifier>()
+        return (pages + pdfView.visiblePages).prefix(32).compactMap { page in
+            guard seen.insert(ObjectIdentifier(page)).inserted else { return nil }
+            let pageFrame = convert(pdfView.convert(page.readingSourceBounds(for: .cropBox), from: page), from: pdfView)
+            guard pageFrame.width > 1, pageFrame.height > 1,
+                  [pageFrame.minX, pageFrame.minY, pageFrame.maxX, pageFrame.maxY].allSatisfy(\.isFinite) else { return nil }
+            return .init(page: page, frame: pageFrame)
+        }
+    }
+
+    private func presentNoteWidthTransition(in viewport: CGRect, before: [PDFNoteWidthTransition.Sheet]) {
+        let after = noteWidthSheets(including: before.map(\.page))
+        guard let preview = PDFNoteWidthTransition(viewport: viewport, before: before, after: after,
+                                                   background: pdfView.backgroundColor, pixelScale: window?.backingScaleFactor ?? 1) else { return }
+        clearNoteWidthTransition()
+        noteWidthTransition = preview
+        addSubview(preview, positioned: .below, relativeTo: paperSurface)
+        preview.animate(duration: reduceReadingMotion || reducedMotion ? 0 : 0.24)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { [weak self, weak preview] in
+            guard let self, let preview, self.noteWidthTransition === preview else { return }
+            self.pdfView.displayIfNeeded()
+            self.pdfView.documentView?.displayIfNeeded()
+            self.clearNoteWidthTransition()
+        }
+    }
+
+    private func clearNoteWidthTransition() {
+        noteWidthTransition?.removeFromSuperview()
+        noteWidthTransition = nil
+    }
+
+    @discardableResult private func keepNoteMarginViewport(_ viewport: NoteMarginViewport) -> Bool {
+        guard viewport.navigationID == navigationRequestID, let document, document.index(for: viewport.page) != NSNotFound,
+              let offset = viewport.offset, let clip = observedClip else { return false }
+        // A horizontal gutter shifts every preceding sheet. Correct PDFKit's
+        // scroll offset before this layout is drawn, using the original point
+        // in the visible sheet and its position inside the clip.
+        let anchor = clip.convert(pdfView.convert(viewport.point, from: viewport.page), from: pdfView)
+        let origin = CGPoint(x: anchor.x - offset.x, y: anchor.y - offset.y)
+        guard origin.x.isFinite, origin.y.isFinite else { return false }
+        let constrained = clip.constrainBoundsRect(CGRect(origin: origin, size: clip.bounds.size)).origin
+        if abs(constrained.x - clip.bounds.minX) > 0.01 || abs(constrained.y - clip.bounds.minY) > 0.01 {
+            clip.scroll(to: constrained)
+            clip.enclosingScrollView?.reflectScrolledClipView(clip)
+        }
+        return true
+    }
+
     private func restoreNoteMarginViewport() {
-        guard let destination = noteMarginDestination else { return }
-        noteMarginDestination = nil
-        guard let page = destination.page, let document, document.index(for: page) != NSNotFound else { return }
+        guard let viewport = noteMarginViewport else { return }
+        noteMarginViewport = nil
+        guard viewport.navigationID == navigationRequestID else { return }
+        if fitMode == .width, keepNoteMarginViewport(viewport) { return }
+        let page = viewport.page
+        guard let document, document.index(for: page) != NSNotFound else { return }
+        let destination = PDFDestination(page: page, at: viewport.point)
         pdfView.go(to: destination)
         pdfView.layoutDocumentView()
         // go(to:) can clamp an anchor just outside its page. Keep the original
@@ -1551,7 +1647,7 @@ struct PDFReaderView: NSViewRepresentable {
             if origin.x.isFinite, origin.y.isFinite {
                 clip.scroll(to: origin); clip.enclosingScrollView?.reflectScrolledClipView(clip)
             }
-            if fitMode == .width, readingDirection == .vertical {
+            if fitMode == .width, readingDirection == .vertical, !usesPageGutters {
                 // A former paper-book inset can leave a negative horizontal
                 // destination. Preserve the reading height, while an exact
                 // fit-width page returns to the viewport's left edge.
@@ -1575,20 +1671,12 @@ struct PDFReaderView: NSViewRepresentable {
         }
         let overlayRail = scroll.scrollerStyle == .overlay ? max(12, scroll.verticalScroller?.bounds.width ?? 17) : 0
         let reserved = noteMarginWidth == 0 || usesPageGutters ? 0 : scaledNoteMarginWidth + overlayRail
-        var gutterPages: [PDFPage] = []
-        if usesPageGutters, noteMarginWidth > 0, let document {
-            for index in notePlacementsByPage.keys.sorted() where (notePlacementsByPage[index] ?? []).contains(where: { $0.1.sourceHash == sourceHash }) {
-                if let page = document.page(at: index - 1) { gutterPages.append(page) }
-            }
-            if let page = noteBindingPreview?.0, !gutterPages.contains(where: { $0 === page }) { gutterPages.append(page) }
-            if gutterPages.isEmpty, let page = pdfView.currentPage { gutterPages.append(page) }
-        }
         let reference = pdfView.currentPage.map { page -> CGFloat in
             let crop = page.readingSourceBounds(for: .cropBox)
             return abs(page.rotation) % 180 == 90 ? crop.height : crop.width
         } ?? 1
         let ratio = noteMarginWidth / max(1, widthFitScale * reference)
-        let changedGutters = notePageGutters.apply(pages: gutterPages, widthRatio: usesPageGutters ? ratio : 0)
+        let changedGutters = notePageGutters?.update(widthRatio: usesPageGutters ? ratio : 0) ?? false
         guard noteInsetsNeedLayout || changedGutters || abs(appliedNoteReservedWidth - reserved) > 0.1 else { return false }
         noteInsetsNeedLayout = false; appliedNoteReservedWidth = reserved
         scroll.automaticallyAdjustsContentInsets = reserved == 0 ? originalAutomaticInsets : false
@@ -1686,7 +1774,10 @@ struct PDFReaderView: NSViewRepresentable {
 
     @objc private func scaleChanged(_ notification: Notification) {
         requestPaperGeometry()
-        noteInsetsNeedLayout = true; needsLayout = true
+        if !isApplyingFit { clearNoteWidthTransition() }
+        if !isApplyingFit || !usesPageGutters || (noteMarginAnimation == nil && noteMarginViewport == nil) {
+            noteInsetsNeedLayout = true; needsLayout = true
+        }
         invalidateSourcePress()
         if !isApplyingFit, !installingDocument, pendingNavigation == nil, pendingWorkspaceMemory == nil { fitMode = .custom }
         refreshControls(); sourceCanvas.needsDisplay = true; scheduleWorkspaceCapture(); scheduleVisiblePages()
@@ -1695,6 +1786,7 @@ struct PDFReaderView: NSViewRepresentable {
 
     @objc private func pdfViewportScrolled(_ notification: Notification) {
         guard let clip = notification.object as? NSClipView, clip === observedClip else { return }
+        if NSApp.currentEvent?.type == .scrollWheel || NSApp.currentEvent?.type == .magnify { clearNoteWidthTransition() }
         sourceScrollQuietUntil = ProcessInfo.processInfo.systemUptime + 0.15
         invalidateSourcePress(); reportSourceHover(nil)
         layoutPaperSurface()
@@ -2191,7 +2283,8 @@ struct PDFReaderView: NSViewRepresentable {
     func shutdown() {
         cancelInlineSearch(); makeInlineAISearch = nil; onAISearch = nil
         resetKeywordAssistance(clearCache: true)
-        noteMarginAnimation?.invalidate(); noteMarginAnimation = nil
+        noteMarginAnimation?.invalidate(); noteMarginAnimation = nil; noteMarginViewport = nil
+        pendingNoteWidthTransition = false; clearNoteWidthTransition()
         pageCurl?.cancel(); pageCurl = nil
         pendingControlSnapshot = nil; lastControlSnapshot = nil
         memoryCaptureTask?.cancel(); captureWorkspaceMemory(deferDelivery: true); memoryCallback = nil; observedClip = nil
@@ -2200,7 +2293,7 @@ struct PDFReaderView: NSViewRepresentable {
         removePageScrollMonitor(); removeSourcePointerMonitor(); resetPageGesture()
         clearSearchState()
         NotificationCenter.default.removeObserver(self)
-        notePageGutters.restore()
+        notePageGutters?.restore()
         thumbnails.pdfView = nil; pdfView.document = nil; document = nil; callback = nil
         controller?.unbind(id: bindingID); controller = nil
         // An external scene/state change can dismantle this reader even while its
@@ -2399,7 +2492,7 @@ struct PDFReaderView: NSViewRepresentable {
                 selection.color = NSColor.systemTeal.withAlphaComponent(0.3)
                 self.pdfView.clearSelection()
                 self.quoteFocusHighlight = selection; self.updateSelectionHighlights()
-                self.pdfView.go(to: selection); self.refreshControls()
+                self.revealQuote(selection, on: page); self.refreshControls()
             } catch is CancellationError { return }
             catch {
                 guard self.documentGeneration == documentID, self.navigationRequestID == navigation,
@@ -2408,6 +2501,31 @@ struct PDFReaderView: NSViewRepresentable {
             }
         }
     }
+
+    private func revealQuote(_ selection: PDFSelection, on page: PDFPage) {
+        pdfView.go(to: selection)
+        if observedClip == nil { observePDFViewport() }
+        guard let clip = observedClip else { return }
+        let box = clip.convert(pdfView.convert(selection.bounds(for: page), from: page), from: pdfView)
+        guard box.width > 0, box.height > 0, box.minX.isFinite, box.minY.isFinite else { return }
+        let viewport = clip.bounds
+        let clearance = min(Self.windowChromeClearance, viewport.height / 4)
+        let depth = clip.isFlipped ? box.minY - viewport.minY : viewport.maxY - box.maxY
+        var position = viewport
+        // PDFKit can align the quotation at the very top of the clip, behind
+        // the window controls. Leave the surrounding reading view untouched.
+        position.origin.y += min(0, depth - clearance) * (clip.isFlipped ? 1 : -1)
+        if box.minX < viewport.minX {
+            position.origin.x = box.minX
+        } else if box.width <= viewport.width, box.maxX > viewport.maxX {
+            position.origin.x += box.maxX - viewport.maxX
+        }
+        let constrained = clip.constrainBoundsRect(position).origin
+        guard constrained != viewport.origin else { return }
+        clip.scroll(to: constrained)
+        clip.enclosingScrollView?.reflectScrolledClipView(clip)
+    }
+
     private func cancelSourceQuotePreparation() {
         sourceQuoteTask?.cancel(); sourceQuoteTask = nil
         if let run = sourceQuoteRun { onPreparationChanged?(.finished(run)) }; sourceQuoteRun = nil

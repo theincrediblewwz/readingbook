@@ -41,7 +41,7 @@ struct ReadingAtlasView: View {
             loadedKey = request; snapshot = result
         }
         .popover(isPresented: Binding(get: { inspectedID != nil }, set: { if !$0 { inspectedID = nil } })) {
-            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 340, height: 520) }
+            if let id = inspectedID { ObjectInspector(id: id, onClose: { inspectedID = nil }).environmentObject(store).frame(width: 340).readingFittedHeight(minimum: 220, maximum: 520) }
         }
     }
     private var sectionTitle: String { ["chapters": "章节与覆盖", "types": "内容类型", "time": "事件年代", "cooccurrence": "原文共现"][section] ?? "全书总览" }

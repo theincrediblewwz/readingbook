@@ -294,7 +294,7 @@ struct ReadingCompanionPanel: View {
                     Label("伴读", systemImage: "text.book.closed").font(.system(size: 16, weight: .semibold))
                     Spacer(minLength: 0)
                     if let onClose { Button(action: onClose) { Image(systemName: "xmark") }.buttonStyle(ReadingToolbarButtonStyle()).help("收起伴读") }
-                }.padding(.horizontal, 16).frame(height: 52)
+                }.padding(.horizontal, 16).frame(height: 52).readingPanelHeight("companion.header")
             }
             HStack(spacing: 8) {
                 HStack(spacing: 8) { companionSelectors }.fixedSize(horizontal: true, vertical: false)
@@ -312,8 +312,8 @@ struct ReadingCompanionPanel: View {
                                 value: ["companion.tools": geometry.size.width + 24])
                         }.allowsHitTesting(false)
                     }
-            }.padding(.horizontal, 16).padding(.bottom, 4)
-            if effectiveSection != "mentions" { companionCollectionBar }
+            }.padding(.horizontal, 16).padding(.bottom, 4).readingPanelHeight("companion.controls")
+            if effectiveSection != "mentions" { companionCollectionBar.readingPanelHeight("companion.collection") }
             ScrollViewReader { scroller in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
@@ -343,7 +343,7 @@ struct ReadingCompanionPanel: View {
                     if effectiveSection == "mentions" { objectSection }
                     else if effectiveSection == "references" { referenceSection }
                     else { layerSection }
-                }.padding(.horizontal, 16).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading).id("companion-start")
+                }.padding(.horizontal, 16).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading).id("companion-start").readingPanelHeight("companion.body")
             }
                 .onChange(of: layerPlan.primaryID) { _, id in
                     if panelActive, id != nil, effectiveSection != "mentions", effectiveSection != "references" {
@@ -356,7 +356,7 @@ struct ReadingCompanionPanel: View {
                 .onChange(of: scopeKey) { _, _ in if panelActive { scroller.scrollTo("companion-start", anchor: .top) } }
             }
             Divider().opacity(0.4)
-            companionFooter
+            companionFooter.readingPanelHeight("companion.footer", extra: 1)
         }
         .environment(\.markdownReadingStyle, "companion")
         .readingTextContext(.companion)
@@ -440,7 +440,7 @@ struct ReadingCompanionPanel: View {
           .init(id: "smaller", title: "缩小文字", detail: "只改变伴读文字，不改变原PDF缩放。", icon: "textformat.size.smaller", enabled: typography.style(for: .companion).pointSize > ReadingTextStyle.pointSizeRange.lowerBound),
           .init(id: "default", title: "恢复默认字号", detail: "恢复伴读的默认字体设置。", icon: "arrow.counterclockwise"),
           .init(id: "mentor", title: "老师伴读", detail: "对象介绍可补充背景；下一次对话先讲清意思与思路。", icon: store.queryAnswerStyle == .mentor ? "checkmark" : "sparkles"),
-          .init(id: "research", title: "原文考据", detail: "对象只显示当前范围出处；下一次对话区分明载、推断与未知。", icon: store.queryAnswerStyle == .research ? "checkmark" : "text.magnifyingglass") ]
+          .init(id: "research", title: "原文考据", detail: "对象只显示当前范围出处；纯阅读对话按预算独立核对引用片段，必要时反馈修正，会增加请求。", icon: store.queryAnswerStyle == .research ? "checkmark" : "text.magnifyingglass") ]
     }
     private var companionFooter: some View {
         HStack(spacing: 10) {
@@ -744,7 +744,7 @@ struct ReadingCompanionPanel: View {
             }
             Button { archiveHistoryBook = store.book } label: { Image(systemName: "folder").frame(width: 32, height: 32) }
                 .buttonStyle(ReadingQuietButtonStyle()).help("查看历史伴读文件夹，恢复或引用旧记录。").accessibilityLabel("历史伴读文件夹")
-        }.padding(.horizontal, 16).padding(.bottom, 4)
+        }.padding(.horizontal, 16).padding(.bottom, 4).readingPanelHeight("companion.controls")
     }
     @ViewBuilder private var objectSection: some View {
         if items.entities.isEmpty && items.events.isEmpty { empty("读到的人与事", detail: "这一页整理好的人物、地点和线索会留在这里。") }

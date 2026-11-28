@@ -53,11 +53,16 @@ public enum BookSchemeRuntime {
         }
         // A declaration pack is installed as a whole. Opting out of any new definition
         // requires deselecting its dependent view/method or importing a smaller pack.
+        let priorViews = Set(pending.before.views.map(\.id))
+        let keptViews = Set(next.views.map(\.id))
         for plugin in next.plugins {
-            if let prior = pending.before.plugins.first(where: { $0.id == plugin.id }), try encoded(prior) == encoded(plugin) { continue }
+            let prior = pending.before.plugins.first { $0.id == plugin.id }
+            if let prior, try encoded(prior) == encoded(plugin) { continue }
+            // An upgrade must not require the reader to restore a view deleted before preview.
+            let previouslyRemoved = Set(prior?.views.map(\.id) ?? []).subtracting(priorViews)
             guard plugin.types.allSatisfy({ t in next.types.contains { $0.id == t.id } }),
                   plugin.methods.allSatisfy({ m in next.methods.contains { $0.id == m.id } }),
-                  plugin.views.allSatisfy({ v in next.views.contains { $0.id == v.id } }) else {
+                  plugin.views.allSatisfy({ keptViews.contains($0.id) || previouslyRemoved.contains($0.id) }) else {
                 throw ReadingError.invalid("声明包 \(plugin.name) 需要完整定义；请保留包内项目，或放弃本次导入。")
             }
         }
@@ -137,11 +142,13 @@ public enum BookSchemeRuntime {
         project.bookSchemes = state
     }
 
-    public static func stagePlugin(_ manifest: PluginManifest, in project: inout BookProject) throws {
+    public static func stagePlugin(_ declaration: PluginManifest, in project: inout BookProject, typeBindings: [String: String] = [:]) throws {
         guard project.bookSchemes?.pending == nil else { throw ReadingError.invalid("请先处理当前待确认方案。") }
+        let resolution = try WorkbenchPack.resolve(declaration, in: project, choices: typeBindings)
+        let manifest = resolution.pack
         let before = BookSchemeConfiguration(project: project)
         var candidate = project
-        var notes = ["声明包只包含受限数据；不会安装或执行任意代码。"]
+        var notes = ["声明包只包含受限数据；不会安装或执行任意代码。"] + resolution.notes
         if let old = project.plugins.first(where: { $0.id == manifest.id }) {
             guard manifest.version > old.version else { throw ReadingError.invalid("同 ID 插件须提供更高版本；已有版本不会被覆盖。") }
             // Validate the incoming declaration through the existing install boundary,
@@ -178,17 +185,20 @@ public enum BookSchemeRuntime {
                 if let existing = candidate.methods.first(where: { $0.id == value.id }) { guard existing == value else { throw ReadingError.invalid("版本化方法 ID 冲突。") } }
                 else { candidate.methods.append(value) }
             }
-            candidate.views.removeAll { v in old.views.contains { $0.id == v.id } }
             for index in upgraded.views.indices {
                 upgraded.views[index].typeIDs = upgraded.views[index].typeIDs.map { typeMap[$0] ?? $0 }
-                let view = upgraded.views[index]
-                guard !candidate.views.contains(where: { $0.id == view.id }) else { throw ReadingError.invalid("升级视图与其他组件 ID 冲突：\(view.id)") }
-                candidate.views.append(view)
+                if var composition = upgraded.views[index].composition {
+                    for source in composition.sources.indices {
+                        composition.sources[source].typeIDs = composition.sources[source].typeIDs.map { typeMap[$0] ?? $0 }
+                    }
+                    upgraded.views[index].composition = composition
+                }
             }
+            notes += try reconcilePluginViews(from: old, to: &upgraded, in: &candidate)
             if var plan = candidate.plan { plan.methodIDs = plan.methodIDs.map { methodMap[$0] ?? $0 }; candidate.plan = plan }
-            candidate.plugins.removeAll { $0.id == old.id }; candidate.plugins.append(upgraded)
-            notes.append("\(old.name) v\(old.version) → v\(manifest.version)。改动的类型与方法使用新 ID；旧卡片与流程回执保留原引用。")
-            notes.append("已完成的单元不会重新计数；尚未完成的单元按采纳后的步骤继续。")
+            if let index = candidate.plugins.firstIndex(where: { $0.id == old.id }) { candidate.plugins[index] = upgraded }
+            notes.insert("\(old.name) v\(old.version) → v\(manifest.version)。", at: 1)
+            if !typeMap.isEmpty || !methodMap.isEmpty { notes.append("变更的类型和读书法使用新定义。已保存的卡片和流程回执仍引用原定义。") }
         } else { try PluginEngine.install(manifest, into: &candidate) }
         let next = BookSchemeConfiguration(project: candidate)
         try PluginEngine.validateSchemeConfiguration(next, in: project)
@@ -196,6 +206,41 @@ public enum BookSchemeRuntime {
         state.pending = BookSchemeProposal(title: "\(manifest.name) v\(manifest.version)", origin: "plugin", before: before, proposed: next, notes: notes)
         state.pending?.sourceFingerprint = try sourceFingerprint(project)
         project.bookSchemes = state
+    }
+
+    private static func reconcilePluginViews(from old: PluginManifest, to upgraded: inout PluginManifest,
+                                             in project: inout BookProject) throws -> [String] {
+        let previous = Dictionary(old.views.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let incoming = Dictionary(uniqueKeysWithValues: upgraded.views.map { ($0.id, $0) })
+        let present = Set(project.views.map(\.id))
+        let shared = Set(project.plugins.filter { $0.id != old.id }.flatMap { $0.views.map(\.id) })
+        var retained = Set<String>()
+        var notes: [String] = []
+        project.views = try project.views.compactMap { view in
+            guard let declaration = previous[view.id] else {
+                guard incoming[view.id] == nil else { throw ReadingError.invalid("升级无法使用「\(view.title)」的组件 ID（\(view.id)）。它已在本书使用，请修改新版声明中的 ID。") }
+                return view
+            }
+            if view != declaration || shared.contains(view.id) {
+                retained.insert(view.id)
+                let reason = view != declaration ? "本书已修改" : "本书其他声明包也在使用"
+                notes.append("保留「\(view.title)」（\(reason)）。")
+                return view
+            }
+            return incoming[view.id]
+        }
+        for index in upgraded.views.indices {
+            let view = upgraded.views[index]
+            if let declaration = previous[view.id] {
+                // Keep the last installed declaration as the ownership baseline.
+                // An upstream version matching a local edit must not claim it on uninstall.
+                if retained.contains(view.id) || !present.contains(view.id) { upgraded.views[index] = declaration }
+                if !present.contains(view.id) { notes.append("「\(declaration.title)」已从本书移除，升级后仍保持移除。") }
+            } else {
+                project.views.append(view)
+            }
+        }
+        return notes
     }
 
     private static func versionID(_ id: String, pluginID: String, version: Int) throws -> String {

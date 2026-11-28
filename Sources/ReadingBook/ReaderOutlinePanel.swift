@@ -103,7 +103,7 @@ struct ReaderOutlinePanel: View {
         VStack(spacing: 0) {
             Picker("阅读导航内容", selection: $bookmarksOnly) {
                 Text("目录").tag(false); Text("书签").tag(true)
-            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.bottom, 12)
+            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.bottom, 12).readingPanelHeight("outline.tabs")
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "magnifyingglass").readingSearchIcon()
                 TextField("搜索原文或章节", text: $query).readingSearchInput()
@@ -113,7 +113,7 @@ struct ReaderOutlinePanel: View {
                 }
             }.padding(.horizontal, 14).frame(minHeight: 46)
                 .background(Palette.accent.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-                .padding(.horizontal, 16).padding(.bottom, 12)
+                .padding(.horizontal, 16).padding(.bottom, 12).readingPanelHeight("outline.search", extra: 1)
             Divider().opacity(0.4)
             ScrollViewReader { proxy in
                 ScrollView {
@@ -129,7 +129,7 @@ struct ReaderOutlinePanel: View {
                         } else if (!query.isEmpty || bookmarksOnly) && visibleUnits.isEmpty {
                             Text(bookmarksOnly ? (query.isEmpty ? "还没有书签" : "没有匹配的书签") : "没有匹配的原文").font(.system(size: 14)).foregroundStyle(.secondary).padding(24)
                         }
-                    }.padding(8)
+                    }.padding(8).readingPanelHeight("outline.body")
                 }
                 .onChange(of: store.selectedUnitID) { _, id in
                     if !bookmarksOnly && query.isEmpty, let selectedOutlineID { proxy.scrollTo(selectedOutlineID, anchor: .center); return }

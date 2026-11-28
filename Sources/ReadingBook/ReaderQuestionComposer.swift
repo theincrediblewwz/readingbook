@@ -117,7 +117,7 @@ struct ReaderQuestionComposer: View {
                 Button(action: send) {
                     Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold)).frame(width: 26, height: 28)
                 }.buttonStyle(.borderedProminent).controlSize(.large)
-                    .disabled(!store.canStartQuery || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.canUseQueryScope(store.queryScope))
+                    .disabled(!store.canStartQuery || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.canUseCurrentQuerySource)
                     .help("按所选范围提问").accessibilityLabel("发送问题")
             }.frame(minHeight: 44, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.leading, resizeCorner == .bottomLeading ? 30 : 16)

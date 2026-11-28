@@ -7,10 +7,9 @@ struct ReadingBookApp: App {
     @StateObject private var typography = ReadingTypographySettings()
     var body: some Scene {
         Window("ReadingBook", id: "main") {
-            WorkspaceView().environmentObject(store).environmentObject(typography).modifier(ReadingPreferencesEnvironment())
+            ReadingStartupHost().environmentObject(store).environmentObject(typography).modifier(ReadingPreferencesEnvironment())
                 .background(FrostWindowAppearance())
                 .frame(minWidth: 800, minHeight: 600)
-                .task { await store.load() }
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified)

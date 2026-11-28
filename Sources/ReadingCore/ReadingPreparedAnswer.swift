@@ -28,14 +28,16 @@ public struct ReadingPreparedAnswer: Sendable {
     public let chatContext: ReadingChatContext
     public let history: [ChatMessage]
     public let referencedAnswers: [ReadingAnswerReference]
+    let explicitNoteSelection: Bool
 
     private init(project: BookProject, context: ReadingContext?, scope: ReadingQueryScope,
                  preferences: ReadingAnswerPreferences, snapshot: ReadingQuerySnapshot,
-                 chatContext: ReadingChatContext, history: [ChatMessage], referencedAnswers: [ReadingAnswerReference]) {
+                 chatContext: ReadingChatContext, history: [ChatMessage], referencedAnswers: [ReadingAnswerReference], explicitNoteSelection: Bool) {
         self.project = project; self.context = context; self.scope = scope
         self.preferences = preferences; self.snapshot = snapshot
         self.chatContext = chatContext; self.history = history
         self.referencedAnswers = referencedAnswers
+        self.explicitNoteSelection = explicitNoteSelection
     }
 
     public static func freeze(project: BookProject, scope: ReadingQueryScope, context: ReadingContext? = nil,
@@ -53,6 +55,7 @@ public struct ReadingPreparedAnswer: Sendable {
             preferences: preferences, snapshot: snapshot, chatContext: chatContext))
         try Task.checkCancellation()
         return Self(project: project, context: context, scope: scope, preferences: preferences,
-                    snapshot: snapshot, chatContext: chatContext, history: history, referencedAnswers: references)
+                    snapshot: snapshot, chatContext: chatContext, history: history, referencedAnswers: references,
+                    explicitNoteSelection: documentIDs != nil)
     }
 }

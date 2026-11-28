@@ -147,7 +147,12 @@ final class ProviderStreamingTests: XCTestCase {
     }
     func testTruncatedFinishReasonStillFailsNormalProviderValidation() async throws {
         StreamingFixtureProtocol.chunks = [try event(["content": "截断结果"], finish: "length")]
-        do { _ = try await ProviderClient.perform(prepared(), configuration: configuration()); XCTFail("Length is not completion") }
-        catch { XCTAssertTrue(error.localizedDescription.contains("截断")) }
+        let request = prepared()
+        let reservation = try request.budgetReservation()
+        do { _ = try await ProviderClient.perform(request, configuration: configuration()); XCTFail("Length is not completion") }
+        catch {
+            XCTAssertEqual((error as? ProviderClient.OutputLimit)?.tokenCost, reservation)
+            XCTAssertTrue(error.localizedDescription.contains("截断"))
+        }
     }
 }

@@ -11,7 +11,7 @@ struct QueryAttachmentsControl: View {
     @State private var historyFolderID: String?
     @State private var owner: WorkspacePickerOwner?
     @StateObject private var browser = ReaderRecordBrowserState()
-    private var count: Int { (store.queryScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count + (store.queryInteractionMode == .functional ? store.queryAuthorizedNodes.count : 0) }
+    private var count: Int { (store.queryReadingScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count + (store.queryInteractionMode == .functional ? store.queryAuthorizedNodes.count : 0) }
     var body: some View {
         Button { owner = WorkspacePickerOwner(store: store); presented.toggle() } label: {
             Label(count == 0 ? "附加内容" : "附加 \(count) 项", systemImage: "paperclip")
@@ -34,7 +34,7 @@ struct QueryAttachmentsControl: View {
             ReaderRecordGroupingBar(state: browser).padding(.horizontal, 16).padding(.bottom, 8)
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    if store.queryScope != .notes {
+                    if store.queryReadingScope != .notes {
                         HStack { Text("笔记正文").font(.subheadline.weight(.semibold)); Spacer(); ReaderFolderControl(kind: .notes, selection: $noteFolderID) }
                         if let current = store.selectedDocumentID, store.book?.activeDocuments.contains(where: { $0.id == current }) == true {
                             Button("附加正在编辑的笔记") { if owner?.matches(store) == true { store.setQueryAttachedDocument(current, included: true) } }.buttonStyle(ReadingQuietButtonStyle())
@@ -63,7 +63,7 @@ struct QueryAttachmentsControl: View {
                                 selection: Binding(get: { store.queryReferencedAnswerIDs.contains(reference.id) }, set: { included in
                                     guard owner?.matches(store) == true else { return }; store.setReferencedAnswer(reference.id, included: included)
                                 })) {
-                                ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(reference.content, bookID: store.bookID ?? "", project: store.book), presentationActiveOverride: true)
+                                ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(reference.content, bookID: store.bookID ?? "", project: store.book, compact: true), presentationActiveOverride: true)
                             }
                         }
                     }

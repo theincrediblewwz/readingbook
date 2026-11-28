@@ -73,7 +73,7 @@ import ReadingCore
     func cancelActive() { task?.cancel(); task = nil; generation = UUID() }
     func reset() { cancelActive(); questions = []; owner = ""; attempted = false; occupied = false; loaded = false; loading = false }
     func refresh(store: AppStore, active: Bool, eligible: Bool) {
-        let key = store.collectionOwnerKey + "|" + store.queryScope.rawValue + "|" + (store.selectedUnitID ?? "") + "|" + store.currentQueryPreferences.contextIdentity + "|" + store.settings.baseURL + "|" + store.settings.model
+        let key = store.collectionOwnerKey + "|" + store.querySuggestionSourceKey + "|" + store.currentQueryPreferences.contextIdentity + "|" + store.settings.baseURL + "|" + store.settings.model
         if key != owner { reset(); owner = key }
         let cache = ReadingSuggestionCache.shared, cacheRoot = store.libraryRootURL
         if !eligible {
@@ -101,7 +101,7 @@ import ReadingCore
         guard active, !attempted, !store.isQueryBusy, !store.storageState.working,
               !store.settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let book = store.book else { return }
         attempted = true
-        let context = store.queryReadingContext, scope = store.queryScope, documents = store.queryDocumentIDs.map { $0.sorted() }
+        let context = store.queryReadingContext, scope = store.queryReadingScope, documents = store.queryDocumentIDs.map { $0.sorted() }
         let root = store.libraryRootURL, coordinator = store.sharedAIRequests, limit = store.aiConcurrencyLimit
         var settings = store.settings; settings.transportSessionID = "readingbook-" + book.id + "-questions"
         let apiKey = store.apiKey, token = generation

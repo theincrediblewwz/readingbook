@@ -3,6 +3,21 @@
   'use strict';
   const md = global.markdownit({ html: false, linkify: true, typographer: false, breaks: false });
   const escape = md.utils.escapeHtml;
+  const scanDelims = md.inline.State.prototype.scanDelims;
+  const cjkBefore = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u;
+  const cjkAfter = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+  // Adapt double-star boundaries in answers. Delimiter balancing and token
+  // offsets still use the original text, including escapes, code, and math.
+  md.inline.State.prototype.scanDelims = function (start, canSplitWord) {
+    const result = scanDelims.call(this, start, canSplitWord);
+    if (!this.env.answerEmphasis || this.src[start] !== '*' || result.length !== 2) return result;
+    const end = start + result.length;
+    const before = this.src.slice(Math.max(0, start - 2), start);
+    const after = this.src.slice(end, Math.min(end + 2, this.posMax));
+    if (cjkBefore.test(before) && /^[\p{Ps}\p{Pi}]/u.test(after)) result.can_open = true;
+    if (/[\p{Pe}\p{Pf}。！？、，；：…]$/u.test(before) && cjkAfter.test(after)) result.can_close = true;
+    return result;
+  };
   // Hide only ReadingBook's standalone provenance marker. HTML stays disabled;
   // code blocks/inline code and every other user comment remain literal. Token
   // line/source offsets still refer to the original, unmodified Markdown.
@@ -134,6 +149,13 @@
       token.attrSet('title', '请使用书籍内部引用；不直接打开本机相对路径');
     }
     token.attrSet('rel', 'noreferrer noopener');
+    const title = token.attrGet('title') || '';
+    if (/^readingbook:\/\/book\/[^/]+\/(document|message)\/[^/?#]+$/i.test(href) && title.startsWith('readingbook-citation:')) {
+      const label = title.slice('readingbook-citation:'.length);
+      token.attrSet('class', ((token.attrGet('class') || '') + ' reference-citation').trim());
+      token.attrSet('title', label + '（点击打开）');
+      token.attrSet('aria-label', '查看' + label + '，点击打开');
+    }
     return defaultLink(tokens, index, options, env, renderer);
   };
   function relativeImage(source) {
@@ -231,7 +253,8 @@
       const attributes = settings.sourceText === source && !source.includes('\0') ? ' data-source-start="0" data-source-end="' + source.length + '" data-source-block-start="0" data-source-block-end="' + source.length + '"' : '';
       return '<div class="source-plain"' + attributes + '>' + escape(source).replace(/\r/g, '&#13;') + '</div>';
     }
-    const env = { allowImages: !!settings.allowImages, revision: Number(settings.revision) || 0, headings: Object.create(null) };
+    const env = { allowImages: !!settings.allowImages, revision: Number(settings.revision) || 0, headings: Object.create(null),
+      answerEmphasis: settings.readingContext === 'conversation' || settings.readingContext === 'companion' };
     const tokens = md.parse(source, env);
     prepareSourceMap(tokens, source, typeof settings.sourceText === 'string' && settings.sourceText === source);
     let html = md.renderer.render(tokens, md.options, env);
@@ -501,7 +524,7 @@
     global.requestAnimationFrame(() => global.requestAnimationFrame(() => {
       if (request !== sourceFocusRequest || request.revision !== currentRevision || !node.isConnected) return;
       const rect = node.getBoundingClientRect(), parent = document.getElementById('content').getBoundingClientRect();
-      global.webkit?.messageHandlers?.readingbookSourceFocus?.postMessage({ y: Math.max(0, rect.top - parent.top - 12), height: rect.height + 24, revision: request.revision });
+      global.webkit?.messageHandlers?.readingbookSourceFocus?.postMessage({ id: request.id, y: Math.max(0, rect.top - parent.top - 12), height: rect.height + 24, revision: request.revision });
     }));
   }
   function focusDecoration(id) {
@@ -516,14 +539,18 @@
     // A later progressive batch applies this same revision-bound request.
     return true;
   }
+  function contentHeight() {
+    const rect = document.getElementById('content').getBoundingClientRect();
+    return rect.width > 1 ? Math.ceil(rect.height + 2) : null;
+  }
   let heightScheduled = false;
   function reportHeight() {
     if (heightScheduled || !global.document) return;
     heightScheduled = true;
     global.requestAnimationFrame(() => {
       heightScheduled = false;
-      const height = Math.ceil(document.getElementById('content').getBoundingClientRect().height + 2);
-      global.webkit?.messageHandlers?.readingbookSize?.postMessage({ height, revision: currentRevision });
+      const height = contentHeight();
+      if (height !== null) global.webkit?.messageHandlers?.readingbookSize?.postMessage({ height, revision: currentRevision });
     });
   }
   function render(markdown, options) {
@@ -554,6 +581,9 @@
     });
     reportHeight();
     document.fonts?.ready.then(reportHeight);
+    // A newly attached preview may wait for a display frame. Give its host
+    // the first size in the render result; observers can refine it later.
+    return contentHeight();
   }
   global.ReadingBookMarkdown = Object.freeze({ render, renderHTML, focusDecoration, updateDecorations, updatePresentation });
   if (global.document) {

@@ -671,7 +671,8 @@ private struct CompanionScopePreparation: Sendable {
         guard let anchor = readingExperienceIndex.anchors.first(where: { $0.id == id }) else { return }
         focusedReadingAnchorID = anchor.id; sourceReadingSelection = nil; readingContextDocumentID = nil
         selectedObjectID = readingExperienceIndex.mentions.first { $0.anchorID == id }?.targetID
-        readingCompanionSection = selectedObjectID == nil ? "layers" : "mentions"; readingCompanionVisible = true; readingCompanionTab = "companion"
+        readingCompanionSection = selectedObjectID == nil ? "layers" : "mentions"
+        revealReadingCompanion(tab: "companion")
     }
     /// Opening a conversation is an explicit selection of the card's original
     /// anchor, not a request to read whichever native selection remains behind
@@ -691,20 +692,31 @@ private struct CompanionScopePreparation: Sendable {
             book.entities.contains(where: { $0.id == id }) || book.events.contains(where: { $0.id == id }) ? id : nil
         }
         focusedReadingAnchorID = anchor.id
-        queryScope = .selection; readingCompanionVisible = true; readingCompanionTab = "chat"
+        queryScope = .selection
         queryComposerDraft.text = question
+        revealReadingCompanion(tab: "chat")
         return true
     }
     func focusReadingAnchor(_ id: String) {
         guard let book, let anchor = readingExperienceIndex.anchors.first(where: { $0.id == id }) ?? book.readingExperience?.anchors.first(where: { $0.id == id }) else { return }
-        guard (try? ReadingExperienceRuntime.resolve(anchor, in: book)) != nil else { readingExperienceError = "此处引用已失效，请核对原文版本。"; return }
-        navigateToUnit(anchor.unitID)
-        if !readingExperienceIndex.anchors.contains(where: { $0.id == id }) { readingExperienceIndex.anchors.append(anchor) }
-        focusedReadingAnchorID = id; route = "reader"
+        focusReadingAnchor(anchor)
     }
-    func followReadingEvidence(_ evidence: Evidence) {
+    private func focusReadingAnchor(_ anchor: SourceAnchor, from card: SpatialEvidenceCard? = nil, browsing: TimelineBrowsingMemory? = nil) {
         guard let book else { return }
-        navigateToUnit(evidence.unitID); route = "reader"
+        guard (try? ReadingExperienceRuntime.resolve(anchor, in: book)) != nil else { readingExperienceError = "此处引用已失效，请核对原文版本。"; return }
+        navigateToEvidenceUnit(anchor.unitID, from: card, browsing: browsing)
+        if !readingExperienceIndex.anchors.contains(where: { $0.id == anchor.id }) { readingExperienceIndex.anchors.append(anchor) }
+        focusedReadingAnchorID = anchor.id
+    }
+    func followReadingEvidence(_ destination: ReadingEvidenceDestination, from card: SpatialEvidenceCard? = nil, browsing: TimelineBrowsingMemory? = nil) {
+        switch destination {
+        case .quotation(let evidence): followReadingEvidence(evidence, from: card, browsing: browsing)
+        case .anchor(let anchor): focusReadingAnchor(anchor, from: card, browsing: browsing)
+        }
+    }
+    func followReadingEvidence(_ evidence: Evidence, from card: SpatialEvidenceCard? = nil, browsing: TimelineBrowsingMemory? = nil) {
+        guard let book, book.units.contains(where: { $0.id == evidence.unitID }) else { return }
+        navigateToEvidenceUnit(evidence.unitID, from: card, browsing: browsing)
         if let anchor = try? ReadingExperienceRuntime.createAnchor(sourceHash: book.sourceHash, unitID: evidence.unitID, quote: evidence.quote, in: book) {
             if !readingExperienceIndex.anchors.contains(where: { $0.id == anchor.id }) { readingExperienceIndex.anchors.append(anchor) }
             focusedReadingAnchorID = anchor.id
@@ -718,8 +730,13 @@ private struct CompanionScopePreparation: Sendable {
         if let documentID = readingContextDocumentID { queryScope = .notes; queryDocumentIDs = [documentID] }
         else if sourceReadingSelection != nil || selectedSourceAnchor != nil { queryScope = .selection }
         else { queryScope = .page }
-        if route == "reader" { readingCompanionTab = "chat"; readingCompanionVisible = true }
+        if route == "reader" { revealReadingCompanion(tab: "chat") }
         else { requestedWorkspaceRoute = "query" }
+    }
+    private func revealReadingCompanion(tab: String) {
+        readingCompanionTab = tab
+        readingCompanionVisible = true
+        readingCompanionRevealRequest = UUID()
     }
     func newReadingNote(title: String, markdown: String, anchorIDs: [String]) {
         guard let book, !editorDirty, !isBusy else { errorMessage = "请先保存当前草稿或等待任务结束。"; return }

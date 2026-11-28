@@ -169,9 +169,12 @@ struct SentenceTranslationCard: View {
     // may otherwise retain the earlier View's true Boolean until reconciliation.
     var automaticHoverState: ReaderInlineState? = nil
     var automaticHoverActive = false
+    var translateRequest: UInt64 = 0
+    var showsTranslateButton = true
     var body: some View {
         SentenceTranslationCardBody(state: store.sentenceTranslation, anchor: anchor, fallbackMarkdown: fallbackMarkdown,
-            automaticHoverState: automaticHoverState, automaticHoverActive: automaticHoverActive)
+            automaticHoverState: automaticHoverState, automaticHoverActive: automaticHoverActive,
+            translateRequest: translateRequest, showsTranslateButton: showsTranslateButton)
             .id(store.sentenceTranslation.key(anchor: anchor, store: store))
     }
 }
@@ -190,6 +193,8 @@ private struct SentenceTranslationCardBody: View {
     let automaticHoverState: ReaderInlineState?
     /// Also invalidates this value view when its parent's pointer state changes.
     let automaticHoverActive: Bool
+    let translateRequest: UInt64
+    let showsTranslateButton: Bool
     private var key: String { state.key(anchor: anchor, store: store) }
     private var canAutomaticallyTranslate: Bool {
         panelActive && automaticHoverTranslation && automaticHoverActive && automaticHoverState?.automaticTranslationActive == true &&
@@ -237,8 +242,10 @@ private struct SentenceTranslationCardBody: View {
                 if dwell.pending != nil, canAutomaticallyTranslate {
                     Text("停留一秒后翻译…").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
-                Button { showTranslation() } label: { Label("翻译这句", systemImage: "character.bubble") }
-                    .buttonStyle(ReadingToolbarButtonStyle()).help("生成后保存在本书，下次直接读取")
+                if showsTranslateButton {
+                    Button { showTranslation() } label: { Label("翻译这句", systemImage: "character.bubble") }
+                        .buttonStyle(ReadingToolbarButtonStyle()).help("生成后保存在本书，下次直接读取")
+                }
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
             .readingTextContext(.companion)
@@ -261,6 +268,7 @@ private struct SentenceTranslationCardBody: View {
                 if !tabWasChosen { selectedTab = "translation" }
                 state.load(anchor: anchor, store: store, generate: true)
             }
+            .onChange(of: translateRequest, initial: true) { _, value in if value > 0 { showTranslation() } }
             .onChange(of: entry?.markdown != nil) { _, available in
                 if available, canAutomaticallyTranslate, !tabWasChosen { selectedTab = "translation" }
             }

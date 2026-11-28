@@ -19,6 +19,34 @@ final class PDFReadingStructureTests: XCTestCase {
         XCTAssertEqual(PDFReadingStructure.boundaries(in: prepared, peers: peers.compactMap { PDFReadingStructure.edgeDescriptor(in: $0) }), cuts)
     }
 
+    func testCrossPageEventCardUsesTheBodyOfEachSavedPassage() throws {
+        let bodies = ["上一段记下水势。", "调查人员在营中找到一册", "航行记录。之后便把它交给船长。"]
+        let units = bodies.enumerated().map { index, body in
+            SourceUnit(id: "page-\(index + 1)", order: index, chapter: "河流调查", page: index + 1, lineEnd: 3,
+                       text: "河流调查记录\n" + body + "\n\(index + 1)")
+        }
+        let book = BookProject(id: "field-notes", title: "河流调查", originalName: "field-notes.pdf",
+                               sourceHash: "field-notes-hash", units: units)
+        let saved = units.dropFirst().map { Evidence(unitID: $0.id, quote: $0.text) }
+        let card = ReadingEvidenceExcerpt.eventCardSources(saved.map(ReadingEvidenceDestination.quotation),
+            matching: "调查人员发现航行记录", preferred: saved[0], in: book)
+        XCTAssertEqual(card.map(\.evidence.quote), Array(bodies.dropFirst()))
+        for (source, unit) in zip(card, units.dropFirst()) {
+            guard case .anchor(let anchor) = source else { XCTFail("预览必须保持原来的位置"); return }
+            XCTAssertEqual(source.locators(in: unit).full, "第 \(unit.page ?? 0) 页 · 行 2")
+            XCTAssertEqual(try ReadingExperienceRuntime.resolve(anchor, in: book).range.location, "河流调查记录\n".utf16.count)
+        }
+        var textBook = book
+        textBook.originalName = "field-notes.txt"
+        XCTAssertEqual(ReadingEvidenceExcerpt.eventCardSources(saved.map(ReadingEvidenceDestination.quotation),
+            matching: "调查人员发现航行记录", in: textBook).map(\.evidence), saved)
+        var numberedYear = book
+        numberedYear.units[1].text = "河流调查记录\n记录注明年份\n1815"
+        let dated = Evidence(unitID: units[1].id, quote: numberedYear.units[1].text)
+        let year = ReadingEvidenceExcerpt.eventCardSources([.quotation(dated)], matching: "记录年份", in: numberedYear)
+        XCTAssertEqual(year.first?.evidence.quote, "记录注明年份\n1815")
+    }
+
     func testEdgesRequireTwoSameSideByteExactPeers() {
         let header = "阅读札记"
         let text = header + "\n正文继续。"

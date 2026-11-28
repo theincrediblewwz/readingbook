@@ -37,7 +37,8 @@ public enum ControlledKnowledgeRuntime {
         if requiresReceipts { try SmartReadingRuntime.requireAnalysisAuthority(unitIDs: allowedUnitIDs, in: project) }
         let counts = [(changes.types ?? []).count, (changes.entities ?? []).count, (changes.events ?? []).count, (changes.relations ?? []).count,
                       (changes.anchors ?? []).count, (changes.presences ?? []).count, (changes.participations ?? []).count, (changes.eventMetadata ?? []).count,
-                      (changes.relationMetadata ?? []).count, (changes.layers ?? []).count, (changes.alignments ?? []).count]
+                      (changes.relationMetadata ?? []).count, (changes.layers ?? []).count, (changes.alignments ?? []).count,
+                      (changes.eventPlaceLinks ?? []).count]
         guard counts.allSatisfy({ $0 <= 128 }), counts.reduce(0, +) <= 256 else { throw ControlledChangeError.invalid("单个知识批次最多256项，每类最多128项。") }
         let metadataIDs = (changes.eventMetadata ?? []).map(\.eventID)
         guard Set(metadataIDs).count == metadataIDs.count else { throw ControlledChangeError.invalid("eventMetadata中每个eventID只能提交一条。") }
@@ -52,6 +53,20 @@ public enum ControlledKnowledgeRuntime {
         try registerNew(changes.newEventIDs, records: (changes.events ?? []).map(\.id), existing: Set(project.events.map(\.id)), kind: "event", map: &identity)
         try registerNew(changes.newRelationIDs, records: (changes.relations ?? []).map(\.id), existing: Set(project.relations.map(\.id)), kind: "relation", map: &identity)
         let units = Dictionary(project.units.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if let links = changes.eventPlaceLinks, !links.isEmpty {
+            guard Set(links.map(\.eventID)).isDisjoint(with: (changes.events ?? []).map(\.id)) else {
+                throw ControlledChangeError.invalid("同一事件请只用eventPlaceLinks补地点，或提交完整events记录。")
+            }
+            let issues = ReadingEventPlaceLinks.issues(links, in: project, admits: { proof in
+                allowedUnitIDs.contains(proof.unitID) && units[proof.unitID].map { SourceTextLiteral.contains(proof.quote, in: $0.text) } == true
+            }, path: "/batch/knowledge/eventPlaceLinks")
+            if !issues.isEmpty { throw ReadingToolArgumentError(issues: issues, rawArguments: nil) }
+            for link in links {
+                if let index = project.events.firstIndex(where: { $0.id == link.eventID }) {
+                    project.events[index].placeIDs = union(project.events[index].placeIDs, link.placeIDs)
+                }
+            }
+        }
         func evidence(_ values: [Evidence]) throws {
             guard !values.isEmpty, values.count <= 64, Set(values).count == values.count else { throw ControlledChangeError.invalid("知识事实须有不重复的原文证据。") }
             for value in values {
@@ -156,9 +171,20 @@ public enum ControlledKnowledgeRuntime {
             try appendImmutable(participation, to: &temporal.participations)
         }
         let allAnchors = Dictionary(((project.readingExperience?.anchors ?? []) + temporal.anchors).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for var metadata in changes.eventMetadata ?? [] {
+        // Distinct proposal aliases can name the same canonical quotation.
+        // Raw duplicate IDs still go through normal storage validation.
+        let identities = identity
+        func resolvedAnchors(_ ids: [String]) -> [String] {
+            let resolved = ids.map(identities.resolve)
+            return Set(ids).count == ids.count ? union([], resolved) : resolved
+        }
+        let needsAreaPlaces = (changes.eventMetadata ?? []).contains { $0.area != nil }
+        let areaPlaces = needsAreaPlaces ? Dictionary(project.entities.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
+        let areaAdmitted = needsAreaPlaces ? try TemporalKnowledgeRuntime.objectIDs(in: project, boundary: .init(allowedUnitIDs: allowedUnitIDs)) : []
+        for (index, supplied) in (changes.eventMetadata ?? []).enumerated() {
+            var metadata = supplied
             metadata.eventID = identity.resolve(metadata.eventID); metadata.typeID = metadata.typeID.map(identity.resolve); metadata.parentEventID = metadata.parentEventID.map(identity.resolve)
-            metadata.sourceAnchorIDs = metadata.sourceAnchorIDs.map(identity.resolve)
+            metadata.sourceAnchorIDs = resolvedAnchors(metadata.sourceAnchorIDs)
             guard !metadata.sourceAnchorIDs.isEmpty, metadata.sourceAnchorIDs.count <= 64,
                   Set(metadata.sourceAnchorIDs).count == metadata.sourceAnchorIDs.count else {
                 throw ControlledChangeError.invalid("eventMetadata须用1–64个不重复的sourceAnchorIDs引用真实原文锚点。")
@@ -171,13 +197,70 @@ public enum ControlledKnowledgeRuntime {
                 extent.sourceText = ReadingTemporalSourceText.canonical(extent.sourceText, anchors: metadata.sourceAnchorIDs.compactMap { allAnchors[$0] })
                 metadata.extent = extent
             }
+            if var day = metadata.recordedDay {
+                day.sourceAnchorID = resolvedAnchors([day.sourceAnchorID]).first ?? day.sourceAnchorID
+                guard let source = allAnchors[day.sourceAnchorID], allowedUnitIDs.contains(source.unitID) else {
+                    throw ControlledChangeError.denied("eventMetadata[\(index)].recordedDay.sourceAnchorID 须引用本次获准的原文锚点。")
+                }
+                day.text = ReadingTemporalSourceText.canonical(day.text, anchors: [source])
+                metadata.recordedDay = day
+            }
+            if var inference = metadata.inferredDate {
+                let path = "eventMetadata[\(index)].inferredDate"
+                guard metadata.extent?.hasCalendarDate != true else {
+                    throw ControlledChangeError.conflict("\(path) 仅用于补充没有记录日期的事件。")
+                }
+                inference.sourceAnchorIDs = resolvedAnchors(inference.sourceAnchorIDs)
+                let sources = inference.sourceAnchorIDs.compactMap { allAnchors[$0] }
+                guard sources.count == inference.sourceAnchorIDs.count, !sources.isEmpty, sources.count <= 64,
+                      Set(inference.sourceAnchorIDs).count == sources.count,
+                      sources.allSatisfy({ allowedUnitIDs.contains($0.unitID) }) else {
+                    throw ControlledChangeError.denied("\(path).sourceAnchorIDs 须引用本轮已获准、支持日期推测的原文锚点。")
+                }
+                inference.extent.sourceText = ReadingTemporalSourceText.canonical(inference.extent.sourceText, anchors: sources)
+                try TemporalKnowledgeRuntime.validateInferredDate(inference.extent)
+                metadata.inferredDate = inference
+            }
+            if var area = metadata.area {
+                let path = "eventMetadata[\(index)].area"
+                area.placeIDs = area.placeIDs.map(identity.resolve)
+                area.sourceAnchorIDs = resolvedAnchors(area.sourceAnchorIDs)
+                guard areaAdmitted.contains(metadata.eventID) else {
+                    throw ControlledChangeError.denied("\(path) 所属事件超出获准原文。")
+                }
+                let anchors = area.sourceAnchorIDs.compactMap { allAnchors[$0] }
+                guard !anchors.isEmpty, anchors.count <= 8, Set(area.sourceAnchorIDs).count == anchors.count,
+                      anchors.count == area.sourceAnchorIDs.count, anchors.allSatisfy({ allowedUnitIDs.contains($0.unitID) }) else {
+                    throw ControlledChangeError.denied("\(path).sourceAnchorIDs 须引用1–8处已获准的不同原文锚点。")
+                }
+                // Naming a vertex in this explicit geographic relation is a
+                // place role, just as event.placeIDs is. A user-defined type
+                // keeps that role even after its proposal alias is remapped.
+                guard (3...16).contains(area.placeIDs.count), Set(area.placeIDs).count == area.placeIDs.count,
+                      area.placeIDs.allSatisfy({ areaAdmitted.contains($0) && areaPlaces[$0] != nil }) else {
+                    throw ControlledChangeError.invalid("\(path).placeIDs 须沿外圈依次引用3–16个当前获准的不同地点实体；首尾不用重复。")
+                }
+                let places = area.placeIDs.compactMap { areaPlaces[$0] }
+                let quotes = anchors.map(\.quote)
+                for (offset, place) in places.enumerated() where !area.citesPlace(name: place.name, aliases: place.aliases, in: quotes) {
+                    throw ControlledChangeError.invalid("\(path).placeIDs[\(offset)] 的地点\(place.name)未见于这块区域的原文锚点。请补相应原句或缩小范围。")
+                }
+                let ring = places.compactMap { place -> SpatialCoordinate? in
+                    guard let lat = place.latitude, let lon = place.longitude else { return nil }
+                    return .init(latitude: lat, longitude: lon)
+                }
+                guard ring.count == area.placeIDs.count, SpatialAreaGeometry.labelCoordinate(ring) != nil else {
+                    throw ControlledChangeError.invalid("\(path).placeIDs 须能用已有参考坐标围出不交叉的区域。请核对外圈次序；只有一条行动线时保留路线。")
+                }
+                metadata.area = area
+            }
             try enrichEventMetadata(metadata, in: &temporal.eventMetadata)
         }
         let spatialAdmitted = (changes.relationMetadata ?? []).contains { $0.spatial != nil }
             ? try TemporalKnowledgeRuntime.objectIDs(in: project, boundary: KnowledgeReadBoundary(allowedUnitIDs: allowedUnitIDs)) : []
         for var metadata in changes.relationMetadata ?? [] {
             metadata.id = identity.resolve(metadata.id); metadata.relationID = identity.resolve(metadata.relationID)
-            metadata.sourceAnchorIDs = metadata.sourceAnchorIDs.map(identity.resolve)
+            metadata.sourceAnchorIDs = resolvedAnchors(metadata.sourceAnchorIDs)
             if var spatial = metadata.spatial {
                 spatial.actorIDs = spatial.actorIDs.map(identity.resolve); spatial.viaPlaceIDs = spatial.viaPlaceIDs.map(identity.resolve)
                 spatial.eventID = spatial.eventID.map(identity.resolve)
@@ -230,7 +313,8 @@ public enum ControlledKnowledgeRuntime {
     /// for any existing-record patch; all provenance is validated afterwards.
     private static func enrichEventMetadata(_ value: EventTemporalMetadata, in values: inout [EventTemporalMetadata]) throws {
         guard let index = values.firstIndex(where: { $0.eventID == value.eventID }) else { values.append(value); return }
-        var old = values[index]
+        let existing = values[index]
+        var old = existing
         func filling<T: Equatable>(_ before: T?, _ after: T?, field: String) throws -> T? {
             guard before == nil || after == nil || before == after else {
                 throw ControlledChangeError.conflict("事件\(value.eventID)的\(field)与已有资料冲突；保留原值，请先核对。")
@@ -240,6 +324,12 @@ public enum ControlledKnowledgeRuntime {
         old.typeID = try filling(old.typeID, value.typeID, field: "typeID")
         old.parentEventID = try filling(old.parentEventID, value.parentEventID, field: "parentEventID")
         old.phaseOrder = try filling(old.phaseOrder, value.phaseOrder, field: "phaseOrder")
+        old.area = try filling(old.area, value.area, field: "area")
+        old.recordedDay = try filling(old.recordedDay, value.recordedDay, field: "recordedDay")
+        if value.inferredDate != nil, old.extent?.hasCalendarDate == true {
+            throw ControlledChangeError.conflict("事件\(value.eventID)已有日期，请保留已记录的日期。")
+        }
+        let inference = try filling(old.inferredDate, value.inferredDate, field: "inferredDate")
         if let before = old.extent, let after = value.extent,
            before.precision == .narrative, after.precision == .narrative,
            before.narrativeDomain == "source-order", after.narrativeDomain == "source-order",
@@ -266,8 +356,13 @@ public enum ControlledKnowledgeRuntime {
             throw ControlledChangeError.conflict("事件\(value.eventID)的assertion与已有依据分类冲突；保留原值。")
         }
         if old.assertion == .unknown { old.assertion = value.assertion }
-        old.sourceAnchorIDs = union(old.sourceAnchorIDs, value.sourceAnchorIDs)
-        old.explanation = merge(old.explanation, value.explanation)
+        // A date-only patch may repeat its premises in the outer form fields.
+        // Keep the established event independently readable in its own scope.
+        if value.inferredDate == nil || existing != old {
+            old.sourceAnchorIDs = union(old.sourceAnchorIDs, value.sourceAnchorIDs)
+            old.explanation = merge(old.explanation, value.explanation)
+        }
+        old.inferredDate = inference
         values[index] = old
     }
     private static func enrichRelationMetadata(_ value: RelationTemporalMetadata, in values: inout [RelationTemporalMetadata]) throws {

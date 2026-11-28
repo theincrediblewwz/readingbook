@@ -22,6 +22,12 @@ final class ControlledChangesTests: XCTestCase {
     func testAtomicNewDocumentNodeIdentityReplayAndSameGrantMultipleProposals() async throws {
         let (root, source, book, repository) = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
         try await repository.create(book, sourceURL: source)
+        let timing = AITaskTimingReport(stages: [.preparation: 1, .waiting: 2, .streamedReasoning: 3, .saving: 1],
+                                        requestTime: [.primary: 2, .review: 3])
+        let request = AIRequestHistoryRecord(id: UUID().uuidString, title: "整理用时", number: 1,
+            startedAt: Date(timeIntervalSince1970: 20), finishedAt: Date(timeIntervalSince1970: 27), status: "returned",
+            reasoningCharacters: 20, answerCharacters: 10, taskTiming: timing)
+        try await repository.recordAIRequestHistory(bookID: book.id, sourceHash: book.sourceHash, records: [request])
         let grant = try await repository.issueChangeGrant(bookID: book.id, permissions: [.documents, .graph], allowedUnitIDs: ["u1"], requiresReceipts: false, reason: "本次新增")
         let first = try await repository.prepareChanges(newNote(), grant: grant)
         let repeated = try await repository.prepareChanges(newNote(), grant: grant)
@@ -42,6 +48,7 @@ final class ControlledChangesTests: XCTestCase {
         do { try await repository.save(book); XCTFail("stale routine save must not erase receipts or objects") } catch {}
         let undone = try await repository.undoChanges(bookID: book.id, operationID: second.operationID)
         XCTAssertEqual(undone.project.nodes.count, 1); XCTAssertEqual(undone.project.trashedDocuments.count, 1)
+        XCTAssertEqual(undone.project.aiRequestHistory, [request])
         let twice = try await repository.undoChanges(bookID: book.id, operationID: second.operationID)
         XCTAssertTrue(twice.replayed)
         do { _ = try await repository.commitChanges(proposalID: second.id, grant: grant); XCTFail("undone receipt cannot report active success") } catch {}

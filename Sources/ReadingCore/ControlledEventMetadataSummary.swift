@@ -23,13 +23,40 @@ enum ControlledEventMetadataSummary {
             if let text = new?.extent?.sourceText, !text.isEmpty { lines.append("时间依据原句：" + text) }
             if let extent = new?.extent {
                 lines.append("时间依据标记：" + assertion(extent.assertion ?? new?.assertion))
-                if let explanation = extent.explanation, !explanation.isEmpty { lines.append("时间推算说明：" + explanation) }
+                if let explanation = TemporalDatePresentation.readerExplanation(extent) { lines.append("时间推算说明：" + explanation) }
+            }
+        }
+        if let inference = new?.inferredDate, old?.inferredDate != inference {
+            lines.append("推测日期：" + TemporalDatePresentation.summary(inference.extent))
+            if let reason = TemporalDatePresentation.readerExplanation(inference.extent) { lines.append(reason) }
+            let anchors = (after.readingExperience?.anchors ?? []) + (after.temporalKnowledge?.anchors ?? [])
+            for anchor in anchors where inference.sourceAnchorIDs.contains(anchor.id) {
+                let locator = after.units.first { $0.id == anchor.unitID }?.locator ?? "原文"
+                lines.append(locator + "  「" + String(anchor.quote.prefix(240)) + "」")
+            }
+        }
+        if let day = new?.recordedDay, old?.recordedDay != day {
+            lines.append(TemporalDatePresentation.summary(day.extent))
+            let anchors = (after.readingExperience?.anchors ?? []) + (after.temporalKnowledge?.anchors ?? [])
+            if let anchor = anchors.first(where: { $0.id == day.sourceAnchorID }) {
+                let locator = after.units.first { $0.id == anchor.unitID }?.locator ?? "原文"
+                lines.append(locator + "  「" + String(anchor.quote.prefix(240)) + "」")
             }
         }
         if old?.typeID != new?.typeID { lines.append("类型：\(typeName(old?.typeID, in: before)) → \(typeName(new?.typeID, in: after))") }
         if old?.kind != new?.kind { lines.append("分类：\(classification(old?.kind)) → \(classification(new?.kind))") }
         if old?.parentEventID != new?.parentEventID { lines.append("所属事件：\(eventName(old?.parentEventID, in: before)) → \(eventName(new?.parentEventID, in: after))") }
         if old?.phaseOrder != new?.phaseOrder { lines.append("阶段顺序：\(old?.phaseOrder.map(String.init) ?? "未指定") → \(new?.phaseOrder.map(String.init) ?? "未指定")") }
+        if let area = new?.area, old?.area != area {
+            let places = area.placeIDs.compactMap { id in after.entities.first { $0.id == id }?.name }.joined(separator: "、")
+            lines.append("地图范围示意：\(area.title)（\(places)）")
+            lines.append(area.explanation)
+            let anchors = (after.readingExperience?.anchors ?? []) + (after.temporalKnowledge?.anchors ?? [])
+            for anchor in anchors where area.sourceAnchorIDs.contains(anchor.id) {
+                let locator = after.units.first { $0.id == anchor.unitID }?.locator ?? "原文"
+                lines.append(locator + "  「" + String(anchor.quote.prefix(250)) + "」")
+            }
+        }
         lines.append("提案依据标记：" + (old?.assertion == new?.assertion ? assertion(new?.assertion) : assertion(old?.assertion) + " → " + assertion(new?.assertion)))
         if old?.sourceAnchorIDs != new?.sourceAnchorIDs {
             let anchors = Dictionary(((after.readingExperience?.anchors ?? []) + (after.temporalKnowledge?.anchors ?? [])).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

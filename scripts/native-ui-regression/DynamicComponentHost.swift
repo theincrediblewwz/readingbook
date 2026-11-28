@@ -312,7 +312,9 @@ private extension Array { subscript(safe index: Int) -> Element? { indices.conta
         store.bookID = previousBookID; store.books = previousBooks
         let records = await transport.records()
         try check("pureReadingHasComponentsButNoWrites", records.filter { $0["mode"] as? String != "organize" }.allSatisfy {
-            let names = $0["toolNames"] as? [String] ?? []; return names.contains("component_show") && !names.contains("knowledge_changes_propose") && !names.contains("view_select")
+            let names = Set($0["toolNames"] as? [String] ?? [])
+            return names.isSuperset(of: ["component_show", "view_select", "view_show_event", "view_set_time_window", "workspace_context_get"])
+                && names.isDisjoint(with: ReadingQueryToolCatalog.proposalNames)
         })
         try JSONSerialization.data(withJSONObject: records, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("model-transport.json"))
         try JSONEncoder().encode(reloaded).write(to: output.appendingPathComponent("final-fixture.json"))
@@ -339,6 +341,7 @@ private extension Array { subscript(safe index: Int) -> Element? { indices.conta
         store.libraryRootURL = library
         store.bookID = nil; store.bookID = fixture.id
         try check("reopenedBookRejectsPriorVisibility", store.makeReadingWorkspaceSnapshot()?.visibleObjects == nil)
+        try await verifyWorkbenchReuse(repository: repository, library: library)
         if CommandLine.arguments.contains("--inspect") {
             store.route = "reader"
             try Data("ready".utf8).write(to: output.appendingPathComponent("inspection-ready"))
@@ -347,6 +350,49 @@ private extension Array { subscript(safe index: Int) -> Element? { indices.conta
             }
         }
         window.close()
+    }
+    private func verifyWorkbenchReuse(repository: LibraryRepository, library: URL) async throws {
+        let initial = store.book!, saved = initial.views.first { $0.rendererID == "reading.composition" }!
+        let owner = ReadingQueryHostOwner(root: library, bookID: initial.id, sourceHash: initial.sourceHash, runID: nil)
+        let session = ReadingComponentToolSession()
+        func action(_ name: String, _ fields: [String: Any]) async throws -> [String: Any] {
+            let result = try await store.performReadingComponentAction(name, data: JSONSerialization.data(withJSONObject: fields), owner: owner, session: session)
+            return try JSONSerialization.jsonObject(with: result) as! [String: Any]
+        }
+        let routeBefore = store.route, epochBefore = store.currentBookRevision
+        let declaration = try await action("components_list", ["viewID": saved.id])
+        let initialRevision = try ReadingComponentLayout.revision(saved)
+        try check("workbenchReadReturnsLatestDefinitionWithoutNavigation", declaration["ok"] as? Bool == true && declaration["composition"] != nil && declaration["layoutRevision"] as? String == initialRevision && store.route == routeBefore && store.currentBookRevision == epochBefore)
+        var definition = saved.composition!
+        definition.parts.append(.init(id: "selected-detail", primitive: .objectDetail, sourceID: definition.sources[0].id, title: "所选内容",
+            selectionGroup: definition.sources[0].selectionGroup, timeGroup: definition.sources[0].timeGroup))
+        let oldRoot = definition.rootID
+        definition.layout.append(.init(id: "extended-root", kind: .column, children: [oldRoot, "selected-detail-row"]))
+        definition.layout.append(.init(id: "selected-detail-row", kind: .part, partID: "selected-detail"))
+        definition.rootID = "extended-root"
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(definition))
+        let gate = try await action("component_show", ["componentID":"reading.composition", "title":"同一读法的新组件", "composition":encoded])
+        try check("existingWorkbenchPreventsAccidentalCopy", gate["status"] as? String == "reuse_required" && gate["ok"] as? Bool == false && store.book!.views == initial.views)
+        let stale = try await action("components_list", ["viewID":saved.id])
+        let updated = try await action("component_show", ["viewID":saved.id, "layoutRevision":stale["layoutRevision"]!, "composition":encoded, "title":"通用内容研读"])
+        try check("workbenchDefinitionUpdatesSameNavigationIdentity", updated["opened"] as? Bool == true && updated["created"] as? Bool == false && updated["definitionUpdated"] as? Bool == true && store.book!.views.count == initial.views.count && store.route == saved.id)
+        try check("workbenchNewPartsActuallySaved", store.book!.views.first { $0.id == saved.id }?.composition == definition && store.book!.views.first { $0.id == saved.id }?.title == "通用内容研读")
+        let latest = try await action("components_list", ["viewID":saved.id])
+        try check("workbenchOnDemandReadFollowsCurrentHostNotOldChat", latest["layoutRevision"] as? String == updated["layoutRevision"] as? String && latest["layoutRevision"] as? String != declaration["layoutRevision"] as? String && (latest["composition"] as? [String:Any])?["rootID"] as? String == "extended-root")
+        let beforeNoOp = store.currentBookRevision
+        let repeated = try await action("component_show", ["viewID":saved.id,"layoutRevision":latest["layoutRevision"]!,"composition":encoded])
+        try check("workbenchIdenticalUpdateDoesNotRepublishOrCopy", repeated["opened"] as? Bool == true && repeated["definitionUpdated"] as? Bool == false && store.currentBookRevision == beforeNoOp && store.book!.views.count == initial.views.count)
+        let bytes = try Data(contentsOf: library.appendingPathComponent("books/\(initial.id)/project.json"))
+        do { _ = try await action("component_show", ["viewID":saved.id,"layoutRevision":declaration["layoutRevision"]!,"composition":encoded]); throw ReadingError.invalid("不应覆盖过期定义。") }
+        catch let error as ReadingError { try check("workbenchStaleDefinitionRejected", error.localizedDescription.contains("已变化")) }
+        let afterStale = try Data(contentsOf:library.appendingPathComponent("books/\(initial.id)/project.json"))
+        try check("workbenchStaleUpdateKeepsCanonicalBytes", afterStale == bytes)
+        let restored = try await action("component_show", ["viewID":saved.id,"layoutRevision":updated["layoutRevision"]!,"restoreLayout":true])
+        try check("workbenchRestoreKeepsIDAndOriginalParts", restored["opened"] as? Bool == true && store.book!.views.first { $0.id == saved.id }?.composition == saved.composition && store.book!.views.first { $0.id == saved.id }?.title == saved.title && store.book!.views.count == initial.views.count)
+        let separated = try await action("component_show", ["componentID":"reading.composition","createNew":true,"title":"明确另存的独立读法","composition":encoded])
+        try check("explicitSeparateWorkbenchStillCreatesAndOpens", separated["created"] as? Bool == true && separated["opened"] as? Bool == true && store.book!.views.count == initial.views.count + 1 && separated["viewID"] as? String != saved.id)
+        let reloaded = try await repository.loadAll().first!
+        try check("workbenchEditsKeepSharedFactsAndNotes", reloaded.entities == initial.entities && reloaded.events == initial.events && reloaded.relations == initial.relations && reloaded.documents == initial.documents && reloaded.units == initial.units)
     }
     private func finish(error: Error?) async throws {
         if let transport { try JSONSerialization.data(withJSONObject: await transport.records(), options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("model-transport-at-exit.json")) }

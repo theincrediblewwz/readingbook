@@ -4,6 +4,30 @@ import XCTest
 @testable import ReadingCore
 
 final class LibraryDocumentSearchTests: XCTestCase {
+    private final class MetadataMutation: @unchecked Sendable {
+        let url: URL, data: Data, modified: Date?
+        let symlinkTarget: URL?
+        private let lock = NSLock()
+        private var didRun = false
+        private var storedError: String?
+        init(url: URL, data: Data, modified: Date? = nil, symlinkTarget: URL? = nil) {
+            self.url = url; self.data = data; self.modified = modified; self.symlinkTarget = symlinkTarget
+        }
+        func consume(_: DocumentRecord, _: String) {
+            lock.lock(); defer { lock.unlock() }
+            guard !didRun else { return }; didRun = true
+            do {
+                if let target = symlinkTarget {
+                    try FileManager.default.removeItem(at: url)
+                    try FileManager.default.createSymbolicLink(at: url, withDestinationURL: target)
+                } else {
+                    try data.write(to: url)
+                    if let modified { try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path) }
+                }
+            } catch { storedError = error.localizedDescription }
+        }
+        var failure: String? { lock.lock(); defer { lock.unlock() }; return storedError }
+    }
     private struct Fixture {
         let directory: URL
         let repository: LibraryRepository
@@ -153,5 +177,50 @@ final class LibraryDocumentSearchTests: XCTestCase {
         let owner = f.repository
         let cancelled = Task { withUnsafeCurrentTask { $0?.cancel() }; return try await owner.searchDocumentIDs(bookID: current.id, sourceHash: current.sourceHash, documents: [], query: "词") }
         do { _ = try await cancelled.value; XCTFail("取消必须传播") } catch { XCTAssertTrue(error is CancellationError) }
+    }
+
+    func testSearchRechecksInPlaceMetadataChangeEvenWithSameLengthAndModificationDate() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.directory) }
+        let file = f.package.appendingPathComponent("project.json"), before = try metadata(f)
+        let modified = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        let replacement = Data(String(decoding: before, as: UTF8.self).replacingOccurrences(of: f.project.sourceHash, with: String(repeating: "b", count: 64)).utf8)
+        XCTAssertEqual(replacement.count, before.count)
+        let change = MetadataMutation(url: file, data: replacement, modified: modified)
+        do {
+            try await f.repository.scanDocumentsForSearch(bookID: f.project.id, sourceHash: f.project.sourceHash,
+                documents: f.project.activeDocuments, consume: change.consume)
+            XCTFail("不能把同长度同日期但来源已变的元数据当成未变")
+        } catch { XCTAssertTrue(error is ReadingError) }
+        XCTAssertNil(change.failure); XCTAssertEqual(try Data(contentsOf: file), replacement)
+    }
+
+    func testChangedMembershipDuringScanRejectsButHarmlessMetadataFormattingStillPasses() async throws {
+        for harmless in [false, true] {
+            let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.directory) }
+            var revised = f.project; revised.documents[0].relativePath = "../outside.md"
+            let replacement: Data
+            if harmless { replacement = Data("\n\n".utf8) + (try metadata(f)) }
+            else { replacement = try bytes(revised) }
+            let change = MetadataMutation(url: f.package.appendingPathComponent("project.json"), data: replacement)
+            do {
+                try await f.repository.scanDocumentsForSearch(bookID: f.project.id, sourceHash: f.project.sourceHash,
+                    documents: f.project.activeDocuments, consume: change.consume)
+                XCTAssertTrue(harmless, "检索后改路径必须重新核验并拒绝")
+            } catch { XCTAssertFalse(harmless); XCTAssertTrue(error is ReadingError) }
+            XCTAssertNil(change.failure)
+        }
+    }
+
+    func testMetadataSymlinkInstalledDuringScanIsRejectedByFinalFileRead() async throws {
+        let f = try await fixture(); defer { try? FileManager.default.removeItem(at: f.directory) }
+        let original = try metadata(f), outside = f.directory.appendingPathComponent("other-project.json")
+        try original.write(to: outside)
+        let change = MetadataMutation(url: f.package.appendingPathComponent("project.json"), data: original, symlinkTarget: outside)
+        do {
+            try await f.repository.scanDocumentsForSearch(bookID: f.project.id, sourceHash: f.project.sourceHash,
+                documents: f.project.activeDocuments, consume: change.consume)
+            XCTFail("元数据摘要相同也不能沿符号链接完成检索")
+        } catch { XCTAssertTrue(error is ReadingError) }
+        XCTAssertNil(change.failure); XCTAssertEqual(try Data(contentsOf: outside), original)
     }
 }

@@ -20,3 +20,18 @@ public struct GraphIdentityIndex: Sendable {
         return firstNodeByTargetID[targetID]
     }
 }
+
+/// Preserve the old first physical match when several nodes mount a document.
+/// Build per projection, rather than scanning every node for every document.
+public struct GraphDocumentNodeIndex: Sendable {
+    public let byNodeID: [String: Int]
+    public let byDocumentID: [String: Int]
+    public init(nodes: [CanvasNode]) {
+        var physical: [String: Int] = [:], documents: [String: Int] = [:]
+        for (index, node) in nodes.enumerated() {
+            if physical[node.id] == nil { physical[node.id] = index }
+            for id in [node.targetID] + (node.documentIDs ?? []) where documents[id] == nil { documents[id] = index }
+        }
+        byNodeID = physical; byDocumentID = documents
+    }
+}

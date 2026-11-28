@@ -3,6 +3,183 @@ import XCTest
 @testable import ReadingCore
 
 final class CompositionTests: XCTestCase {
+    func testRelationLayoutUsesConnectedGroupsAndSeparatesCards() throws {
+        let nodes = ["independent", "hub", "early", "later", "branch", "cycle", "pair-a", "pair-b"]
+        func relation(_ id: String, _ from: String, _ to: String) -> CompositionEdge {
+            .init(id: id, fromID: from, toID: to, label: id, kind: "relation")
+        }
+        let edges = [relation("in", "early", "hub"), relation("out", "hub", "later"), relation("also", "hub", "later"),
+                     relation("other", "hub", "branch"), relation("follow", "later", "cycle"), relation("cycle", "cycle", "hub"),
+                     relation("separate", "pair-a", "pair-b"), relation("out-of-scope", "hub", "hidden")]
+        let size = CGSize(width: 232, height: 100)
+        let layout = CompositionRelationLayout(nodeIDs: nodes, edges: edges, nodeSize: size)
+        XCTAssertEqual(layout.primaryNodes.first, "hub")
+        XCTAssertEqual(Set(layout.primaryNodes), Set(["hub", "early", "later", "branch", "cycle"]))
+        XCTAssertEqual(Set(layout.positions.keys), Set(nodes))
+        let hub = try XCTUnwrap(layout.positions["hub"])
+        XCTAssertLessThan(try XCTUnwrap(layout.positions["early"]).x, hub.x)
+        XCTAssertGreaterThan(try XCTUnwrap(layout.positions["later"]).x, hub.x)
+        for (index, node) in nodes.enumerated() {
+            let rect = CGRect(origin: try XCTUnwrap(layout.positions[node]), size: size)
+            for other in nodes.dropFirst(index + 1) {
+                XCTAssertFalse(rect.intersects(CGRect(origin: try XCTUnwrap(layout.positions[other]), size: size)))
+            }
+        }
+        let shuffled = CompositionRelationLayout(nodeIDs: nodes, edges: edges.reversed(), nodeSize: size)
+        XCTAssertEqual(layout.positions, shuffled.positions)
+        let unlinked = CompositionRelationLayout(nodeIDs: ["a", "b", "c"], edges: [], nodeSize: size)
+        XCTAssertEqual(unlinked.positions.count, 3)
+        XCTAssertEqual(unlinked.primaryNodes, ["a"])
+    }
+
+    func testAppendingRelationsKeepsTheExistingGraphAndManuallyMovedNodesStill() throws {
+        func relation(_ id: String, _ from: String, _ to: String) -> CompositionEdge {
+            .init(id: id, fromID: from, toID: to, label: id, kind: "relation")
+        }
+        let ids = ["a", "b", "c", "d"]
+        let size = CGSize(width: 232, height: 100)
+        let original = [relation("ab", "a", "b"), relation("cd", "c", "d")]
+        var previous = CompositionRelationLayout(nodeIDs: ids, edges: original, nodeSize: size)
+        XCTAssertTrue(previous.moveNode("a", to: CGPoint(x: -800, y: 180)))
+        XCTAssertFalse(previous.moveNode("d", to: CGPoint(x: CGFloat.infinity, y: 0)))
+        let edges = original + [relation("bc", "b", "c"), relation("de", "d", "e")]
+        let extended = CompositionRelationLayout(nodeIDs: ids + ["e"], edges: edges, nodeSize: size, extending: previous)
+        for id in ids { XCTAssertEqual(extended.positions[id], previous.positions[id]) }
+        let e = try XCTUnwrap(extended.positions["e"])
+        let bottom = try XCTUnwrap(previous.positions.values.map(\.y).max()) + size.height
+        XCTAssertGreaterThan(e.y, bottom)
+        let reloaded = CompositionRelationLayout(nodeIDs: ids + ["e"], edges: edges.reversed(), nodeSize: size, extending: extended)
+        XCTAssertEqual(reloaded.positions, extended.positions)
+        let reduced = CompositionRelationLayout(nodeIDs: ["a", "b"], edges: [original[0]], nodeSize: size, extending: extended)
+        XCTAssertEqual(reduced.positions, CompositionRelationLayout(nodeIDs: ["a", "b"], edges: [original[0]], nodeSize: size).positions)
+    }
+
+    func testSourceOrderSortsClaimsByVerifiedPassageBeforeApplyingTheLimit() throws {
+        let passage = "🐯起行。二次提到渡口。渡口在东。最后下船。"
+        let units = [SourceUnit(id: "u1", order: 0, chapter: "渡河", page: 1, text: passage),
+                     SourceUnit(id: "u2", order: 1, chapter: "到岸", page: 2, text: "记下次日的见闻。")]
+        var book = BookProject(title: "渡河读记", originalName: "notes.txt", sourceHash: try BookImporter.sha256(Data(passage.utf8)), units: units)
+        book.types = [.init(id: "claim", name: "读记")]
+        book.entities = [
+            .init(id: "a-late", typeID: "claim", name: "抵岸", evidence: [.init(unitID: "u1", quote: "最后下船。")]),
+            .init(id: "b-broad", typeID: "claim", name: "整页说明", evidence: [.init(unitID: "u1", quote: passage)]),
+            .init(id: "c-repeat", typeID: "claim", name: "渡口", evidence: [.init(unitID: "u1", quote: "渡口")]),
+            .init(id: "z-early", typeID: "claim", name: "出发", evidence: [.init(unitID: "u1", quote: "起行")]),
+            .init(id: "a-next", typeID: "claim", name: "见闻", evidence: [.init(unitID: "u2", quote: units[1].text)])
+        ]
+        let full = definition([.init(id: "claims", collection: .objects, scope: .book, typeIDs: ["claim"])])
+        XCTAssertEqual(try CompositionRuntime.project(full, in: book)["claims"]?.items.map(\.id),
+                       ["z-early", "a-late", "b-broad", "c-repeat", "a-next"])
+        var table = definition([.init(id: "claims", collection: .objects, scope: .book, typeIDs: ["claim"], limit: 2)], primitives: [.table])
+        table.parts[0].columns = [.init(field: "name")]
+        XCTAssertEqual(try CompositionRuntime.project(table, in: book)["claims"]?.items.map(\.id), ["z-early", "a-late"])
+
+        table.sources[0].scope = .current
+        let selection = try ReadingQuerySnapshot.freeze(scope: .selection, in: book,
+            context: .init(sourceHash: book.sourceHash, unitID: "u1", selectedText: "渡口在东。最后下船。", page: 1))
+        let prepared = try CompositionRuntime.prepare(table, in: book, sourceSnapshot: selection)
+        XCTAssertEqual(try CompositionRuntime.project(prepared)["claims"]?.items.map(\.id), ["a-late", "c-repeat"])
+    }
+
+    func testTimelineSourceDestinationsPreserveDistinctAnchorsAndTheCurrentScope() throws {
+        let units = [
+            SourceUnit(id: "first", order: 0, chapter: "渡口", page: 1, text: "先報：同詞。後報：同詞。余話。"),
+            SourceUnit(id: "middle", order: 1, chapter: "渡口", page: 2, text: "次段向西前行。"),
+            SourceUnit(id: "last", order: 2, chapter: "渡口", page: 3, text: "到達渡口。")
+        ]
+        let hash = try BookImporter.sha256(Data(units.map(\.text).joined().utf8))
+        var book = BookProject(title: "來源往返", originalName: "journey.txt", sourceHash: hash, units: units)
+        let first = try ReadingExperienceRuntime.createAnchor(sourceHash: hash, unitID: "first", quote: "同詞", prefix: "先報：", in: book)
+        let second = try ReadingExperienceRuntime.createAnchor(sourceHash: hash, unitID: "first", quote: "同詞", prefix: "後報：", in: book)
+        let middle = try ReadingExperienceRuntime.createAnchor(sourceHash: hash, unitID: "middle", quote: "向西前行", in: book)
+        var stale = middle
+        stale.id = "stale"
+        stale.sourceHash = "obsolete"
+        let last = Evidence(unitID: "last", quote: "到達渡口")
+        let repeated = Evidence(unitID: "first", quote: "同詞")
+        book.events = [KnowledgeEvent(id: "journey", name: "到達渡口", evidence: [
+            last, repeated, repeated, Evidence(unitID: "middle", quote: "錯誤引文")
+        ])]
+        book.temporalKnowledge = .init(anchors: [first, second, middle, stale],
+            eventMetadata: [.init(eventID: "journey", sourceAnchorIDs: [second.id, middle.id, stale.id, first.id])])
+        let timeline = definition([.init(id: "events", collection: .events, scope: .book)], primitives: [.timeline])
+
+        let whole = try ReadingQuerySnapshot.freeze(scope: .book, in: book)
+        let prepared = try CompositionRuntime.prepare(timeline, in: book, sourceSnapshot: whole)
+        let item = try XCTUnwrap(CompositionRuntime.project(prepared)["events"]?.items.first)
+        XCTAssertEqual(item.sourceDestinations, [.anchor(first), .anchor(second), .anchor(middle), .quotation(last)])
+        XCTAssertEqual(item.evidence, book.events[0].evidence, "Reader links are a transient projection.")
+
+        let page = try ReadingQuerySnapshot.freeze(scope: .page, in: book,
+            context: .init(sourceHash: hash, unitID: "last", page: 3))
+        let scoped = try CompositionRuntime.prepare(timeline, in: book, sourceSnapshot: page)
+        let local = try XCTUnwrap(CompositionRuntime.project(scoped)["events"]?.items.first)
+        XCTAssertEqual(local.sourceDestinations, [.quotation(last)])
+    }
+
+    func testTimelineUsesVerifiedPassagesAndKeepsPageLevelRecordsInTheirSavedSlots() throws {
+        let excerpt = "🐯起行。复称在北。转入山口。"
+        let pageText = excerpt + "复称在南。收队。"
+        let units = [SourceUnit(id: "before", order: 1, chapter: "山口", page: 2, text: "前页。"),
+                     SourceUnit(id: "page", order: 2, chapter: "山口", page: 3, text: pageText)]
+        let hash = try BookImporter.sha256(Data(pageText.utf8))
+        var book = BookProject(title: "原文顺序", originalName: "order.txt", sourceHash: hash, units: units)
+        func event(_ id: String, _ quote: String) -> KnowledgeEvent {
+            KnowledgeEvent(id: id, name: quote, evidence: [.init(unitID: "page", quote: quote)])
+        }
+        let late = try ReadingExperienceRuntime.createAnchor(sourceHash: hash, unitID: "page", quote: "复称", suffix: "在南", in: book)
+        book.events = [event("a-end", "收队"), event("b-whole", pageText), event("c-repeat", "复称"),
+                       event("d-anchored", "复称"), event("z-begin", "起行"),
+                       .init(id: "prior-page", name: "前页", evidence: [.init(unitID: "before", quote: "前页。")])]
+        book.temporalKnowledge = .init(anchors: [late],
+            eventMetadata: [.init(eventID: "d-anchored", sourceAnchorIDs: [late.id])])
+        let group = TimelineProgressGroup(id: "stage", title: "山口", eventIDs: ["a-end", "b-whole", "c-repeat", "d-anchored", "z-begin", "prior-page"])
+        var layout = definition([.init(id: "events", collection: .events, scope: .book)], primitives: [.timeline])
+        layout.parts[0].progressGroups = [group]
+        let axis = TemporalAxis("narrative-domain:source-order")
+        let items = try XCTUnwrap(CompositionRuntime.project(layout, in: book)["events"]?.items)
+        let ordered = CompositionTimelineOrder.ordered(items, on: axis, groups: [group])
+        XCTAssertEqual(ordered.map(\.id), ["prior-page", "z-begin", "b-whole", "c-repeat", "d-anchored", "a-end"])
+        XCTAssertNil(items.first { $0.id == "b-whole" }?.eventSourcePosition)
+        XCTAssertNil(items.first { $0.id == "c-repeat" }?.eventSourcePosition)
+        XCTAssertEqual(items.first { $0.id == "z-begin" }?.eventSourcePosition?.offsetUTF16, 2)
+        XCTAssertEqual(items.first { $0.id == "d-anchored" }?.eventSourcePosition?.offsetUTF16, late.utf16Location)
+        XCTAssertEqual(ordered.compactMap { CompositionTimelineOrder.value($0, on: axis) }, [1, 2, 2, 2, 2, 2])
+
+        let records = ordered.enumerated().map {
+            TimelineEventLayout.Record(id: $0.element.id, title: $0.element.title,
+                value: CompositionTimelineOrder.value($0.element, on: axis), sourceOrderRank: $0.offset)
+        }
+        XCTAssertEqual(TimelineEventLayout.overview(records, named: [group]).first?.records.map(\.id), ordered.map(\.id))
+        XCTAssertEqual(TimelineEventLayout.groups(records, viewport: 2...2, width: 400, selectedID: nil).first?.records.map(\.id),
+                       Array(ordered.dropFirst().map(\.id)))
+
+        // A duplicate outside the granted excerpt cannot position a bare quote
+        // or an anchor that resolves to that occurrence.
+        let scoped = try ReadingQuerySnapshot.freeze(scope: .selection, in: book,
+            context: .init(sourceHash: hash, unitID: "page", selectedText: excerpt, page: 3))
+        let prepared = try CompositionRuntime.prepare(layout, in: book, sourceSnapshot: scoped)
+        let visible = try XCTUnwrap(CompositionRuntime.project(prepared)["events"]?.items)
+        XCTAssertEqual(Set(visible.map(\.id)), ["z-begin", "c-repeat", "d-anchored"])
+        XCTAssertNil(visible.first { $0.id == "c-repeat" }?.eventSourcePosition)
+        XCTAssertNil(visible.first { $0.id == "d-anchored" }?.eventSourcePosition)
+    }
+
+    func testInvalidContainerFeedbackNamesChildrenBeforeAnyGenericLayoutError() throws {
+        let source = CompositionDataSource(id: "events", collection: .events)
+        var value = definition([source])
+        value.layout.append(.init(id: "single-container", kind: .column, children: [value.rootID]))
+        value.rootID = "single-container"
+        do { try CompositionRuntime.validate(value, in: fixture()); XCTFail("Invalid one-child container must be repaired") }
+        catch let error as ReadingCompositionError {
+            XCTAssertTrue(error.issues.contains { $0.path == "layout[1].children" })
+            let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as! [String: Any]
+            let issues = error.issues.map { ["path": $0.path, "reason": $0.reason] }
+            let feedback = ReadingQueryFeedback.compositionIssues(issues, arguments: ["composition": encoded])
+            XCTAssertTrue(feedback.contains { ($0["path"] as? String) == "/composition/layout/1/children" })
+        }
+    }
+
     private func fixture() throws -> BookProject {
         let units = [SourceUnit(id: "u1", order: 0, chapter: "一", page: 1, text: "208年，神秘人到江陵，刘备参加南征。"),
                      SourceUnit(id: "u2", order: 1, chapter: "二", page: 2, text: "209年，神秘人其实是曹操，曹操返回许都。")]
@@ -158,7 +335,47 @@ final class CompositionTests: XCTestCase {
         XCTAssertTrue(detail.intersection(timeline).isNull || detail.intersection(timeline).isEmpty)
         XCTAssertFalse(detail.contains(CGPoint(x: 720, y: 350)), "卡片不盖住选中的标记")
     }
-    func testCanvasCardsAvoidToolbarAndEachOtherWithoutMovingMapFacts() throws {
+    func testAutoSizedDetailsClearTheTimelineInATallNarrowWindow() throws {
+        var value = try XCTUnwrap(ReadingWorkbench.definition(for: ReadingWorkbench.timeMapTemplateID))
+        let detail = try XCTUnwrap(value.layout.firstIndex { $0.id == "detail-tabs" })
+        let axis = try XCTUnwrap(value.layout.firstIndex { $0.id == "timeline-frame" })
+        value.layout[detail].preferredHeight = 334
+        value.layout[axis].preferredHeight = 296
+        let size = CGSize(width: 755, height: 690)
+        let automatic = ["timeline-frame": CGPoint(x: 12 / 755.0, y: 338 / 690.0),
+                         "detail-tabs": CGPoint(x: 483 / 755.0, y: 76 / 690.0)]
+        let fitted = CompositionCanvasLayout.frames(in: value, viewport: size, automaticPositions: automatic)
+        let tabs = try XCTUnwrap(fitted["detail-tabs"]), timeline = try XCTUnwrap(fitted["timeline-frame"])
+        XCTAssertGreaterThanOrEqual(tabs.height, 190)
+        XCTAssertLessThanOrEqual(tabs.maxY, timeline.minY - 12 + 0.001)
+        XCTAssertLessThan(abs(tabs.minX - 483), 0.001)
+        XCTAssertEqual(tabs.minY, 76)
+        let manualPosition = CompositionCanvasLayout.frames(in: value, viewport: size,
+            positions: ["detail-tabs": automatic["detail-tabs"]!], automaticPositions: automatic)
+        XCTAssertEqual(manualPosition["detail-tabs"]?.height, 334)
+        let manualSize = CompositionCanvasLayout.frames(in: value, viewport: size,
+            sizes: ["detail-tabs": CGSize(width: 270, height: 315)], automaticPositions: automatic)
+        XCTAssertEqual(manualSize["detail-tabs"]?.height, 315)
+        XCTAssertEqual(CompositionCanvasLayout.collapsedHeight(in: value, layoutID: "detail-tabs", width: 260, collapsed: ["detail"]), 106)
+    }
+
+    func testAutomaticallySizedTabbedDetailLeavesShortTimelineControlsExposed() throws {
+        var value = try XCTUnwrap(ReadingWorkbench.definition(for: ReadingWorkbench.timeMapTemplateID))
+        let detail = try XCTUnwrap(value.layout.firstIndex { $0.id == "detail-tabs" })
+        let axis = try XCTUnwrap(value.layout.firstIndex { $0.id == "timeline-frame" })
+        value.layout[detail].preferredHeight = 334
+        value.layout[axis].preferredHeight = 312
+        let viewport = CGSize(width: 760, height: 580)
+        let origins = ["timeline-frame": CGPoint(x: 200 / 760.0, y: 255 / 580.0),
+                       "detail-tabs": CGPoint(x: 480 / 760.0, y: 76 / 580.0)]
+        let frames = CompositionCanvasLayout.frames(in: value, viewport: viewport, timelineShelves: ["timeline": .annotations],
+                                                    automaticPositions: origins)
+        let tabs = try XCTUnwrap(frames["detail-tabs"])
+        let timeline = try XCTUnwrap(frames["timeline-frame"])
+        XCTAssertLessThan(abs(tabs.height - 167), 0.01)
+        XCTAssertLessThan(abs(timeline.minY - tabs.maxY - 12), 0.01)
+    }
+    func testCanvasCardsAvoidReservedControlsAndEachOtherWithoutMovingMapFacts() throws {
         var value = try XCTUnwrap(ReadingWorkbench.definition(for: ReadingWorkbench.timeMapTemplateID))
         value.parts = [.init(id: "map", primitive: .map, sourceID: "all"),
             .init(id: "list", primitive: .objectList, sourceID: "all"),
@@ -171,8 +388,10 @@ final class CompositionTests: XCTestCase {
             .init(id: "bottom", kind: .part, partID: "axis", fraction: 0.52, dock: .bottomCenter),
             .init(id: "right", kind: .part, partID: "detail", fraction: 0.33, presentation: .contextual)]
         let viewport = CGSize(width: 1320, height: 780)
-        let frames = CompositionCanvasLayout.frames(in: value, viewport: viewport, anchors: ["main": CGPoint(x: 1180, y: 180)])
-        let rects = [CompositionCanvasLayout.controls(in: viewport)] + frames.keys.sorted().compactMap { frames[$0] }
+        let control = CGRect(x: 1102, y: 76, width: 206, height: 52)
+        let frames = CompositionCanvasLayout.frames(in: value, viewport: viewport,
+            anchors: ["main": CGPoint(x: 1180, y: 180)], avoiding: [control])
+        let rects = [control] + frames.keys.sorted().compactMap { frames[$0] }
         for i in rects.indices { for j in rects.indices where j > i {
             XCTAssertTrue(rects[i].intersection(rects[j]).isNull || rects[i].intersection(rects[j]).isEmpty)
         } }
@@ -187,6 +406,24 @@ final class CompositionTests: XCTestCase {
                 XCTAssertLessThanOrEqual(frame.maxY, size.height.isFinite ? max(1, size.height) : 1)
             }
         }
+    }
+    func testNarrowTableShortensAboveBottomAxisWithoutMovingEitherCard() throws {
+        let viewport = CGSize(width: 740, height: 686)
+        let value = CompositionDefinition(sources: [.init(id: "events", collection: .events)],
+            parts: [.init(id: "map", primitive: .map, sourceID: "events"), .init(id: "axis", primitive: .timeline, sourceID: "events"),
+                    .init(id: "table", primitive: .table, sourceID: "events", columns: [.init(field: "name")])],
+            layout: [.init(id: "root", kind: .overlay, children: ["back", "top", "bottom"]), .init(id: "back", kind: .part, partID: "map"),
+                     .init(id: "top", kind: .part, partID: "table", fraction: 0.34, dock: .topTrailing, preferredHeight: 380),
+                     .init(id: "bottom", kind: .part, partID: "axis", fraction: 0.5, dock: .bottomLeading, preferredHeight: 300)], rootID: "root")
+        let origins = ["top": CGPoint(x: 468 / 740.0, y: 76 / 686.0), "bottom": CGPoint(x: 12 / 740.0, y: 334 / 686.0)]
+        let result = CompositionCanvasLayout.frames(in: value, viewport: viewport, automaticPositions: origins)
+        let table = try XCTUnwrap(result["top"]), axis = try XCTUnwrap(result["bottom"])
+        XCTAssertLessThan(abs(table.minX - 468), 0.001); XCTAssertLessThan(abs(table.minY - 76), 0.001)
+        XCTAssertLessThan(abs(axis.minY - 334), 0.001); XCTAssertLessThan(abs(table.maxY - axis.minY + 12), 0.001)
+        XCTAssertEqual(CompositionCanvasLayout.frames(in: value, viewport: viewport, visible: ["top"], automaticPositions: origins)["top"]?.height, 380)
+        XCTAssertEqual(CompositionCanvasLayout.frames(in: value, viewport: viewport, positions: ["top": origins["top"]!], automaticPositions: origins)["top"]?.height, 380)
+        XCTAssertEqual(CompositionCanvasLayout.frames(in: value, viewport: viewport, positions: ["bottom": origins["bottom"]!], automaticPositions: origins)["top"]?.height, 380)
+        XCTAssertEqual(CompositionCanvasLayout.frames(in: value, viewport: viewport, sizes: ["top": CGSize(width: 260, height: 360)], automaticPositions: origins)["top"]?.height, 360)
     }
     func testPreferredHeightOnlyBelongsToOverlayCardsAndRoundTrips() throws {
         let book = try fixture()
@@ -220,6 +457,33 @@ final class CompositionTests: XCTestCase {
             XCTAssertLessThanOrEqual(paths.count, 32)
         }
     }
+    func testDuplicateLayoutDoesNotHideIndependentDataSourceFailures() throws {
+        let book = try traversalFixture()
+        var value = definition([
+            .init(id: "links", collection: .objects),
+            .init(id: "comparison", collection: .objects),
+            .init(id: "details", collection: .objects, typeIDs: ["unregistered"], limit: 201)
+        ], primitives: [.relations, .table, .objectDetail])
+        value.parts[1].columns = [.init(field: "name")]
+        let detailLayoutID = value.layout[2].id
+        value.layout[2].id = value.layout[1].id
+        do {
+            try CompositionRuntime.validate(value, in: book)
+            XCTFail("必须先修正独立的布局与资料源错误")
+        } catch let error as ReadingCompositionError {
+            let paths = Set(error.issues.map(\.path))
+            XCTAssertEqual(paths, ["layout[2].id", "parts[0].sourceID", "sources[1].typeIDs", "sources[2].typeIDs[0]", "sources[2].limit"])
+            XCTAssertTrue(error.issues.contains { $0.path == "parts[0].sourceID" && $0.reason.contains("relations") })
+            XCTAssertTrue(error.issues.contains { $0.path == "sources[2].typeIDs[0]" && $0.reason.contains("proof-concept") })
+        }
+
+        value.layout[2].id = detailLayoutID
+        value.sources[0].collection = .relations
+        value.sources[1].typeIDs = ["proof-concept"]
+        value.sources[2].typeIDs = []
+        value.sources[2].limit = 200
+        XCTAssertNoThrow(try CompositionRuntime.validate(value, in: book))
+    }
     func testOmittedGroupsFollowConnectedSourcesWithoutJoiningIndependentLayoutSiblings() throws {
         let raw = #"{"sources":[{"id":"events","collection":"events","scope":"book","selectionGroup":"events-selection","timeGroup":"events-time"},{"id":"places","collection":"objects","scope":"book","selectionGroup":"places-selection","timeGroup":"places-time"}],"parts":[{"id":"time","primitive":"time.axis","sourceID":"events"},{"id":"detail","primitive":"object.detail","sourceID":"events"},{"id":"map","primitive":"geo.map","sourceID":"places"}],"layout":[{"id":"root","kind":"row","children":["a","b","c"]},{"id":"a","kind":"part","partID":"time"},{"id":"b","kind":"part","partID":"detail"},{"id":"c","kind":"part","partID":"map"}],"rootID":"root"}"#
         let value = try JSONDecoder().decode(CompositionDefinition.self, from: Data(raw.utf8))
@@ -241,6 +505,19 @@ final class CompositionTests: XCTestCase {
         let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let sources = try XCTUnwrap(saved["sources"] as? [[String: Any]])
         XCTAssertEqual(sources[0]["timeGroup"] as? String, "clock", "下次打开不再依赖省略项推导")
+    }
+    func testCanvasMapAndItsSingleFloatingTimelineShareOnlyUnspecifiedGroups() throws {
+        let raw = #"{"sources":[{"id":"places","collection":"objects"},{"id":"actions","collection":"relations"},{"id":"events","collection":"events","selectionGroup":"battle","timeGroup":"clock"}],"parts":[{"id":"map","primitive":"geo.map","sourceID":"places","routeSourceID":"actions"},{"id":"time","primitive":"time.axis","sourceID":"events"}],"layout":[{"id":"root","kind":"overlay","children":["base","float"]},{"id":"base","kind":"part","partID":"map"},{"id":"float","kind":"part","partID":"time","dock":"bottomCenter"}],"rootID":"root"}"#
+        let value = try JSONDecoder().decode(CompositionDefinition.self, from: Data(raw.utf8))
+        XCTAssertEqual(value.parts.map(\.selectionGroup), ["battle", "battle"])
+        XCTAssertEqual(value.sources.map(\.timeGroup), ["clock", "clock", "clock"])
+        XCTAssertNoThrow(try CompositionRuntime.validate(value, in: fixture()))
+        XCTAssertEqual(try JSONDecoder().decode(CompositionDefinition.self, from: JSONEncoder().encode(value)), value)
+        let independent = raw.replacingOccurrences(of: #""routeSourceID":"actions""#, with: #""routeSourceID":"actions","selectionGroup":"main","timeGroup":"main""#)
+        let explicit = try JSONDecoder().decode(CompositionDefinition.self, from: Data(independent.utf8))
+        XCTAssertEqual(explicit.parts.map(\.selectionGroup), ["main", "battle"])
+        XCTAssertEqual(explicit.sources.map(\.timeGroup), ["main", "main", "clock"])
+        XCTAssertNoThrow(try CompositionRuntime.validate(explicit, in: fixture()))
     }
     func testExplicitGroupConflictsStayInvalidAndFeedbackProvidesValuesToRepair() throws {
         var value = definition([CompositionDataSource(id: "events", collection: .events, timeGroup: "clock")], primitives: [.timeline])
@@ -279,6 +556,12 @@ final class CompositionTests: XCTestCase {
         XCTAssertNoThrow(try CompositionRuntime.validate(value, in: book))
         let item = try XCTUnwrap(CompositionRuntime.project(value, in: book)["events"]?.items.first)
         XCTAssertEqual(item.id, "campaign"); XCTAssertEqual(CompositionRuntime.tableValue("properties.dateText", in: item), "208年")
+        let columns = try XCTUnwrap(value.parts[0].columns)
+        let empty = CompositionRuntime.emptyTableFields(columns, items: [item], partial: false)
+        XCTAssertTrue(empty.contains("properties.phaseOrder"))
+        XCTAssertFalse(empty.contains("name") || empty.contains("properties.dateText"))
+        XCTAssertTrue(CompositionRuntime.emptyTableFields(columns, items: [item], partial: true).isEmpty)
+        XCTAssertTrue(CompositionRuntime.emptyTableFields(columns, items: [], partial: false).isEmpty)
         var invalid = value; invalid.parts[0].columns = [.init(field: "properties.unregistered")]
         XCTAssertThrowsError(try CompositionRuntime.validate(invalid, in: book), "省略类型不放开任意字段")
     }
@@ -333,8 +616,10 @@ final class CompositionTests: XCTestCase {
                 requests += 1
                 if requests == 2 {
                     let feedback = messages.last?["content"] as? String ?? ""
-                    XCTAssertTrue(feedback.contains("compositionIssues")); XCTAssertTrue(feedback.contains("parts[2].timeGroup"))
-                    XCTAssertTrue(feedback.contains("layout[0].children[0]"))
+                    let receipt = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(feedback.utf8)) as? [String: Any])
+                    let paths = (receipt["compositionIssues"] as? [[String: Any]])?.compactMap { $0["path"] as? String } ?? []
+                    XCTAssertTrue(paths.contains("/composition/parts/2/timeGroup"))
+                    XCTAssertTrue(paths.contains("/composition/layout/0/children/0"))
                     let count = await hostCalls.value; XCTAssertEqual(count, 0)
                 }
                 if requests <= 2 {
@@ -381,6 +666,67 @@ final class CompositionTests: XCTestCase {
         let bounded = try CompositionRuntime.project(bookScope, in: book, selections: ["main": ["xudu"]], boundary: KnowledgeReadBoundary(allowedUnitIDs: ["u1"]))
         XCTAssertFalse(bounded["book"]!.items.contains { $0.id == "xudu" })
         XCTAssertEqual(bounded["book"]!.items.first { $0.id == "cao" }?.title, "神秘人")
+    }
+
+    func testWorkbenchOnlyAcknowledgesWholeRangeReadingForTheActualIndependentOrderedProjection() throws {
+        let book = try fixture()
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: book)
+        var contract = definition([.init(id: "quotes", collection: .evidence, scope: .book)], primitives: [.sourceExcerpt])
+        func coverage() throws -> [String: Any]? {
+            let results = try ReadingComponentManifest.boundContent(contract, project: book, snapshot: snapshot)
+            return (results["rangeReading"] as? [[String: Any]])?.first
+        }
+        XCTAssertEqual(try coverage()?["coversSharedRange"] as? Bool, true)
+        contract.sources[0].limit = 1
+        XCTAssertEqual(try coverage()?["coversSharedRange"] as? Bool, false)
+        XCTAssertEqual(try coverage()?["availableUnits"] as? Int, 1)
+        contract.sources[0].relation = .selected
+        XCTAssertNil(try coverage())
+    }
+
+    func testSharedTopicSelectionFiltersBySavedRelationshipsAndRetainsTheTopicOnDrillDown() throws {
+        let first = Evidence(unitID: "report", quote: "Samples were taken above the bank.")
+        let second = Evidence(unitID: "report", quote: "Only the lower rocks were polished.")
+        let unit = SourceUnit(id: "report", order: 0, chapter: "Survey", text: [first.quote, second.quote].joined(separator: "\n"))
+        var book = BookProject(title: "Survey", originalName: "survey.txt", sourceHash: "survey", units: [unit])
+        book.types = [.init(id: "topic", name: "Subject"), .init(id: "finding", name: "Finding")]
+        book.entities = [.init(id: "upper", typeID: "topic", name: "Upper bank", evidence: [first]),
+            .init(id: "lower", typeID: "topic", name: "Lower bank", evidence: [second]),
+            .init(id: "sample", typeID: "finding", name: "Sampling", evidence: [first]),
+            .init(id: "rock", typeID: "finding", name: "Polished rock", evidence: [second])]
+        book.relations = [.init(id: "upper-sample", fromID: "upper", toID: "sample", label: "has finding", evidence: [first]),
+            .init(id: "lower-rock", fromID: "lower", toID: "rock", label: "has finding", evidence: [second])]
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: book)
+        var value = definition([
+            .init(id: "topics", collection: .objects, scope: .book, typeIDs: ["topic"], selectionGroup: "topics"),
+            .init(id: "findings", collection: .objects, scope: .book, typeIDs: ["finding"]),
+            .init(id: "quote", collection: .evidence, scope: .book, relation: .selected)],
+            primitives: [.objectList, .objectList, .sourceExcerpt])
+        value.parts[0].selectionGroup = "topics"
+        let before = try ReadingComponentManifest.boundContent(value, project: book, snapshot: snapshot)
+        XCTAssertEqual(before["unsharedSelectionParts"] as? [String], [value.parts[0].id])
+        value.sources[2].selectionGroup = "detached"
+        value.parts[2].selectionGroup = "detached"
+        let missingEntry = try ReadingComponentManifest.boundContent(value, project: book, snapshot: snapshot)
+        XCTAssertEqual(missingEntry["selectionWithoutEntryParts"] as? [String], [value.parts[2].id])
+        value.sources[2].selectionGroup = "main"
+        value.parts[2].selectionGroup = "main"
+        value.sources[0].selectionGroup = "main"
+        value.parts[0].selectionGroup = "main"
+        value.sources[1].relation = .neighbors
+        let linked = try ReadingComponentManifest.boundContent(value, project: book, snapshot: snapshot)
+        XCTAssertNil(linked["unsharedSelectionParts"])
+        let checks = try XCTUnwrap(linked["selectionChecks"] as? [[String: Any]])
+        XCTAssertTrue(checks.contains {
+            $0["fromPartID"] as? String == value.parts[0].id && $0["toPartID"] as? String == value.parts[1].id
+                && $0["relation"] as? String == "neighbors" && $0["resultCount"] as? Int == 1
+        })
+        let prepared = try CompositionRuntime.prepare(value, in: book, sourceSnapshot: snapshot)
+        let focused = try CompositionRuntime.project(prepared, selections: ["main": ["sample"]], selectionContexts: ["main": ["upper"]])
+        XCTAssertEqual(focused["findings"]?.items.map(\.id), ["sample"])
+        XCTAssertEqual(focused["quote"]?.items.flatMap(\.evidence), [first])
+        let changed = try CompositionRuntime.project(prepared, selections: ["main": ["lower"]], selectionContexts: ["main": ["lower"]])
+        XCTAssertEqual(changed["findings"]?.items.map(\.id), ["rock"])
     }
 
     func testBookComponentCannotTreatCroppedEarlyPageAsFullIdentityPermission() throws {
@@ -729,5 +1075,13 @@ final class CompositionTests: XCTestCase {
         let views = try XCTUnwrap(properties["views"] as? [String: Any]), items = try XCTUnwrap(views["items"] as? [String: Any])
         let viewProperties = try XCTUnwrap(items["properties"] as? [String: Any]), actual = try XCTUnwrap(viewProperties["composition"] as? [String: Any])
         XCTAssertEqual(try JSONSerialization.data(withJSONObject: actual, options: .sortedKeys), try JSONSerialization.data(withJSONObject: CompositionSchema.definition, options: .sortedKeys))
+        let compositionFields = try XCTUnwrap(actual["properties"] as? [String: [String: Any]])
+        let source = try XCTUnwrap(compositionFields["sources"]?["items"] as? [String: Any])
+        let sourceFields = try XCTUnwrap(source["properties"] as? [String: [String: Any]])
+        XCTAssertNil(sourceFields["evidence"])
+        XCTAssertTrue((sourceFields["collection"]?["enum"] as? [String])?.contains("evidence") == true)
+        XCTAssertTrue(Set(["selected", "none"]).isSubset(of: sourceFields["relation"]?["enum"] as? [String] ?? []))
+        XCTAssertTrue((sourceFields["relation"]?["description"] as? String)?.contains(CompositionSchema.excerptBindingGuide) == true)
+        XCTAssertTrue(ReadingModelInstructions.components.contains(CompositionSchema.excerptBindingGuide))
     }
 }

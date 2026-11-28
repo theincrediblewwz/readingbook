@@ -3,22 +3,28 @@ import PDFKit
 import ReadingCore
 
 struct ReaderWorkspaceView: View {
+    struct NotePresentation {
+        static let minimumMarginWidth: CGFloat = 680
+        var collapsed = false
+        var fan: PositionNoteFanPresentation?
+    }
+
     @EnvironmentObject var store: AppStore
-    @Environment(\.readingReduceMotion) private var reduceMotion
     @Environment(\.workspaceCanvasBlocked) private var interactionBlocked
     @Environment(\.workspaceProgressBounds) private var progressBounds
     @Environment(\.workspaceCompanionBounds) private var companionBounds
     @Binding var showPDF: Bool
     @Binding var showOutline: Bool
     @Binding var bookmarksOnly: Bool
+    var positionNotes: Binding<NotePresentation>? = nil
     @EnvironmentObject var pdfController: PDFReaderController
     @State private var outlineFrame = CGRect.zero
-    @State private var companionFrame = CGRect.zero
     @StateObject private var inlineReading = ReaderInlineState()
-    @State private var notesCollapsed = false
-    @State private var noteFan: PositionNoteFanPresentation?
+    @State private var localPositionNotes = NotePresentation()
     @AppStorage("reading.paperStyle") private var paperStyleName = ReadingPaperStyle.plain.rawValue
     @Namespace private var notePaperNamespace
+    private var notes: Binding<NotePresentation> { positionNotes ?? $localPositionNotes }
+    private var noteFan: PositionNoteFanPresentation? { notes.wrappedValue.fan }
     private var hasPositionNotes: Bool { !store.activeNotePlacements.isEmpty }
     private var isPDF: Bool {
         store.sourceFileURL?.pathExtension.lowercased() == "pdf"
@@ -30,7 +36,7 @@ struct ReaderWorkspaceView: View {
     }
     var body: some View {
         GeometryReader { geometry in
-            let showsMargin = hasPositionNotes && !notesCollapsed && geometry.size.width >= 680
+            let showsMargin = hasPositionNotes && !notes.wrappedValue.collapsed && geometry.size.width >= NotePresentation.minimumMarginWidth
             let nativePDF = isPDF && showPDF && store.readingSourceMode == "original"
             ZStack(alignment: .topLeading) {
                 Group {
@@ -140,34 +146,12 @@ struct ReaderWorkspaceView: View {
                         isPDF: nativePDF, showsMargin: showsMargin, visible: noteFan == nil, interactive: !interactionBlocked,
                         onExpand: { ids, snippets, origin in
                             store.readingCompanionVisible = false; showOutline = false
-                            noteFan = .init(ids: ids, snippets: snippets, origin: origin, owner: WorkspacePickerOwner(store: store))
+                            notes.wrappedValue.fan = .init(ids: ids, snippets: snippets, origin: origin, owner: WorkspacePickerOwner(store: store))
                         })
                 }
-                if hasPositionNotes && noteFan == nil && store.positionNoteRequest == nil {
-                    let origin = geometry.frame(in: .global).origin
-                    let x = companionBounds.isEmpty ? geometry.size.width - 106 : companionBounds.midX - origin.x
-                    let y = companionBounds.isEmpty ? 88 : companionBounds.maxY - origin.y + 30
-                    Button {
-                        if geometry.size.width < 680 {
-                            store.readingCompanionVisible = false; showOutline = false
-                            noteFan = .init(ids: store.activeNotePlacements.filter { $0.value.unitID == store.selectedUnitID }.map(\.key).sorted(), snippets: [:], origin: .init(x: geometry.size.width - 36, y: 102), owner: WorkspacePickerOwner(store: store))
-                        } else { withAnimation(ReadingMotion.animation(reduce: reduceMotion)) { notesCollapsed.toggle() } }
-                    } label: { Image(systemName: showsMargin ? "chevron.right" : "note.text").font(.system(size: 13)).frame(width: 36, height: 36) }
-                        .buttonStyle(ReadingQuietButtonStyle(radius: 18)).readingGlass(radius: 18, interactive: true)
-                        .position(x: max(28, min(geometry.size.width - 28, x)), y: max(80, y))
-                        .allowsHitTesting(!interactionBlocked)
-                        .help(showsMargin ? "收起所有页边便签与留白，恢复原来的阅读模式" : "展开页边便签")
-                        .accessibilityLabel(showsMargin ? "收起页边便签" : "展开页边便签")
-                        .accessibilityIdentifier("reader-position-notes-toggle")
-                }
                 ReaderFloatingPanel(title: "目录与书签", icon: "list.bullet", width: 302, height: 560, trailing: false, isPresented: $showOutline, viewport: geometry.size, bottomReserve: 88, avoidRects: pdfChrome,
-                    showsRestoreButton: false, unifiedDismiss: true,
+                    showsRestoreButton: false, unifiedDismiss: true, resizable: true,
                     onFrameChange: { value in if outlineFrame != value { outlineFrame = value } }) { ReaderOutlinePanel(bookmarksOnly: $bookmarksOnly) }
-                ReaderFloatingPanel(title: "伴读与对话", icon: "sparkles", width: max(376, ReadingCompanionToolbarMetrics.minimumPanelWidth), height: 620, minimumWidth: ReadingCompanionToolbarMetrics.minimumPanelWidth, isPresented: $store.readingCompanionVisible, viewport: geometry.size, bottomReserve: 88,
-                    avoidRects: pdfChrome + (outlineFrame.isEmpty ? [] : [outlineFrame]), elevated: true, showsRestoreButton: false, unifiedDismiss: true, resizable: true, showsCompanionTabs: true,
-                    onFrameChange: { frame in if companionFrame != frame { companionFrame = frame } }) {
-                    ReaderAIPanel()
-                }
                 ReaderInlineCard(state: inlineReading, viewport: geometry.size,
                     obstacles: inlineObstacles(in: geometry)).zIndex(9)
             }
@@ -183,15 +167,15 @@ struct ReaderWorkspaceView: View {
                     if value && geometry.size.width < 1000 { showOutline = false }
                     if !value { store.queryAllowsOrganizing = false }
                 }
-                .animation(ReadingMotion.animation(reduce: reduceMotion), value: store.readingCompanionVisible)
-                .onChange(of: store.bookID) { _, _ in inlineReading.clear(); notesCollapsed = false; noteFan = nil; store.positionNoteBinding = nil }
+                .onChange(of: store.bookID) { _, _ in inlineReading.clear(); notes.wrappedValue = .init(); store.positionNoteBinding = nil }
+                .onChange(of: noteFan != nil) { _, isOpen in if isOpen { showOutline = false } }
                 .onChange(of: store.positionNoteBinding?.id) { _, _ in armPositionBinding() }
                 .onChange(of: pdfController.isReady) { _, ready in if ready { armPositionBinding() } }
                 .onAppear { armPositionBinding() }
                 .overlay {
                     if let noteFan {
                         PositionNoteFan(presentation: noteFan, size: geometry.size, paperNamespace: notePaperNamespace,
-                            close: { self.noteFan = nil }).environmentObject(store)
+                            close: { notes.wrappedValue.fan = nil }).environmentObject(store)
                             .allowsHitTesting(store.positionNoteRequest == nil)
                             .accessibilityHidden(store.positionNoteRequest != nil)
                     }
@@ -204,7 +188,7 @@ struct ReaderWorkspaceView: View {
                         }.zIndex(300)
                     }
                 }
-                .onChange(of: store.collectionOwnerKey) { _, _ in noteFan = nil }
+                .onChange(of: store.collectionOwnerKey) { _, _ in notes.wrappedValue.fan = nil }
                 .onChange(of: store.selectedUnitID) { _, _ in inlineReading.clear() }
                 .onChange(of: store.readingSourceMode) { _, _ in inlineReading.clear() }
                 .onChange(of: store.sourceReadingSelection != nil) { _, selecting in if selecting { inlineReading.clear() } }
@@ -224,12 +208,10 @@ struct ReaderWorkspaceView: View {
         } else { store.beginPositionNote() }
     }
     private func inlineObstacles(in geometry: GeometryProxy) -> [CGRect] {
-        var obstacles = pdfChrome + [outlineFrame, companionFrame].filter { !$0.isEmpty && !$0.isNull }
-        if !progressBounds.isEmpty, !progressBounds.isNull {
-            let origin = geometry.frame(in: .global).origin
-            obstacles.append(progressBounds.offsetBy(dx: -origin.x, dy: -origin.y))
-        }
-        return obstacles
+        let origin = geometry.frame(in: .global).origin
+        return pdfChrome + [outlineFrame].filter { !$0.isEmpty && !$0.isNull }
+            + [companionBounds, progressBounds].filter { !$0.isEmpty && !$0.isNull }
+                .map { $0.offsetBy(dx: -origin.x, dy: -origin.y) }
     }
     private func pdfChromeBounds(offset: CGPoint) -> [String: CGRect] {
         guard isPDF, showPDF, store.readingSourceMode == "original" else { return [:] }
@@ -493,7 +475,7 @@ struct MarkdownText: View {
             })
     }
     private var preparedMarkdown: String {
-        MarkdownReferenceLinks.render(markdown, bookID: store.bookID ?? "", project: store.book)
+        MarkdownReferenceLinks.render(markdown, bookID: store.bookID ?? "", project: store.book, compact: true)
     }
 }
 

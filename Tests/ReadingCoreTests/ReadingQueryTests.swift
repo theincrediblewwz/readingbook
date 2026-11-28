@@ -3,6 +3,29 @@ import XCTest
 @testable import ReadingCore
 
 final class ReadingQueryTests: XCTestCase {
+    func testConversationEmptySearchReusesOnlyProvenAbsentTerms() async throws {
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: book())
+        let history = [ChatMessage(id: "first", role: "user", content: "港口出发"),
+                       ChatMessage(id: "second", role: "assistant", content: "夜间抵达")]
+        var session = ReadingQuerySession(snapshot: snapshot, history: history, loader: nil, providedDocuments: [:])
+        func row(_ result: String) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        }
+        let first = try await session.execute(name: "conversation_search", arguments: ["keywords": ["表单", "待考"], "mode": "any"], maximumBytes: 1800)
+        XCTAssertEqual(try row(first)["totalMatches"] as? Int, 0)
+        XCTAssertTrue(first.contains("当前会话全部2条可检索问答"))
+        let repeatResult = try await session.execute(name: "conversation_search", arguments: ["keywords": ["待考", "港口"], "mode": "all"], maximumBytes: 1800)
+        XCTAssertEqual(try row(repeatResult)["reusedEmptySearch"] as? Bool, true)
+        XCTAssertTrue(session.conversationExcerpts.isEmpty)
+
+        let differentMessages = try await session.execute(name: "conversation_search", arguments: ["keywords": ["港口", "夜间"], "mode": "all"], maximumBytes: 1800)
+        XCTAssertEqual(try row(differentMessages)["totalMatches"] as? Int, 0)
+        let found = try await session.execute(name: "conversation_search", arguments: ["keywords": ["港口", "待考"], "mode": "any"], maximumBytes: 1800)
+        XCTAssertEqual(try row(found)["totalMatches"] as? Int, 1)
+        XCTAssertNil(try row(found)["reusedEmptySearch"])
+        XCTAssertEqual(session.conversationExcerpts.map(\.0), ["first"])
+    }
+
     private func book() -> BookProject {
         var value = BookProject(id: "query-book", title: "范围测试", originalName: "book.pdf", sourceHash: "source", units: [
             SourceUnit(id: "u1", order: 0, chapter: "第一章", page: 1, text: "甲地战役。刘备在此。"),

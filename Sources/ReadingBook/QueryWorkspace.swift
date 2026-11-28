@@ -3,8 +3,24 @@ import CryptoKit
 import ReadingCore
 
 @MainActor extension AppStore {
+    var workbenchQuerySource: (scope: ReadingQueryScope, context: ReadingContext, title: String, fingerprint: String)? {
+        guard !hasWorkspaceAuxiliary, let view = activeComponentView, view.issue == nil,
+              let snapshot = view.snapshot, snapshot.sourceHash == book?.sourceHash, let context = view.context,
+              snapshot.scope != .book, snapshot.scope != .notes, !snapshot.unitIDs.isEmpty else { return nil }
+        return (snapshot.scope, context, snapshot.displayTitle, snapshot.scopeFingerprint)
+    }
+    var usesWorkbenchQuerySource: Bool { queryUsesWorkbenchSource && workbenchQuerySource != nil }
+    var queryReadingScope: ReadingQueryScope {
+        queryUsesWorkbenchSource ? workbenchQuerySource?.scope ?? queryScope : queryScope
+    }
     var queryReadingContext: ReadingContext {
-        readingQueryContext(for: queryScope)
+        if queryUsesWorkbenchSource, let source = workbenchQuerySource { return source.context }
+        return readingQueryContext(for: queryScope)
+    }
+    var canUseCurrentQuerySource: Bool { usesWorkbenchQuerySource || canUseQueryScope(queryScope) }
+    var querySuggestionSourceKey: String {
+        if queryUsesWorkbenchSource, let source = workbenchQuerySource { return source.fingerprint }
+        return queryScope.rawValue + "|" + (selectedUnitID ?? "")
     }
     private func readingQueryContext(for scope: ReadingQueryScope) -> ReadingContext {
         var context = currentReadingContext
@@ -49,6 +65,7 @@ import ReadingCore
         return context
     }
     var queryScopePreview: String {
+        if usesWorkbenchQuerySource, let source = workbenchQuerySource { return source.title }
         switch queryScope {
         case .selection: return querySelectionText.map { "所选文字 · \($0.count) 字" } ?? "请先在原文选择文字"
         case .page: return selectedUnit?.page.map { "当前页 · 第 \($0) 页" } ?? "当前阅读位置"
@@ -200,7 +217,11 @@ struct QueryScopeControl: View {
     @State private var choosingRange = false
     var body: some View {
         Button { owner = WorkspacePickerOwner(store: store); presented = true } label: {
-            HStack(spacing: 5) { Label(store.queryScope.title, systemImage: icon(store.queryScope)); Image(systemName: "chevron.down").font(.system(size: 9)) }
+            HStack(spacing: 5) {
+                Label(store.usesWorkbenchQuerySource ? "工作台原文" : store.queryScope.title,
+                      systemImage: store.usesWorkbenchQuerySource ? "square.grid.2x2" : icon(store.queryScope))
+                Image(systemName: "chevron.down").font(.system(size: 9))
+            }
                 .font(.system(size: compact ? 14 : 15, weight: .medium)).frame(minHeight: 44)
         }.buttonStyle(ReadingQuietButtonStyle()).fixedSize().disabled(store.isQueryBusy).help("选择这次提问允许读取的内容")
             .popover(isPresented: $presented) {
@@ -215,6 +236,23 @@ struct QueryScopeControl: View {
                         } cancel: { choosingRange = false }
                     } else { ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
+                            if let source = store.workbenchQuerySource {
+                                Button {
+                                    guard owner?.matches(store) == true else { return }
+                                    store.queryUsesWorkbenchSource = true
+                                    presented = false
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "square.grid.2x2").foregroundStyle(Palette.accent).frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text("工作台原文").font(.system(size: 14, weight: .medium))
+                                            Text(source.title).font(.system(size: 12)).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if store.usesWorkbenchQuerySource { Image(systemName: "checkmark").foregroundStyle(Palette.accent) }
+                                    }.frame(minHeight: 44).padding(.horizontal, 10)
+                                }.buttonStyle(ReadingQuietButtonStyle())
+                            }
                             ForEach(ReadingQueryScope.allCases, id: \.self) { scope in
                                 Button {
                                     guard owner?.matches(store) == true else { return }
@@ -225,11 +263,11 @@ struct QueryScopeControl: View {
                                     HStack(spacing: 12) {
                                         Image(systemName: icon(scope)).foregroundStyle(Palette.accent).frame(width: 24)
                                         VStack(alignment: .leading, spacing: 4) { Text(scope.title).font(.system(size: 14, weight: .medium)); Text(detail(scope)).font(.system(size: 12)).foregroundStyle(.secondary) }
-                                        Spacer(); if store.queryScope == scope { Image(systemName: "checkmark").foregroundStyle(Palette.accent) }
+                                        Spacer(); if !store.usesWorkbenchQuerySource && store.queryScope == scope { Image(systemName: "checkmark").foregroundStyle(Palette.accent) }
                                     }.padding(12).frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
                                 }.buttonStyle(ReadingQuietButtonStyle()).disabled(!store.canUseQueryScope(scope)).help(detail(scope))
                             }
-                            if store.queryScope == .notes {
+                            if store.queryReadingScope == .notes {
                                 Divider().padding(.vertical, 6)
                                 Button("选择全部已保存笔记") { guard owner?.matches(store) == true else { return }; store.queryDocumentIDs = nil }
                                     .buttonStyle(ReadingToolbarButtonStyle())

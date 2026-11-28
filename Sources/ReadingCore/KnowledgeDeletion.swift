@@ -87,6 +87,12 @@ public enum KnowledgeDeletion {
         let removedRelations = Set(project.relations.filter { $0.fromID == id || $0.toID == id }.map(\.id))
         project.relations.removeAll { removedRelations.contains($0.id) }
         project.temporalKnowledge?.relationMetadata.removeAll { removedRelations.contains($0.relationID) || ($0.spatial?.referenceIDs.contains(id) ?? false) }
+        if var temporal = project.temporalKnowledge {
+            for index in temporal.eventMetadata.indices where temporal.eventMetadata[index].area?.placeIDs.contains(id) == true {
+                temporal.eventMetadata[index].area = nil
+            }
+            project.temporalKnowledge = temporal
+        }
         for index in project.documents.indices { project.documents[index].linkedIDs.removeAll { $0 == id } }
         let documents = Dictionary(project.documents.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var removedNodes = Set<String>()
@@ -110,7 +116,7 @@ public enum KnowledgeDeletion {
             var cleaned = ReadingExperienceRuntime.removeTarget(id, from: experience)
             let temporal = project.temporalKnowledge ?? TemporalKnowledgeState()
             let externalAnchorIDs = Set(temporal.presences.flatMap(\.sourceAnchorIDs) + temporal.participations.flatMap(\.sourceAnchorIDs)
-                + temporal.eventMetadata.flatMap(\.sourceAnchorIDs) + temporal.relationMetadata.flatMap(\.sourceAnchorIDs))
+                + temporal.eventMetadata.flatMap(\.referencedSourceAnchorIDs) + temporal.relationMetadata.flatMap(\.sourceAnchorIDs))
             let kept = Set(cleaned.anchors.map(\.id)).union(externalAnchorIDs)
             cleaned.anchors = experience.anchors.filter { kept.contains($0.id) }
             project.readingExperience = cleaned

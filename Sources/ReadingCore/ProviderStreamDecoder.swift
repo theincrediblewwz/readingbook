@@ -54,13 +54,17 @@ final class ProviderStreamDecoder: @unchecked Sendable {
             pending.removeAll(); try consumeLine(text)
         }
         try dispatchEvent()
-        guard let finishReason else { throw invalid("模型流式响应中途结束，缺少完成标记；当前内容未计为已读。") }
+        guard let finishReason else { throw incomplete("模型流式响应中途结束，缺少完成标记；当前内容未计为已读。") }
         let ordered = calls.keys.sorted()
         guard ordered.isEmpty || ordered == Array(0..<ordered.count) else { throw invalid("模型工具分片序号不连续。") }
         let toolCalls = try ordered.map { index -> ProviderClient.ToolCall in
             let call = calls[index]!
-            guard !call.id.isEmpty, call.id.count <= 200, call.type == "function", !call.name.isEmpty,
-                  call.name.count <= 200, call.arguments.utf8.count <= 512 * 1024 else { throw invalid("模型工具分片不完整或超出限制。") }
+            guard call.id.count <= 200, call.type == "function", call.name.count <= 200,
+                  call.arguments.utf8.count <= 512 * 1024 else { throw invalid("模型工具分片不完整或超出限制。") }
+            guard !call.id.isEmpty, !call.name.isEmpty else {
+                if finishReason == "stop" || finishReason == "tool_calls" { throw incomplete("模型工具分片不完整。") }
+                throw invalid("模型工具分片不完整或超出限制。")
+            }
             return ProviderClient.ToolCall(id: call.id, type: call.type, function: .init(name: call.name, arguments: call.arguments))
         }
         guard Set(toolCalls.map(\.id)).count == toolCalls.count else { throw invalid("模型工具调用 ID 重复。") }
@@ -106,33 +110,46 @@ final class ProviderStreamDecoder: @unchecked Sendable {
                 if let value = delta[key], !(value is NSNull), !(value is String) { throw invalid("模型返回了无效的文本分片。") }
             }
             if let role = delta["role"] as? String, role != "assistant" { throw invalid("模型返回了非 assistant 分片。") }
-            if let text = delta["content"] as? String { try retain(text); content += text; snapshot.answerCharacters += text.unicodeScalars.count; snapshot.phase = .answering }
             // Preserve the existing DeepSeek replay field. Other providers'
             // reasoning/summary text is counted without inventing a message
             // field or copying opaque signatures into UI telemetry.
             if let replay = delta["reasoning_content"] as? String { try retain(replay); reasoning += replay }
             let detailText = (delta["reasoning_details"] as? [[String: Any]])?.compactMap { ($0["text"] as? String) ?? ($0["summary"] as? String) }.joined()
             let thought = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String) ?? detailText
-            if let thought { snapshot.reasoningCharacters += thought.unicodeScalars.count; if (delta["content"] as? String)?.isEmpty != false { snapshot.phase = .reasoning } }
-            if let text = delta["refusal"] as? String { try retain(text); refusal += text }
+            if let thought, !thought.isEmpty {
+                snapshot.reasoningCharacters += thought.unicodeScalars.count
+                enter(.reasoning)
+            }
+            if let text = delta["content"] as? String, !text.isEmpty {
+                try retain(text)
+                content += text
+                snapshot.answerCharacters += text.unicodeScalars.count
+                enter(.answering)
+            }
+            if let text = delta["refusal"] as? String, !text.isEmpty {
+                try retain(text)
+                refusal += text
+                enter(.answering)
+            }
             if let rawCalls = delta["tool_calls"], !(rawCalls is NSNull) {
                 guard let fragments = rawCalls as? [[String: Any]] else { throw invalid("模型工具分片格式无效。") }
                 guard fragments.count <= 32 else { throw invalid("模型工具调用分片过多。") }
+                var hasPayload = false
                 for fragment in fragments {
                     guard let rawIndex = fragment["index"] as? NSNumber, CFGetTypeID(rawIndex) != CFBooleanGetTypeID(),
                           rawIndex.doubleValue.rounded() == rawIndex.doubleValue, (0..<32).contains(rawIndex.intValue) else { throw invalid("模型工具调用分片序号无效。") }
                     let index = rawIndex.intValue
                     var call = calls[index] ?? Call()
-                    if let id = fragment["id"] as? String { try retain(id); call.id += id }
+                    if let id = fragment["id"] as? String { try retain(id); call.id += id; hasPayload = hasPayload || !id.isEmpty }
                     if let type = fragment["type"] as? String { guard type == "function" else { throw invalid("模型工具类型无效。") }; call.type = type }
                     if let function = fragment["function"] as? [String: Any] {
-                        if let name = function["name"] as? String { try retain(name); call.name += name }
-                        if let arguments = function["arguments"] as? String { try retain(arguments); call.arguments += arguments }
+                        if let name = function["name"] as? String { try retain(name); call.name += name; hasPayload = hasPayload || !name.isEmpty }
+                        if let arguments = function["arguments"] as? String { try retain(arguments); call.arguments += arguments; hasPayload = hasPayload || !arguments.isEmpty }
                     }
                     guard call.id.utf8.count <= 800, call.name.utf8.count <= 800, call.arguments.utf8.count <= 512 * 1024 else { throw invalid("模型工具参数超过允许范围。") }
                     calls[index] = call
                 }
-                if !fragments.isEmpty { snapshot.phase = .receivingTools }
+                if hasPayload { enter(.receivingTools) }
             }
         } else if let rawDelta = choice["delta"], !(rawDelta is NSNull) { throw invalid("模型文本分片格式无效。") }
         if let reason = choice["finish_reason"] as? String {
@@ -140,12 +157,21 @@ final class ProviderStreamDecoder: @unchecked Sendable {
             finishReason = reason
         }
     }
+    private func enter(_ phase: AIProgressPhase) {
+        guard snapshot.phase != phase else { return }
+        snapshot.phase = phase
+        // A single network chunk can include several SSE events.
+        onProgress?(snapshot)
+    }
     private func retain(_ text: String) throws {
         let size = text.utf8.count
         guard size <= BoundedProviderResponse.maximumBytes - retainedPayloadBytes else { throw invalid("模型实际正文、推理与工具参数合计超过 4 MiB 限制，当前结果未提交。") }
         retainedPayloadBytes += size
     }
     private func invalid(_ message: String) -> ReadingError { .invalid(message) }
+    private func incomplete(_ message: String) -> ProviderClient.IncompleteStream {
+        .init(message: message, tokenCost: totalTokens.flatMap { $0 > 0 ? $0 : nil })
+    }
 }
 
 /// Some compatible gateways return JSON even when streaming was requested.

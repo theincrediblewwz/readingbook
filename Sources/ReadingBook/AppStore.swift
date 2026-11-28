@@ -15,10 +15,11 @@ import ReadingCore
                 clearWorkspaceAuxiliaryForNewSource()
                 // Pending navigation belongs to the book that requested it.
                 if requestedWorkspaceRoute != nil { requestedWorkspaceRoute = nil }
-                queryTask?.cancel(); companionTask?.cancel()
+                queryTask?.cancel(); companionTask?.cancel(); answerEventNavigationTask?.cancel()
                 pendingPlanRegeneration = nil
                 readingPreparationState.reset()
-                readingComponentView = nil; lastReadingComponentSource = nil; rememberedReadingComponentSources = [:]; renderedCompositionState = nil
+                readingComponentView = nil; lastReadingComponentSource = nil; rememberedReadingComponentSources = [:]; workbenchEvidenceReturn = nil
+                renderedCompositionState = nil; renderedMapWorkbench = nil
                 readerChapterAnchor = nil
                 teacherBackground.cancelAll(); sentenceTranslation.cancelAll()
                 queryDocumentIDs = nil; queryAttachedDocumentIDs = []; queryAuthorizedNodeIDs = []; queryReferencedAnswerIDs = []; queryComposerDraft.text = ""
@@ -34,6 +35,7 @@ import ReadingCore
                 queryAnswerStyle = UserDefaults.standard.string(forKey: "chat-style-" + (bookID ?? "")).flatMap(ReadingAnswerStyle.init(rawValue:)) ?? .mentor
                 querySourceRange = nil
                 if queryScope == .selection || queryScope == .range { queryScope = .page }
+                queryUsesWorkbenchSource = true
             }
         }
     }
@@ -58,6 +60,8 @@ import ReadingCore
     @Published var requestedWorkspaceRoute: String?
     @Published var requestedWorkspaceInternalURL: URL?
     var requestedWorkspaceInternalURLOwner: WorkspaceAuxiliaryPresentation?
+    var answerEventNavigationTask: Task<Void, Never>?
+    @Published var workbenchEvidenceReturn: WorkbenchEvidenceReturn?
     @Published var workspaceMemory = BookWorkspaceMemory()
     @Published var workspaceMemoryRevision = 0
     var restoringWorkspaceMemory = false
@@ -80,6 +84,7 @@ import ReadingCore
     let readingPreparationState = ReadingPreparationState()
     @Published var readingCompanionTab = "companion"
     @Published var readingCompanionVisible = false
+    @Published var readingCompanionRevealRequest: UUID?
     @Published var readingCompanionSection = "context"
     @Published var readingSourceMode = "original" { didSet { updateWorkspaceMemory { $0.readingSourceMode = readingSourceMode } } }
     private(set) var readingExperienceIndexRevision: UInt64 = 0
@@ -88,7 +93,10 @@ import ReadingCore
     }
     @Published var readingScopeCurrent = false
     @Published var lastQuestionContext = ""
-    @Published var queryScope: ReadingQueryScope = .page
+    @Published var queryScope: ReadingQueryScope = .page {
+        didSet { queryUsesWorkbenchSource = false }
+    }
+    @Published var queryUsesWorkbenchSource = true
     @Published var querySourceRange: ReadingQueryRange?
     /// nil means all active notes; an empty set is an explicit empty selection.
     @Published var queryDocumentIDs: Set<String>?
@@ -121,7 +129,10 @@ import ReadingCore
     var queryReviewContinuation: QueryReviewContinuation?
     var requestHistoryWindow: AIRequestHistoryWindow?
     var queryActiveGrantID: String?
-    @Published var queryAllowsOrganizing = false
+    @Published var queryOpensWorkbenchImmediately = false
+    @Published var queryAllowsOrganizing = false {
+        didSet { if !queryAllowsOrganizing, queryOpensWorkbenchImmediately { queryOpensWorkbenchImmediately = false } }
+    }
     @Published var queryInteractionMode: ReadingConversationMode = .reading {
         didSet { if let bookID { UserDefaults.standard.set(queryInteractionMode.rawValue, forKey: "chat-mode-" + bookID) } }
     }
@@ -159,9 +170,12 @@ import ReadingCore
     @Published var lastReadingComponentSource: ReadingComponentSourceChoice?
     @Published var rememberedReadingComponentSources: [String: ReadingComponentSourceChoice] = [:]
     var renderedCompositionState: RenderedCompositionState?
+    var renderedMapWorkbench: RenderedMapWorkbench?
     @Published var renderedSelectedNodeIDs: [String] = []
     @Published var workspaceAICommand: WorkspaceAICommand?
     var workspaceAIResponses: [UUID: Data] = [:]
+    // Optional native-test observer. No persistence or work when unattached.
+    var mapObservationProbe: ((String, String, String) -> Void)?
     @Published var readingExperienceError: String?
     @Published var showingLibrarySearch = false
     @Published var libraryAISearchQuery: String?
@@ -231,6 +245,7 @@ import ReadingCore
     private var errorMessageRevision: UInt64 = 0
     @Published var showingSettings = false
     @Published var showingPlugins = false
+    @Published var workbenchPackRequest: WorkbenchPackRequest?
     @Published var showingOCR = false
     @Published var showingTrash = false
     @Published var isRecognizingPDF = false
@@ -260,6 +275,7 @@ import ReadingCore
     }
     @Published var catalogOperations = 0
     @Published var libraryRootURL: URL {
+        willSet { if newValue != libraryRootURL { workbenchEvidenceReturn = nil } }
         didSet { if oldValue != libraryRootURL { readingComponentView = nil; lastReadingComponentSource = nil; rememberedReadingComponentSources = [:]; renderedCompositionState = nil; querySourceRange = nil; if queryScope == .range { queryScope = .page }; currentBookRevision &+= 1; cancelPositionNoteForSourceChange(); readerEditUndo.clear(); positionNoteOpenID = nil; auxiliaryPresentation = nil; notesPresentation = nil; requestedWorkspaceInternalURL = nil; requestedWorkspaceInternalURLOwner = nil; requestedWorkspaceRoute = nil; teacherBackground.cancelAll(); sentenceTranslation.cancelAll(); questionSuggestions.reset(); queryReferencedAnswerIDs = []; companionReferencedAnswerIDs = []; positionNoteBinding = nil; queryMemoryTask?.cancel(); queryMemoryStatus = ""; queryMemoryRequested = false; queryTask?.cancel(); companionTask?.cancel(); pendingPlanRegeneration = nil; readingPreparationState.reset() } }
     }
     @Published var lastTrashedProjectURL: URL?
@@ -313,6 +329,7 @@ import ReadingCore
          connectionProbe: @escaping @Sendable (ProviderSettings, String) async throws -> String = {
              try await ProviderProbe.test(settings: $0, apiKey: $1)
          }) {
+        ModernMapBasemap.migratePreference(in: .standard)
         self.sharedAIRequests = sharedAIRequests
         self.localCredentials = localCredentials
         self.connectionProbe = connectionProbe
@@ -350,10 +367,24 @@ import ReadingCore
         }
         catch { errorMessage = "书库读取失败，原文件已保留：\(error.localizedDescription)" }
     }
+    func canOpenBookForReading(_ id: String) -> Bool {
+        !isBusy || canReturnToCurrentReading(id)
+    }
+
+    private func canReturnToCurrentReading(_ id: String) -> Bool {
+        id == bookID && isQueryBusy && hasBackgroundReadingProgress && queryProgressState.value.isRunning
+            && !isExclusiveBusy && !storageState.working && !isSavingDocument
+    }
+
     func selectBook(_ id: String, preferredRoute: String? = nil) async {
-        guard !isBusy else { return }
+        let returnsToCurrentReading = preferredRoute == "reader" && canReturnToCurrentReading(id)
+        guard !isBusy || returnsToCurrentReading else { return }
         guard !editorDirty else { errorMessage = "请先保存当前文档，再切换书籍。"; return }
         guard let selectedProject = books.first(where: { $0.id == id }) else { errorMessage = "这本书当前不可用，请回到书库重新选择。"; return }
+        if returnsToCurrentReading {
+            WorkspaceAuxiliaryNavigation.commit(.route("reader"), store: self)
+            return
+        }
         let owner = repository, root = libraryRootURL
         let previousBookID = bookID, previousRoute = route, previousURL = sourceFileURL
         let previousSourceMode = readingSourceMode
@@ -428,6 +459,9 @@ import ReadingCore
         if let preferredRoute, !editorDirty { route = preferredRoute }
         restoringWorkspaceMemory = false
         workspaceMemoryRevision &+= 1
+        restorePausedBackgroundWorkbenchReply()
+        restorePendingWorkbenchLayoutProgress()
+        restoreCompletedBackgroundWorkbench()
         rememberWorkspaceNavigation()
         refreshReadingExperienceIndex()
         Task { try? await owner.refreshReadableViews(id: id, archived: false) }
@@ -462,8 +496,9 @@ import ReadingCore
         do { try ReadingWorkflowRuntime.resetRetry(stepID: stepID, in: &current); publish(try await repository.save(current)); activity = "已重置此步骤的重试预算，点击继续分析可重试。" }
         catch { errorMessage = error.localizedDescription }
     }
+    var hasConfiguredModel: Bool { !settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var providerReady: Bool {
-        if settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { errorMessage = "请先在模型设置中填写模型名称与服务地址。"; showingSettings = true; return false }
+        if !hasConfiguredModel { errorMessage = "请先在模型设置中填写模型名称与服务地址。"; showingSettings = true; return false }
         return true
     }
     func dismissErrorAfterViewUpdate() {
@@ -581,10 +616,11 @@ import ReadingCore
         } catch { errorMessage = error.localizedDescription }
     }
     func cancelQuery() { queryTask?.cancel() }
-    func ask(_ question: String, allowsOrganizing: Bool = false) {
+    func ask(_ question: String, allowsOrganizing: Bool = false, inBackground: Bool = false) {
         guard let current = book, canStartQuery, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, providerReady else { return }
         guard question.count <= 4000 else { errorMessage = "问题最多 4000 字，请缩短后再发送；输入内容保留。"; return }
-        let context = queryReadingContext, scope = queryScope, preferences = currentQueryPreferences
+        let startedAt = Date(), monotonicStart = ProcessInfo.processInfo.systemUptime
+        let context = queryReadingContext, scope = queryReadingScope, preferences = currentQueryPreferences
         let documentIDs = queryDocumentIDs.map { Array($0).sorted() }
         let attachedDocumentIDs = scope == .notes ? [] : queryAttachedDocumentIDs.sorted()
         let authorizedNodeIDs = preferences.interaction == .functional ? queryAuthorizedNodeIDs.sorted() : []
@@ -595,21 +631,32 @@ import ReadingCore
         var requestSettings = settings
         requestSettings.transportSessionID = "readingbook-" + current.id + "-chat-" + preferences.contextIdentity
         let requestKey = apiKey
-        let workspaceSnapshot = preferences.interaction == .functional ? makeReadingWorkspaceSnapshot() : nil
+        let initialWorkspace = makeReadingWorkspaceSnapshot()
+        let initialContents = currentReadingWorkbenchContents()
+        let openedSource = activeComponentView.flatMap { state in
+            state.issue == nil ? state.snapshot.map { (rendererID: state.route, snapshot: $0) } : nil
+        }
+        let viewContextID = readingVisibilityContextID
+        let pendingProjection = initialWorkspace?.observationStatus == .pending ? renderedCompositionState?.projectionID : nil
         let hostOperationContext = preferences.interaction == .functional ? queryHostOperationContext : nil
         let mayOrganize = allowsOrganizing && preferences.interaction == .functional
+        let backgroundOrganization = inBackground && mayOrganize && route == "reader" && !hasWorkspaceAuxiliary
         queryAllowsOrganizing = false
         let requestRunID = UUID()
         queryRunID = requestRunID
         isQueryBusy = true
+        if backgroundOrganization { readingCompanionVisible = false }
         questionSuggestions.cancelActive()
-        lastQuestionContext = queryScopePreview; queryDisclosure = "正在准备阅读内容…"; queryRetryQuestion = nil; queryAwaitingReview = false
+        lastQuestionContext = queryScopePreview
+        queryDisclosure = pendingProjection == nil ? "正在准备阅读内容…" : "正在等地图停稳…"
+        queryRetryQuestion = nil; queryAwaitingReview = false
         let previousChangeIDs = Set(current.controlledChanges?.receipts.map(\.operationID) ?? [])
         queryTask = Task {
-            let aiRunID = await beginQueryProgress(title: "与书对话", settings: requestSettings)
+            var progressID: UUID?
             var writeGrant: ControlledWriteGrant?
+            var completionReviewPending = false
             defer {
-                finishAIProgress(aiRunID)
+                if let progressID { finishAIProgress(progressID, completionReviewPending: completionReviewPending) }
                 cancelQueryReviewWait(runID: requestRunID)
                 if queryRunID == requestRunID { isQueryBusy = false; queryTask = nil; queryRunID = nil; queryActiveGrantID = nil; queryAwaitingReview = false }
             }
@@ -621,6 +668,14 @@ import ReadingCore
             do {
                 try Task.checkCancellation()
                 guard queryRunID == requestRunID, bookID == current.id, libraryRootURL == requestRoot else { throw CancellationError() }
+                let aiRunID = await beginQueryProgress(title: backgroundOrganization ? "后台整理" : "与书对话", settings: requestSettings,
+                    startedAt: startedAt, monotonicStart: monotonicStart, backgroundOrganization: backgroundOrganization)
+                progressID = aiRunID
+                let (workspaceSnapshot, startingWorkbench) = try await settleQuestionWorkspace(initialWorkspace, contents: initialContents,
+                    contextID: viewContextID, projectionID: pendingProjection)
+                try Task.checkCancellation()
+                guard queryRunID == requestRunID, bookID == current.id, libraryRootURL == requestRoot else { throw CancellationError() }
+                queryDisclosure = "正在准备阅读内容…"
                 let requestProject = scope == .chapter || (scope == .range && context.queryRange?.kind == .chapters)
                     ? try await ensureBookChapterOutline(project: current) : current
                 let worker = Task.detached(priority: .userInitiated) {
@@ -646,6 +701,7 @@ import ReadingCore
                 try Task.checkCancellation()
                 guard queryRunID == requestRunID, bookID == current.id, libraryRootURL == requestRoot else { throw CancellationError() }
                 publish(questionBase)
+                keepWorkbenchReplyQuestion(sentMessage.id, settings: requestSettings, runID: aiRunID)
                 try Task.checkCancellation()
                 if mayOrganize {
                     writeGrant = try await repository.issueChangeGrant(bookID: current.id, permissions: [.knowledge, .graph, .documents, .bookScheme],
@@ -653,9 +709,10 @@ import ReadingCore
                         reason: "读者选择本次整理；原问题ID：\(sentMessage.id)；摘要：" + String(question.prefix(500)))
                     queryActiveGrantID = writeGrant?.id
                 }
-                let proposalTools = writeGrant.map { readingProposalAccess(grant: $0, snapshot: snapshot, runID: requestRunID) }
+                let proposalTools = writeGrant.map { readingProposalAccess(grant: $0, snapshot: snapshot, runID: requestRunID, progressID: aiRunID) }
                 let viewTools = readingViewToolAccess(bookID: current.id, sourceHash: current.sourceHash,
-                    runID: requestRunID, grant: writeGrant, snapshot: snapshot, context: context)
+                    runID: requestRunID, grant: writeGrant, snapshot: snapshot, context: context, initialWorkbenchContents: startingWorkbench,
+                    progressID: aiRunID, backgroundOrganization: backgroundOrganization)
                 await queryReader.resetBudget()
                 var answer = try await queryReader.answerDetailed(question: question, prepared: prepared, settings: requestSettings, apiKey: requestKey,
                     memory: memory, memoryEnabled: memoryEnabled, documentLoader: { document in
@@ -667,29 +724,57 @@ import ReadingCore
                       book?.sourceHash == current.sourceHash else { throw CancellationError() }
                 answer.message.conversationMode = preferences.interaction; answer.message.answerStyle = preferences.style
                 answer.message.readingContext = chatContext
+                answer.message.pendingLayoutContinuation = answer.message.pendingLayoutContinuation?.binding(to: sentMessage.id)
+                if let openedSource, let writeGrant, let saved = book {
+                    ReadingAnswerWorkbenchNavigation.attachAppendedScope(to: &answer.message, rendererID: openedSource.rendererID,
+                        previous: openedSource.snapshot, snapshot: snapshot, context: context, grantID: writeGrant.id, in: saved)
+                }
                 var result = questionBase; result.chats.append(answer.message)
                 markAIProgressSaving(aiRunID)
                 let committed = try await repository.commitAIResult(base: questionBase, result: result, operationID: "answer-" + answer.message.id)
                 guard queryRunID == requestRunID, bookID == current.id, libraryRootURL == requestRoot else { throw CancellationError() }
+                recordLocalAIProgress(aiRunID, .presenting)
                 publish(committed); requestsUsed = await queryReader.requestCount
+                completionReviewPending = answer.diagnostics.completionReview?.skipReason == .outputLimit
+                finishWorkbenchReply(aiRunID)
+                recordLocalAIProgress(aiRunID, .requestCompleted)
                 queryReferencedAnswerIDs.subtract(referencedAnswerIDs)
                 queryDisclosure = ([answer.diagnostics.disclosure] + answer.diagnostics.notices).joined(separator: "\n")
-                if memoryEnabled { await saveQueryMemory(answer.memory, for: snapshot, preferences: preferences, root: requestRoot) }
+                if memoryEnabled, let memory = answer.memory {
+                    recordLocalAIProgress(aiRunID, .saving)
+                    await saveQueryMemory(memory, for: snapshot, preferences: preferences, root: requestRoot)
+                    recordLocalAIProgress(aiRunID, .requestCompleted)
+                }
                 if answer.diagnostics.awaitingReview {
                     queryRetryQuestion = question
                     queryAwaitingReview = true
                     activity = "修改已准备，审阅后可以继续整理。"
+                } else if answer.diagnostics.layoutSavePending {
+                    if answer.message.pendingLayoutContinuation != nil {
+                        var value = queryProgressState.value
+                        value.layoutContinuationAnswerID = answer.message.id
+                        queryProgressState.value = value
+                    } else { queryRetryQuestion = question }
+                    activity = "工作台仍有调整待保存。"
+                } else if completionReviewPending {
+                    activity = "已有工作台成果可查看，独立复核待完成。"
                 } else if !isSmartReadingRunning { activity = "回答已生成，可以选一段记入笔记。" }
             } catch {
                 let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
-                finishAIProgress(aiRunID, error: cancelled ? CancellationError() : error)
+                if let progressID { finishAIProgress(progressID, error: cancelled ? CancellationError() : error) }
                 guard queryRunID == requestRunID, bookID == current.id, libraryRootURL == requestRoot else { return }
                 queryRetryQuestion = question
                 queryAwaitingReview = false
-                if cancelled { queryDisclosure = "已停止回答，已发送的问题保留。" }
+                if cancelled { queryDisclosure = progressID == nil ? "已停止准备，可再次发送。" : "已停止回答，已发送的问题保留。" }
+                else if backgroundOrganization { queryDisclosure = "后台整理已停下。可在任务进度查看原因。" }
                 else { errorMessage = error.localizedDescription }
                 let saved = book?.id == current.id ? (book?.controlledChanges?.receipts.filter { !previousChangeIDs.contains($0.operationID) && $0.undoneAt == nil }.count ?? 0) : 0
                 if saved > 0 { queryDisclosure = "回答未完成；已保存的授权整理可在记录中查看或撤销。" }
+                if pendingBackgroundWorkbenchReply != nil {
+                    queryRetryQuestion = nil
+                    queryDisclosure = "工作台已保存，文字回答可在左下角的整理进度继续。"
+                    savePausedBackgroundWorkbenchReply()
+                }
                 requestsUsed = await queryReader.requestCount
             }
         }
@@ -721,6 +806,23 @@ import ReadingCore
         }
         let requestRoot = libraryRootURL
         let parts = url.pathComponents.filter { $0 != "/" }
+        if url.host == "book", parts.count == 3, ["event", "date"].contains(parts[1]) {
+            await openAnswerEvent(url, bookID: parts[0], eventID: parts[2], dateLink: parts[1] == "date")
+            return
+        }
+        if url.host == "book", parts.count == 3, parts[1] == "relation" {
+            await openAnswerRelation(url, bookID: parts[0], relationID: parts[2])
+            return
+        }
+        if url.host == "book", parts.count == 3, parts[1] == "route" {
+            await openAnswerRoute(url, bookID: parts[0], linkID: parts[2])
+            return
+        }
+        if url.host == "book", parts.count == 3, parts[1] == "workbench" {
+            openPendingAnswerWorkbench(url, bookID: parts[0], viewID: parts[2])
+            return
+        }
+        answerEventNavigationTask?.cancel()
         let kind: String, id: String
         if url.host == "book", parts.count == 3 {
             let targetBook = parts[0]
@@ -731,11 +833,21 @@ import ReadingCore
         } else { kind = url.host ?? ""; id = parts.last ?? "" }
         if kind == "anchor" { focusReadingAnchor(id) }
         else if kind == "unit", let project = book, project.units.contains(where: { $0.id == id }) {
-            navigateToUnit(id); route = "reader"
+            navigateToEvidenceUnit(id)
             let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-            if let quote = query.first(where: { $0.name == "quote" })?.value,
-               let anchor = try? ReadingExperienceRuntime.createAnchor(sourceHash: project.sourceHash, unitID: id, quote: quote,
-                         prefix: query.first(where: { $0.name == "prefix" })?.value ?? "", suffix: query.first(where: { $0.name == "suffix" })?.value ?? "", in: project) {
+            if let quote = query.first(where: { $0.name == "quote" })?.value {
+                let anchor: SourceAnchor?
+                if let anchorID = query.first(where: { $0.name == "anchor" })?.value {
+                    let location = query.first(where: { $0.name == "location" })?.value.flatMap(Int.init)
+                    let length = query.first(where: { $0.name == "length" })?.value.flatMap(Int.init)
+                    anchor = location.flatMap { start in
+                        length.flatMap { ReadingExperienceRuntime.restoreAnchor(id: anchorID, unitID: id, location: start, length: $0, in: project) }
+                    }
+                } else {
+                    anchor = try? ReadingExperienceRuntime.createAnchor(sourceHash: project.sourceHash, unitID: id, quote: quote,
+                        prefix: query.first(where: { $0.name == "prefix" })?.value ?? "", suffix: query.first(where: { $0.name == "suffix" })?.value ?? "", in: project)
+                }
+                guard let anchor, anchor.quote.utf8.elementsEqual(quote.utf8) else { return }
                 if !readingExperienceIndex.anchors.contains(where: { $0.id == anchor.id }) { readingExperienceIndex.anchors.append(anchor) }
                 focusedReadingAnchorID = anchor.id
             }
@@ -926,7 +1038,15 @@ import ReadingCore
     func setPluginEnabled(_ enabled: Bool, id: String, onError: ((String) -> Void)? = nil) async -> Bool {
         guard var current = book, !isBusy else { return false }
         isBusy = true; defer { isBusy = false }
-        do { try PluginEngine.setEnabled(enabled, pluginID: id, in: &current); publish(try await repository.save(current)); return true }
+        do {
+            try PluginEngine.setEnabled(enabled, pluginID: id, in: &current)
+            let saved = try await repository.save(current)
+            publish(saved)
+            if bookID == saved.id, PluginEngine.disabledViewIDs(in: saved).contains(route) {
+                commitWorkspaceRoute("reader", preservingAuxiliary: true)
+            }
+            return true
+        }
         catch { if let onError { onError(error.localizedDescription) } else { errorMessage = error.localizedDescription }; return false }
     }
     @discardableResult
@@ -953,7 +1073,7 @@ import ReadingCore
     }
     var enabledViews: [ViewDefinition] {
         guard let current = book else { return [] }
-        let disabled = Set(current.plugins.filter { current.disabledPluginIDs.contains($0.id) }.flatMap { $0.views.map(\.id) })
+        let disabled = PluginEngine.disabledViewIDs(in: current)
         return current.views.filter { !disabled.contains($0.id) }
     }
     private struct DocumentDraft: Codable { var documentID: String?; var title: String; var markdown: String; var evidence: [Evidence]; var baseHash: String? = nil }

@@ -23,11 +23,35 @@ public enum PDFReadingStructure {
     }
 
     public static func boundaries(in current: EdgeDescriptor, peers: [EdgeDescriptor]) -> [Int] {
+        let (hasHeader, hasFooter) = detectedEdges(in: current, peers: peers)
         guard !Task.isCancelled else { return [] }
+        var result: [Int] = []
+        if hasHeader { result.append(current.first.end) }
+        if hasFooter || current.last.value.map(isPageNumber) == true { result.append(current.last.start) }
+        return Array(Set(result)).sorted()
+    }
+
+    static func bodyRange(in text: String, page: Int, peers: [EdgeDescriptor]) -> NSRange? {
+        guard let current = edgeDescriptor(in: text) else { return nil }
+        let (hasHeader, repeatedFooter) = detectedEdges(in: current, peers: peers)
+        guard !Task.isCancelled else { return nil }
+        // An isolated number separates reading blocks, but is only dropped
+        // from a preview when the page number corroborates it.
+        let hasFooter = repeatedFooter || current.last.value.map {
+            isPageNumber($0) && Int($0.trimmingCharacters(in: .whitespaces)) == page
+        } == true
+        guard hasHeader || hasFooter else { return nil }
+        let start = hasHeader ? current.first.end : 0
+        let end = hasFooter ? current.last.start : text.utf16.count
+        return end > start ? NSRange(location: start, length: end - start) : nil
+    }
+
+    private static func detectedEdges(in current: EdgeDescriptor, peers: [EdgeDescriptor]) -> (Bool, Bool) {
+        guard !Task.isCancelled else { return (false, false) }
         var firstMatches = 0, lastMatches = 0
         if current.first.value != nil || current.last.value != nil {
             for peer in peers {
-                guard !Task.isCancelled else { return [] }
+                guard !Task.isCancelled else { return (false, false) }
                 if let first = current.first.value, let other = peer.first.value,
                    first.utf8.elementsEqual(other.utf8) { firstMatches += 1 }
                 if let last = current.last.value, let other = peer.last.value,
@@ -35,10 +59,7 @@ public enum PDFReadingStructure {
                 if firstMatches >= 2, lastMatches >= 2 { break }
             }
         }
-        var result: [Int] = []
-        if firstMatches >= 2 { result.append(current.first.end) }
-        if lastMatches >= 2 || current.last.value.map(isPageNumber) == true { result.append(current.last.start) }
-        return Array(Set(result)).sorted()
+        return (firstMatches >= 2, lastMatches >= 2)
     }
 
     private static func isPageNumber(_ line: String) -> Bool {

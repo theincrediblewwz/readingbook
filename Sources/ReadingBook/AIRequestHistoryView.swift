@@ -2,21 +2,42 @@ import SwiftUI
 import ReadingCore
 
 struct AIRequestHistoryView: View {
+    private enum ReviewDestination: Hashable {
+        case current(UUID), archived(String)
+    }
+    private struct ReviewFocus: Hashable {
+        let destination: ReviewDestination
+        let itemID: String?
+    }
+
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var state: AIProgressObservableState
     var onClose: (() -> Void)? = nil
     var usesNativeWindowSurface = false
+    var naturalHeightChanged: (CGFloat) -> Void = { _ in }
+    var resetSize: (() -> Void)? = nil
     var focusedStep: AIProgressPresentationState.ToolStep? = nil
-    @State private var savedRequests: [AIRequestHistoryRecord] = []
+    var revealOriginal: (() -> Void)? = nil
+    @State private var historicalRequests: [AIRequestHistoryRecord] = []
     @State private var selectedRequestID: UUID?
     @State private var showingArchive = false
+    @State private var focusedReview: ReviewFocus?
+    @State private var returnToRequestID: UUID?
 
     private var currentRequests: [AIProgressPresentationState.Request] {
         state.value.bookID == store.bookID && state.value.libraryRoot == store.libraryRootURL ? state.value.requests : []
     }
     private var selectedRequest: AIProgressPresentationState.Request? {
         currentRequests.first { $0.id == selectedRequestID } ?? focusedStep.flatMap(requestForStep) ?? currentRequests.last
+    }
+    private var savedRequests: [AIRequestHistoryRecord] {
+        let current = Set(currentRequests.map { $0.id.uuidString })
+        return historicalRequests.filter { !current.contains($0.id) }
+    }
+    private var archiveLoadID: String {
+        [store.libraryRootURL.path, store.bookID ?? "", state.value.runID?.uuidString ?? "",
+         String(store.pendingAIHistoryWrites), String(showingArchive)].joined(separator: "|")
     }
     private func requestForStep(_ step: AIProgressPresentationState.ToolStep) -> AIProgressPresentationState.Request? {
         currentRequests.first { request in
@@ -32,6 +53,7 @@ struct AIRequestHistoryView: View {
         state.value.toolSteps.filter { $0.requestID.map { $0 == request.id } ?? ($0.requestNumber == request.number) }
     }
     private func status(_ request: AIProgressPresentationState.Request) -> String {
+        if request.interruption != nil { return "未完整返回" }
         if request.finishedAt == nil { return state.value.isRunning ? "进行中" : "未完整返回" }
         if request.response?.finishReason == "length" { return "输出被截断" }
         if steps(request).contains(where: \.requiresReview) { return "已返回 · 待审阅" }
@@ -44,9 +66,10 @@ struct AIRequestHistoryView: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Label("请求记录与详情", systemImage: "clock.arrow.circlepath").font(.system(size: 17, weight: .semibold))
+                    .contextMenu { if let resetSize { Button("按内容调整大小", action: resetSize) } }
                 Spacer(minLength: 12)
                 Image(systemName: "info.circle").foregroundStyle(.secondary)
-                    .help("查看每次实际发送的内容、AI公开返回和软件执行结果。文字只保留在当前任务的有界内存中；以前的请求只保留时间与操作记录。")
+                    .help("查看当前请求的实际收发文字和软件回执。以前的记录保留时间、操作与日期复核依据。")
                 DockIconButton(title: "关闭请求记录", icon: "xmark", action: close)
             }.padding(.horizontal, 20).frame(height: 56).background(FrostWindowDragRegion())
             Divider().opacity(0.4)
@@ -58,27 +81,32 @@ struct AIRequestHistoryView: View {
                         VStack(alignment: .leading, spacing: 18) {
                             if !showingArchive, let request = selectedRequest { requestContent(request).id(request.id) }
                             else { archiveContent }
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(22)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(22).readingPanelHeight("detail")
                     }.accessibilityIdentifier("ai-request-detail-content")
                     .task(id: focusedStep?.id) {
                         guard let step = focusedStep, let request = requestForStep(step) else { return }
-                        selectedRequestID = request.id; showingArchive = false
+                        selectRequest(request.id)
                         await Task.yield()
                         guard !Task.isCancelled else { return }
                         reader.scrollTo(step.id, anchor: .top)
                     }
+                    .task(id: focusedReview) {
+                        guard let focusedReview else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        reader.scrollTo(focusedReview, anchor: .top)
+                    }
                 }
             }
-        }.frame(minWidth: 680, idealWidth: 900, minHeight: 440, idealHeight: 660)
+        }.frame(minWidth: 680, idealWidth: 900, minHeight: 180, idealHeight: 440)
+            .readingPanelSizing("request-history", combine: { max($0["list"] ?? 0, $0["detail"] ?? 0) + 57 }, changed: naturalHeightChanged)
             .modifier(AIRequestHistorySurface(nativeWindow: usesNativeWindowSurface))
-            .task(id: (store.bookID ?? "") + "|" + store.libraryRootURL.path) {
-                savedRequests = []
-                guard let id = store.bookID else { return }
+            .task(id: archiveLoadID) {
+                guard let id = store.bookID, store.pendingAIHistoryWrites == 0 else { return }
                 let root = store.libraryRootURL
                 let records = try? await store.repository.aiRequestHistory(bookID: id)
                 guard store.bookID == id, store.libraryRootURL == root, !Task.isCancelled else { return }
-                let current = Set(currentRequests.map { $0.id.uuidString })
-                savedRequests = (records ?? []).filter { !current.contains($0.id) }
+                if let records { historicalRequests = records }
             }
             .onChange(of: store.bookID) { _, _ in onClose?() }
             .onChange(of: store.libraryRootURL) { _, _ in onClose?() }
@@ -89,7 +117,7 @@ struct AIRequestHistoryView: View {
             ScrollView {
                 LazyVStack(spacing: 4) {
                     ForEach(currentRequests.reversed()) { request in
-                        Button { selectedRequestID = request.id; showingArchive = false } label: {
+                        Button { selectRequest(request.id) } label: {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("请求 \(request.number)").font(.system(size: 14, weight: .semibold))
                                 Text(status(request)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
@@ -98,26 +126,49 @@ struct AIRequestHistoryView: View {
                             .background(!showingArchive && selectedRequest?.id == request.id ? Palette.accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 12))
                             .accessibilityLabel("查看第 \(request.number) 次请求").help("查看这次发送内容、AI返回和执行结果")
                     }
-                }.padding(8)
+                }.padding(8).readingPanelHeight("list", extra: 43)
             }
             Divider().opacity(0.3)
-            Button { showingArchive = true } label: {
+            Button { showingArchive = true; focusedReview = nil; returnToRequestID = nil } label: {
                 Label("以前的记录", systemImage: "archivebox").font(.system(size: 12)).frame(maxWidth: .infinity, minHeight: 42)
             }.buttonStyle(ReadingQuietButtonStyle()).help("以前请求的时间、计数与已保存操作；不重新请求模型")
         }
     }
 
+    private func selectRequest(_ id: UUID) {
+        selectedRequestID = id
+        showingArchive = false
+        focusedReview = nil
+        returnToRequestID = nil
+    }
+
     @ViewBuilder private func requestContent(_ request: AIProgressPresentationState.Request) -> some View {
+        if let returnToRequestID, focusedReview?.destination == .current(request.id) {
+            Button { selectRequest(returnToRequestID) } label: { Label("返回原请求", systemImage: "chevron.left") }
+                .buttonStyle(ReadingQuietButtonStyle())
+        }
         HStack(alignment: .firstTextBaseline) {
             Text("请求 \(request.number)").font(.system(size: 20, weight: .semibold)).accessibilityIdentifier("ai-request-heading")
             Text(status(request)).font(.system(size: 12)).foregroundStyle(.secondary)
+            if let purpose = request.purpose, purpose != .primary {
+                Text(purpose.displayTitle).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
             Spacer(minLength: 0)
         }
         Text("\(request.output) 个输出字符 · \(max(0, Int((request.finishedAt ?? Date()).timeIntervalSince(request.startedAt)))) 秒")
             .font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+        if let report = state.value.timing?.requestReport(request.id, at: ProcessInfo.processInfo.systemUptime) {
+            AIRequestTimingView(report: report, purpose: request.purpose)
+        }
         if request.id == currentRequests.last?.id, !state.value.failureMessage.isEmpty {
             Text(state.value.failureMessage).font(.system(size: 13)).foregroundStyle(Palette.copper).textSelection(.enabled)
         }
+        if request.id == currentRequests.last?.id, let timing = state.value.timing {
+            AITaskTimingView(report: timing.report(at: ProcessInfo.processInfo.systemUptime),
+                openingSeconds: state.value.backgroundWorkbench?.openingSeconds)
+        }
+        if !request.calendarReviewItems.isEmpty { calendarReviews(request.calendarReviewItems, destination: .current(request.id)) }
+        if !request.reusedDates.isEmpty { reusedDates(request.reusedDates) }
         AITraceDisclosure(title: "发送给 AI", subtitle: request.trace.map { "\($0.messages.count) 条文字" } ?? "未保留文字") {
             if let trace = request.trace {
                 ForEach(trace.messages) { message in
@@ -135,7 +186,8 @@ struct AIRequestHistoryView: View {
             } else { notice(request.traceExpired ? "为控制内存，较早记录的文字已释放；计数和操作状态保留。" : "这次没有保留发送文字。") }
         }
         Divider().opacity(0.35)
-        AITraceDisclosure(title: "AI 返回", subtitle: responseSummary(request)) {
+        let responseFocus = ReviewFocus(destination: .current(request.id), itemID: nil)
+        AITraceDisclosure(title: "AI 返回", subtitle: responseSummary(request), expandOnAppear: focusedReview == responseFocus) {
             if let response = request.response {
                 if response.finishReason == "length" { notice("模型报告输出达到上限。这是未完整结束的返回，不表示整理已经完成。") }
                 if let content = response.content { AITraceTextView(content: content).equatable() }
@@ -147,8 +199,8 @@ struct AIRequestHistoryView: View {
                     }
                 }
                 if response.omittedToolCalls > 0 { notice("另有 \(response.omittedToolCalls) 项未留存在有界诊断记录中。") }
-            } else { notice(request.traceExpired ? "这次返回文字已释放；计数与执行记录仍保留。" : request.finishedAt == nil && state.value.isRunning ? "模型尚未完整返回。" : "这次没有保留完整的返回文字。") }
-        }
+            } else { notice(request.interruption ?? (request.traceExpired ? "这次返回文字已释放；计数与执行记录仍保留。" : request.finishedAt == nil && state.value.isRunning ? "模型尚未完整返回。" : "这次没有保留完整的返回文字。")) }
+        }.id(responseFocus)
         Divider().opacity(0.35)
         Text("软件执行结果").font(.system(size: 14, weight: .semibold))
         let operations = steps(request)
@@ -171,7 +223,71 @@ struct AIRequestHistoryView: View {
         }
     }
 
+    private func reusedDates(_ dates: [AICalendarDateReuse]) -> some View {
+        AITraceDisclosure(title: "沿用的日期", subtitle: "\(dates.count) 条") {
+            ForEach(dates, id: \.self) { item in
+                VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title).font(.system(size: 13, weight: .medium))
+                        Text(item.date + " · " + reuseTitle(item.basis))
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                    }.accessibilityElement(children: .combine).accessibilityIdentifier("ai-reused-date-" + item.eventID)
+                    if let target = reviewDestination(for: item) {
+                        Button { openReview(target.focus) } label: {
+                            Label(target.focus.itemID == nil ? "查看独立复核 · 请求 \(target.number)" : "查看这条复核 · 请求 \(target.number)", systemImage: "arrow.up.right")
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.accent)
+                        }.buttonStyle(ReadingQuietButtonStyle()).accessibilityIdentifier("ai-date-review-" + item.eventID)
+                    }
+                }
+            }
+        }
+    }
+
+    private func reviewDestination(for reuse: AICalendarDateReuse) -> (focus: ReviewFocus, number: Int)? {
+        guard let id = reuse.reviewRequestID else { return nil }
+        func itemID(_ rows: [AICalendarReviewItem]) -> String? {
+            rows.first { $0.id == reuse.reviewItemID && $0.eventID == reuse.eventID }?.id
+        }
+        if let request = currentRequests.first(where: { $0.id == id && $0.purpose == .review }) {
+            return (.init(destination: .current(id), itemID: itemID(request.calendarReviewItems)), request.number)
+        }
+        if let request = savedRequests.first(where: { UUID(uuidString: $0.id) == id && $0.purpose == .review }) {
+            return (.init(destination: .archived(request.id), itemID: itemID(request.calendarReviewItems ?? [])), request.number)
+        }
+        return nil
+    }
+
+    private func openReview(_ focus: ReviewFocus) {
+        let origin = showingArchive ? nil : selectedRequest?.id
+        switch focus.destination {
+        case .current(let id): selectRequest(id)
+        case .archived: showingArchive = true
+        }
+        focusedReview = focus
+        returnToRequestID = origin
+    }
+
+    private func calendarReviews(_ items: [AICalendarReviewItem], destination: ReviewDestination) -> some View {
+        let focused = focusedReview?.destination == destination ? focusedReview?.itemID : nil
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("日期复核").font(.system(size: 14, weight: .semibold))
+            ForEach(items) { row in
+                AIRequestCalendarReviewRow(item: row, opensOnArrival: focused == row.id, revealOriginal: revealOriginal)
+                    .id(ReviewFocus(destination: destination, itemID: row.id))
+            }
+        }
+    }
+
+    private func reuseTitle(_ basis: AICalendarDateReuse.Basis) -> String {
+        switch basis {
+        case .saved: return "沿用已保存日期"
+        case .reviewed: return "沿用本轮复核"
+        case .approvedBounds: return "沿用已核界限，采纳推测理由"
+        }
+    }
+
     private func responseSummary(_ request: AIProgressPresentationState.Request) -> String {
+        if request.interruption != nil { return "未完整返回" }
         guard let response = request.response else { return request.finishedAt == nil && state.value.isRunning ? "等待返回" : "未保留文字" }
         if !response.toolCalls.isEmpty { return "\(response.toolCalls.count) 项操作请求" }
         return response.refusal != nil ? "未接受请求" : response.content != nil ? "文字回答" : "无正文"
@@ -182,26 +298,51 @@ struct AIRequestHistoryView: View {
     }
     private var archiveContent: some View {
         LazyVStack(alignment: .leading, spacing: 14) {
-            Text("以前的请求与操作").font(.system(size: 18, weight: .semibold))
-            notice("以前的记录保留时间、计数与操作结果，没有保存完整收发文字。")
-            if savedRequests.isEmpty && otherOperations.isEmpty { EmptyState(title: "还没有以前的记录", detail: "本次请求可在左边逐条查看。", icon: "clock.arrow.circlepath") }
-            ForEach(savedRequests.reversed()) { request in
-                AITraceDisclosure(title: request.title + " · 第 \(request.number) 次请求", subtitle: "\(max(0, Int(request.finishedAt.timeIntervalSince(request.startedAt)))) 秒") {
-                    Text(request.startedAt, style: .date).font(.system(size: 12)).foregroundStyle(.secondary)
-                    Text("输出 \(request.answerCharacters) 字符").font(.system(size: 12))
-                    ForEach((store.book?.audit ?? []).filter { $0.requestID == request.id }) { audit in
-                        Text(AIProgressPresentationState.toolTitle(audit.name)).font(.system(size: 13, weight: .medium))
-                        ForEach(audit.resultDetails ?? [], id: \.self) { Text($0).font(.system(size: 13)).foregroundStyle(.secondary) }
+            if case .archived(let id) = focusedReview?.destination, let request = savedRequests.first(where: { $0.id == id }) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let returnToRequestID {
+                        Button { selectRequest(returnToRequestID) } label: { Label("返回原请求", systemImage: "chevron.left") }
+                            .buttonStyle(ReadingQuietButtonStyle())
+                    } else {
+                        Button { focusedReview = nil } label: { Label("返回以前的记录", systemImage: "chevron.left") }
+                            .buttonStyle(ReadingQuietButtonStyle())
+                    }
+                    Text("独立日期复核 · 请求 \(request.number)").font(.system(size: 18, weight: .semibold))
+                        .accessibilityIdentifier("ai-archived-review-heading")
+                    archivedRequestDetails(request)
+                }.id(ReviewFocus(destination: .archived(id), itemID: nil))
+            } else {
+                Text("以前的请求与操作").font(.system(size: 18, weight: .semibold))
+                notice("这里可查看以前请求的时间、操作结果与已保存的日期复核依据。")
+                if savedRequests.isEmpty && otherOperations.isEmpty { EmptyState(title: "还没有以前的记录", detail: "本次请求可在左边逐条查看。", icon: "clock.arrow.circlepath") }
+                ForEach(savedRequests.reversed()) { request in
+                    AITraceDisclosure(title: request.title + " · 第 \(request.number) 次请求", subtitle: "\(max(0, Int(request.finishedAt.timeIntervalSince(request.startedAt)))) 秒" + (request.status == "failed" ? " · 未完整返回" : "")) {
+                        archivedRequestDetails(request)
+                    }
+                }
+                ForEach(otherOperations) { audit in
+                    AITraceDisclosure(title: AIProgressPresentationState.toolTitle(audit.name)) {
+                        Text(audit.createdAt, style: .date).font(.system(size: 12)).foregroundStyle(.secondary)
+                        ForEach(audit.resultDetails ?? [], id: \.self) { Text($0).font(.system(size: 13)) }
+                        Text(audit.summary).font(.system(size: 13)).textSelection(.enabled)
                     }
                 }
             }
-            ForEach(otherOperations) { audit in
-                AITraceDisclosure(title: AIProgressPresentationState.toolTitle(audit.name)) {
-                    Text(audit.createdAt, style: .date).font(.system(size: 12)).foregroundStyle(.secondary)
-                    ForEach(audit.resultDetails ?? [], id: \.self) { Text($0).font(.system(size: 13)) }
-                    Text(audit.summary).font(.system(size: 13)).textSelection(.enabled)
-                }
-            }
+        }
+    }
+
+    @ViewBuilder private func archivedRequestDetails(_ request: AIRequestHistoryRecord) -> some View {
+        if case .archived = focusedReview?.destination { Text(request.title).font(.system(size: 13, weight: .medium)) }
+        Text(request.startedAt, style: .date).font(.system(size: 12)).foregroundStyle(.secondary)
+        Text("输出 \(request.answerCharacters) 字符").font(.system(size: 12))
+        if let purpose = request.purpose, purpose != .primary { Text(purpose.displayTitle).font(.system(size: 12)) }
+        if let report = request.requestTiming { AIRequestTimingView(report: report, purpose: request.purpose) }
+        if let report = request.taskTiming { AITaskTimingView(report: report) }
+        if let items = request.calendarReviewItems, !items.isEmpty { calendarReviews(items, destination: .archived(request.id)) }
+        if let dates = request.reusedDates, !dates.isEmpty { reusedDates(dates) }
+        ForEach((store.book?.audit ?? []).filter { $0.requestID == request.id }) { audit in
+            Text(AIProgressPresentationState.toolTitle(audit.name)).font(.system(size: 13, weight: .medium))
+            ForEach(audit.resultDetails ?? [], id: \.self) { Text($0).font(.system(size: 13)).foregroundStyle(.secondary) }
         }
     }
 }

@@ -23,8 +23,9 @@ enum ControlledChangeBuilder {
             candidate.documents.append(record); let body = Data(value.markdown.utf8); bodies[record.id] = body
             previews.append(ControlledDocumentPreview(documentID: record.id, title: record.title, before: nil, after: value.markdown, expectedHash: nil, afterHash: try BookImporter.sha256(body)))
         }
+        let editableDocuments = grant.editableDocuments(in: project)
         for edit in edits {
-            guard grant.editableDocumentIDs.contains(edit.documentID), let index = candidate.documents.firstIndex(where: { $0.id == edit.documentID }),
+            guard editableDocuments.contains(edit.documentID), let index = candidate.documents.firstIndex(where: { $0.id == edit.documentID }),
                   candidate.documents[index].trashedAt == nil, let before = documents[edit.documentID], let original = String(data: before, encoding: .utf8),
                   try BookImporter.sha256(before) == edit.expectedHash.lowercased() else { throw ControlledChangeError.conflict("已有文档未获准修改、已回收或正文 hash 已变化，原稿保留。") }
             try ControlledChangeCoding.text(edit.markdown, maximum: 262_144, empty: true)
@@ -52,7 +53,14 @@ enum ControlledChangeBuilder {
             guard groups == [.knowledge], deferred.originalArguments.count <= 262_144 else {
                 throw ControlledChangeError.invalid("待补原稿只能随单独知识提案保留，不能拆开其他操作。")
             }
-            summary.append("先保存基础资料；待补 \(deferred.heldCounts.values.reduce(0, +)) 项位置、时间或阅读附加内容，完整原稿随回执保留，未进入有效资料。")
+            if deferred.preservesExisting == true {
+                guard !approval else { throw ControlledChangeError.conflict("此次先保存新增的提案仍会触及已有资料。请把新增独立提交，保留其出处。") }
+                if !deferred.heldCounts.isEmpty {
+                    summary.append("先保存新增资料；\(deferred.heldCounts.values.reduce(0, +)) 项其他改动的原稿随回执保留，仍可分别审阅。")
+                }
+            } else {
+                summary.append("先保存基础资料；待补 \(deferred.heldCounts.values.reduce(0, +)) 项位置、时间或阅读附加内容，完整原稿随回执保留，未进入有效资料。")
+            }
         }
         var proposal = ControlledChangeProposal(id: proposalID, operationID: operationID, bookID: project.id, digest: try ControlledChangeCoding.hash(batch), baseRevision: baseRevision,
             groups: groups, requiresConfirmation: approval, idMap: identity.values, summary: summary, documents: previews)

@@ -58,13 +58,32 @@ public struct WorkspacePDFMemory: Codable, Equatable, Sendable {
     }
     public var isValid: Bool { page > 0 && page <= 1_000_000 && scale.isFinite && (0.05...12).contains(scale) && ["page", "width", "actual", "custom"].contains(fitMode) && (location == nil || location!.isValid) }
 }
+/// The actual viewpoint is stored alongside the legacy visible region. Feeding
+/// that region back through MapKit's fitting step on every mount expands it.
+public struct WorkspaceMapCameraMemory: Codable, Equatable, Sendable {
+    public var latitude: Double
+    public var longitude: Double
+    public var distance: Double
+    public var heading: Double
+    public var pitch: Double
+    public init(latitude: Double, longitude: Double, distance: Double, heading: Double, pitch: Double) {
+        self.latitude = latitude; self.longitude = longitude; self.distance = distance; self.heading = heading; self.pitch = pitch
+    }
+    public var isValid: Bool {
+        [latitude, longitude, distance, heading, pitch].allSatisfy(\.isFinite)
+            && (-90...90).contains(latitude) && (-180...180).contains(longitude)
+            && distance > 0 && distance <= 100_000_000 && (0...360).contains(heading) && (0...90).contains(pitch)
+    }
+}
 public struct WorkspaceMapMemory: Codable, Equatable, Sendable {
     public var latitude: Double
     public var longitude: Double
     public var latitudeDelta: Double
     public var longitudeDelta: Double
-    public init(latitude: Double, longitude: Double, latitudeDelta: Double, longitudeDelta: Double) {
+    public var camera: WorkspaceMapCameraMemory?
+    public init(latitude: Double, longitude: Double, latitudeDelta: Double, longitudeDelta: Double, camera: WorkspaceMapCameraMemory? = nil) {
         self.latitude = latitude; self.longitude = longitude; self.latitudeDelta = latitudeDelta; self.longitudeDelta = longitudeDelta
+        self.camera = camera
     }
     public var isValid: Bool { [latitude, longitude, latitudeDelta, longitudeDelta].allSatisfy(\.isFinite) && (-90...90).contains(latitude) && (-180...180).contains(longitude) && latitudeDelta > 0 && latitudeDelta <= 180 && longitudeDelta > 0 && longitudeDelta <= 360 }
 }
@@ -90,6 +109,7 @@ public struct BookWorkspaceMemory: Codable, Equatable, Sendable {
     public var readingSourceMode = "original"
     /// Explicit per-component source choices; no text or projected facts.
     public var componentSources: [String: ReadingComponentSourceBookmark]?
+    public var pendingWorkbenchReply: ReadingWorkbenchReplyCheckpoint?
     /// A hidden PDF must not override the last text/OCR unit or parallel-reading position.
     public var activePDFPage: Int? { readerShowsPDF && readingSourceMode == "original" ? pdf?.page : nil }
     public init(bookID: String = "", sourceHash: String = "") { self.bookID = bookID; self.sourceHash = sourceHash }
@@ -103,7 +123,7 @@ public struct BookWorkspaceMemory: Codable, Equatable, Sendable {
         value.panels = panels.filter { $0.key.count <= 256 && ($0.value.origin == nil || $0.value.origin!.isValid) }.mapValues { panel in
             var panel = panel
             if panel.size?.isValid == false { panel.size = nil }
-            if let dock = panel.dock, FloatingPanelDock(rawValue: dock) == nil { panel.dock = nil }
+            if let dock = panel.dock, FloatingPanelDock(rawValue: dock) == nil && FloatingWindowEdge(rawValue: dock) == nil { panel.dock = nil }
             return panel
         }
         if let componentSources {
@@ -112,6 +132,10 @@ public struct BookWorkspaceMemory: Codable, Equatable, Sendable {
                 .sorted { $0.value.updatedAt == $1.value.updatedAt ? $0.key < $1.key : $0.value.updatedAt > $1.value.updatedAt }
                 .prefix(32).filter { cost += $0.value.storageBytes; return cost <= 131_072 }
             value.componentSources = kept.isEmpty ? nil : Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        if let pendingWorkbenchReply, !pendingWorkbenchReply.isValid
+            || pendingWorkbenchReply.source.bookID != bookID || pendingWorkbenchReply.source.sourceHash != sourceHash {
+            value.pendingWorkbenchReply = nil
         }
         if map?.isValid == false { value.map = nil }
         if let from = timeFrom, let to = timeTo, from.isFinite, to.isFinite, from <= to, abs(from) <= 1e9, abs(to) <= 1e9 {} else { value.timeFrom = nil; value.timeTo = nil }

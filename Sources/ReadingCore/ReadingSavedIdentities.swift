@@ -20,6 +20,7 @@ extension ReadingQuerySession {
              "sourceUnitIDs": Array(Set($0.evidence.map(\.unitID))).sorted()]
         }
         let data = try JSONSerialization.data(withJSONObject: ["ok": true, "items": rows], options: [.sortedKeys])
-        try returnedObjectDirectory.record(String(decoding: data, as: UTF8.self), tool: "saved_identity", allowedUnits: Set(snapshot.unitIDs))
+        let sourceSnapshot = snapshot
+        try returnedObjectDirectory.record(String(decoding: data, as: UTF8.self), tool: "saved_identity", allowedUnits: Set(sourceSnapshot.unitIDs))
     }
 }

@@ -38,11 +38,44 @@ enum ProviderClient {
         let message: Message
         let finishReason: String
         let tokenCost: Int
+        var requestID: UUID? = nil
+    }
+
+    struct OutputLimit: LocalizedError, Sendable {
+        let tokenCost: Int
+        var errorDescription: String? { "模型输出被截断：已达到本次输出上限；这次结果未提交，已有内容保留。" }
+    }
+
+    struct IncompleteStream: LocalizedError, Sendable {
+        let message: String
+        var tokenCost: Int?
+        var errorDescription: String? { message }
     }
 
     struct Prepared: Sendable {
         let request: URLRequest
         let estimatedInputTokens: Int
+
+        func budgetReservation() throws -> Int {
+            let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let output = (body?["max_completion_tokens"] as? Int) ?? (body?["max_tokens"] as? Int) ?? 6000
+            let sum = estimatedInputTokens.addingReportingOverflow(output)
+            guard !sum.overflow, estimatedInputTokens >= 0, output >= 0 else { throw ReadingError.invalid("模型请求用量估算无效。") }
+            return sum.partialValue
+        }
+    }
+
+    struct Interrupted: LocalizedError, Sendable {
+        let code: URLError.Code
+        var reservedTokens: Int? = nil
+        var errorDescription: String? {
+            code == .timedOut ? "模型响应超时，请稍后重试。" : "与模型服务的连接中断，请稍后重试；已保存内容保留。"
+        }
+        static func from(_ error: Error) -> Self? {
+            if let interrupted = error as? Self { return interrupted }
+            guard let code = (error as? URLError)?.code, code == .timedOut || code == .networkConnectionLost else { return nil }
+            return Self(code: code)
+        }
     }
 
     private struct Response: Decodable {
@@ -80,7 +113,7 @@ enum ProviderClient {
     }
 
     static func prepare(messages: [[String: Any]], tools: [[String: Any]], settings: ProviderSettings,
-                        apiKey: String, remainingTokens: Int, stream: Bool = false) throws -> Prepared {
+                        apiKey: String, remainingTokens: Int, stream: Bool = false, finalOnly: Bool = false) throws -> Prepared {
         let url = try endpoint(settings.baseURL)
         let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty, model.count <= 240 else { throw ReadingError.invalid("请先填写模型名称。") }
@@ -93,8 +126,34 @@ enum ProviderClient {
             throw ReadingError.invalid("密钥格式无效。")
         }
         var body: [String: Any] = ["model": model, "messages": messages, "stream": stream, "n": 1]
-        if !tools.isEmpty { body["tools"] = tools; body["tool_choice"] = "auto" }
-        let outputKey = settings.tokenLimitParameter ?? "max_tokens"
+        // The reader explicitly prefers maximum thinking. DeepSeek documents
+        // `max` as its highest effort for these official models. Apply it to
+        // both execution and independent review, not just the final answer.
+        // Do not send provider-specific parameters to unverified proxies/models.
+        if url.host?.lowercased() == "api.deepseek.com", ["deepseek-flash", "deepseek-v4-pro"].contains(model) {
+            body["reasoning_effort"] = "max"
+            if !tools.isEmpty, let latestUser = messages.lastIndex(where: { $0["role"] as? String == "user" }) {
+                // DeepSeek can finish a draft with no streamed reasoning.
+                // Within the current tool turn it still expects the field on
+                // that assistant message if local validation requests a fix.
+                var continuation = messages
+                for index in continuation.indices.dropFirst(latestUser + 1)
+                where continuation[index]["role"] as? String == "assistant" && continuation[index]["reasoning_content"] == nil {
+                    continuation[index]["reasoning_content"] = ""
+                }
+                body["messages"] = continuation
+            }
+        }
+        let officialMiMo = url.host?.lowercased() == "api.xiaomimimo.com"
+            && ["mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"].contains(model)
+        if officialMiMo { body["thinking"] = ["type": "enabled"] }
+        // MiMo treats tool_choice=none as auto. Omit the schemas for its
+        // closing requests so a read-only final answer cannot invoke tools.
+        if !tools.isEmpty, !officialMiMo || !finalOnly {
+            body["tools"] = tools
+            body["tool_choice"] = finalOnly ? "none" : "auto"
+        }
+        let outputKey = officialMiMo ? "max_completion_tokens" : settings.tokenLimitParameter ?? "max_tokens"
         guard ["max_tokens", "max_completion_tokens"].contains(outputKey) else { throw ReadingError.invalid("不支持的输出 token 参数。") }
         body[outputKey] = settings.maxOutputTokens
         // Darwin JSONSerialization can raise an Objective-C exception for NaN,
@@ -142,6 +201,7 @@ enum ProviderClient {
 
     static func perform(_ prepared: Prepared, configuration suppliedConfiguration: URLSessionConfiguration? = nil,
                         pacer: ProviderRequestPacer = .shared,
+                        onTransportStart: (@Sendable () throws -> Void)? = nil,
                         progress: (@Sendable (ProviderStreamSnapshot) -> Void)? = nil) async throws -> Result {
         try Task.checkCancellation()
         guard let destination = prepared.request.url else { throw ReadingError.invalid("模型地址无效。") }
@@ -164,6 +224,7 @@ enum ProviderClient {
         let timing = ProviderTimingReceipt()
         let transport: (Data, URLResponse)
         do {
+            try onTransportStart?()
             transport = try await BoundedProviderResponse.read(prepared.request, configuration: configuration,
                 onResponse: { response in
                     streaming.setContentType(response.mimeType)
@@ -205,12 +266,12 @@ enum ProviderClient {
             throw ReadingError.invalid("模型响应缺少完整的单条 assistant 结果。")
         }
         guard message.refusal?.isEmpty != false else { throw ReadingError.invalid("模型拒绝本次请求，当前内容未计为已读。") }
+        if let reported, !(0...4_194_304).contains(reported) { throw ReadingError.invalid("模型返回了无效或超出保护范围的 token 计数。") }
         guard reason == "stop" || reason == "tool_calls" else {
-            if reason == "length" { throw ReadingError.invalid("模型输出被截断：已达到本次输出上限；这次结果未提交，已有内容保留。") }
+            if reason == "length" { throw OutputLimit(tokenCost: max(1, try reported ?? prepared.budgetReservation())) }
             let detail = "未正常结束（\(String(reason.prefix(40)))）"
             throw ReadingError.invalid("模型\(detail)，当前内容未计为已读。")
         }
-        if let reported, !(0...4_194_304).contains(reported) { throw ReadingError.invalid("模型返回了无效或超出保护范围的 token 计数。") }
         return Result(message: message, finishReason: reason,
                       tokenCost: max(1, reported ?? (prepared.estimatedInputTokens + data.count)))
     }
@@ -222,9 +283,8 @@ enum ProviderClient {
         guard let network = error as? URLError, network.code != .cancelled else { return error }
         let message: String
         switch network.code {
-        case .timedOut: message = "模型响应超时，请稍后重试。"
+        case .timedOut, .networkConnectionLost: return Interrupted(code: network.code)
         case .notConnectedToInternet, .dataNotAllowed: message = "网络暂不可用，请恢复连接后重试。"
-        case .networkConnectionLost: message = "与模型服务的连接中断，请稍后重试；已保存内容保留。"
         case .cannotConnectToHost: message = "无法连接模型服务，请检查服务是否运行及地址是否正确。"
         case .cannotFindHost, .dnsLookupFailed: message = "找不到模型服务，请检查服务地址和网络连接。"
         case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,

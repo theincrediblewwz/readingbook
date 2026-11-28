@@ -77,6 +77,67 @@ private actor ScopeTransport {
         try await wait { !self.store.isQueryBusy }
         guard store.queryRetryQuestion == nil, store.errorMessage == nil else { throw ReadingError.invalid(store.errorMessage ?? store.queryRetryQuestion ?? "提问失败") }
     }
+    func checkLegacySelectionScope(viewID: String) async throws {
+        let priorSnapshot = store.activeComponentView?.snapshot, priorContext = store.componentReadingContext
+        let priorUnit = store.selectedUnitID, revision = store.currentBookRevision
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let saved = try encoder.encode(store.book!)
+        var context = ReadingContext(unitID: "u2", page: 2)
+        context.queryRange = .init(pageStart: 2, pageEnd: 3)
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .range, in: store.book!, context: context)
+        let access = store.readingViewToolAccess(bookID: store.book!.id, sourceHash: store.book!.sourceHash,
+            snapshot: snapshot, context: context)
+        store.route = "reader"; store.selectedUnitID = "u1"
+        let arguments = try JSONSerialization.data(withJSONObject: ["rendererID": viewID])
+        store.isSavingDocument = true
+        let saveEnds = Task { @MainActor in try await Task.sleep(for: .milliseconds(60)); self.store.isSavingDocument = false }
+        let first = try JSONSerialization.jsonObject(with: await access.performViewAction("view_select", arguments)) as! [String: Any]
+        try await saveEnds.value
+        try check("legacySelectWaitsForShortLocalSave", first["ok"] as? Bool == true)
+        try check("legacySelectCarriesFrozenQuestionRange", first["ok"] as? Bool == true && store.activeComponentView?.snapshot?.scopeFingerprint == snapshot.scopeFingerprint && Set(store.componentDataBook?.units.map(\.id) ?? []) == ["u2", "u2b", "u3"])
+        try check("legacySelectKeepsFrozenContextAfterCursorMove", store.componentReadingContext.unitID == "u2" && store.currentReadingContext.unitID == "u1")
+        let scopeID = store.componentDataScopeID
+        _ = try await access.performViewAction("view_select", arguments)
+        try check("legacySelectReusesScopeWithoutRepublishing", store.componentDataScopeID == scopeID && store.currentBookRevision == revision)
+        let after = try encoder.encode(store.book!)
+        try check("legacySelectPreservesSavedViewAndAnalysis", after == saved)
+        store.route = "reader"
+        let bad = try JSONSerialization.data(withJSONObject: ["rendererID": viewID, "objectID": "cao"])
+        let rejected = try JSONSerialization.jsonObject(with: await access.performViewAction("view_select", bad)) as! [String: Any]
+        try check("legacySelectRejectsMixedActionFields", rejected["status"] as? String == "invalid_arguments")
+        try check("legacySelectInvalidArgumentsDoNotInstallScope", store.route == "reader" && store.activeComponentView == nil)
+        store.selectedUnitID = priorUnit
+        try store.installComponentView(route: viewID, snapshot: priorSnapshot, context: priorContext)
+        store.route = viewID
+    }
+    func checkBackgroundConfirmation(viewID: String) async throws {
+        guard let book = store.book else { throw ReadingError.invalid("缺少隔离书籍。") }
+        store.route = "reader"
+        let progress = await store.beginQueryProgress(title: "后台保存回执检查", backgroundOrganization: true)
+        defer { store.finishAIProgress(progress) }
+        let context = ReadingContext(unitID: "u2", page: 2)
+        let frozen = try ReadingQuerySnapshot.freeze(scope: .page, in: book, context: context)
+        let owner = ReadingQueryHostOwner(root: store.libraryRootURL, bookID: book.id, sourceHash: book.sourceHash, runID: nil)
+        let session = ReadingComponentToolSession(snapshot: frozen, context: context, progressID: progress)
+        let full = try await store.performReadingComponentAction("component_show",
+            data: JSONSerialization.data(withJSONObject: ["viewID": viewID]), owner: owner, session: session, background: true)
+        let previous = try JSONSerialization.jsonObject(with: full) as? [String: Any]
+        let arguments: [String: Any] = ["viewID": viewID, "confirmationOnly": true]
+        let data = try JSONSerialization.data(withJSONObject: arguments)
+        let bytes = try await store.performReadingComponentAction("component_show", data: data, owner: owner, session: session, background: true)
+        let compact = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+        try check("sameBackgroundSaveReturnsOnlyAConfirmation", previous?["boundContent"] != nil && bytes.count < full.count
+            && compact?["confirmationOnly"] as? Bool == true && compact?["boundContent"] == nil
+            && compact?["layoutRevision"] as? String == previous?["layoutRevision"] as? String)
+        try check("backgroundConfirmationLeavesTheReaderOnTheSamePage", store.route == "reader"
+            && store.savedBackgroundWorkbench?.viewID == viewID && compact?["opened"] as? Bool == false)
+        let whole = try ReadingQuerySnapshot.freeze(scope: .book, in: book)
+        let differentScope = ReadingComponentToolSession(snapshot: whole, context: nil, progressID: progress)
+        let newScope = try await store.performReadingComponentAction("component_show", data: data, owner: owner, session: differentScope, background: true)
+        let confirmed = try JSONSerialization.jsonObject(with: newScope) as? [String: Any]
+        try check("differentBackgroundScopeBuildsItsOwnReceipt", confirmed?["boundContent"] != nil
+            && confirmed?["confirmationOnly"] as? Bool == false && store.savedBackgroundWorkbench?.snapshot.scope == .book)
+    }
     /// Exercise the production wait against a separate, unmounted store so a
     /// synthetic readiness signal cannot race the real canvas in this host.
     func checkWorkspaceSettlement() async throws {
@@ -89,16 +150,19 @@ private actor ScopeTransport {
         fixture.libraryRootURL = output.appendingPathComponent("settlement-library")
         fixture.books = [book]; fixture.bookID = book.id; fixture.selectedUnitID = "u2"; fixture.route = route
         let owner = ReadingQueryHostOwner(root: fixture.libraryRootURL, bookID: book.id, sourceHash: book.sourceHash, runID: nil)
+        let projection = UUID()
         func reset() {
             fixture.bookID = book.id; fixture.books = [book]; fixture.selectedUnitID = "u2"; fixture.route = route
             fixture.renderedComponentPresentation = .init(mountID: UUID(), root: fixture.libraryRootURL, bookID: book.id,
                 sourceHash: book.sourceHash, route: route, unobscured: true)
-            fixture.renderedCompositionState = .init(contextID: fixture.readingVisibilityContextID, selectedIDs: [], maps: [], clocks: [], observationStatus: .pending)
+            fixture.renderedCompositionState = .init(contextID: fixture.readingVisibilityContextID, projectionID: projection,
+                selectedIDs: [], maps: [], clocks: [], observationStatus: .pending)
         }
         reset()
         let ready = Task { @MainActor in
             try await Task.sleep(for: .milliseconds(60))
-            fixture.renderedCompositionState = .init(contextID: fixture.readingVisibilityContextID, selectedIDs: [], maps: [], clocks: [], observationStatus: .ready)
+            fixture.renderedCompositionState = .init(contextID: fixture.readingVisibilityContextID, projectionID: projection,
+                selectedIDs: [], maps: [], clocks: [], observationStatus: .ready)
         }
         let started = ContinuousClock.now
         let settled = try await fixture.readSettledWorkspaceAfterOpening(route, owner: owner)
@@ -111,7 +175,8 @@ private actor ScopeTransport {
         let duration = pendingStart.duration(to: .now)
         try check("openWaitHasBoundedPendingDeadline", pending?.observationStatus == .pending && duration >= .milliseconds(900) && duration < .seconds(3))
         reset()
-        fixture.renderedCompositionState = .init(contextID: fixture.readingVisibilityContextID, selectedIDs: [], maps: [], clocks: [], observationStatus: .empty)
+        fixture.renderedCompositionState = .init(contextID: fixture.readingVisibilityContextID, projectionID: projection,
+            selectedIDs: [], maps: [], clocks: [], observationStatus: .empty)
         let empty = try await fixture.readSettledWorkspaceAfterOpening(route, owner: owner)
         try check("openWaitReturnsExplicitEmpty", empty?.observationStatus == .empty && empty?.visibleObjects?.objectIDs == [])
         reset()
@@ -143,6 +208,45 @@ private actor ScopeTransport {
         reset(); fixture.showingSettings = true
         let covered = try await fixture.readSettledWorkspaceAfterOpening(route, owner: owner)
         try check("openWaitRejectsCoveredWorkspace", covered == nil)
+        fixture.showingSettings = false
+        reset()
+        let contextID = fixture.readingVisibilityContextID
+        let contents = ReadingWorkbenchContents(bookID: book.id, sourceHash: book.sourceHash, rendererID: route,
+            parts: [.init(id: "map", title: "地图", primitive: .map, records: [], timeGroup: "main")])
+        let viewport = ReadingMapViewport(partID: "map", latitude: 31, longitude: 110, latitudeDelta: 1, longitudeDelta: 1,
+            objectIDs: [], visibleRouteIDs: [], projectedRouteIDs: [])
+        func publishReady(_ id: UUID) {
+            fixture.renderedCompositionState = .init(contextID: contextID, projectionID: id,
+                selectedIDs: [], maps: [viewport], clocks: [], readContents: { contents })
+        }
+        let atSend = fixture.makeReadingWorkspaceSnapshot()
+        let settles = Task { @MainActor in
+            try await Task.sleep(for: .milliseconds(45)); publishReady(projection)
+        }
+        let questionScreen = try await fixture.settleQuestionWorkspace(atSend, contents: nil,
+            contextID: contextID, projectionID: projection)
+        try await settles.value
+        try check("questionWaitReturnsMatchingViewportAndContents", questionScreen.0?.mapViewports == [viewport] && questionScreen.1 == contents)
+        reset()
+        let successor = Task { @MainActor in
+            try await Task.sleep(for: .milliseconds(45)); publishReady(UUID())
+        }
+        let replaced = try await fixture.settleQuestionWorkspace(atSend, contents: contents, contextID: contextID, projectionID: projection)
+        try await successor.value
+        try check("questionWaitRejectsSuccessorProjection", replaced.0 == atSend && replaced.1 == nil)
+        reset()
+        let waitStarted = ContinuousClock.now
+        let unavailable = try await fixture.settleQuestionWorkspace(atSend, contents: contents, contextID: contextID, projectionID: projection)
+        let elapsed = waitStarted.duration(to: .now)
+        try check("questionWaitReturnsPendingWithoutOldContents", unavailable.0 == atSend && unavailable.1 == nil
+            && elapsed >= .seconds(1) && elapsed < .seconds(3))
+        let stopped = Task { @MainActor in
+            try await fixture.settleQuestionWorkspace(atSend, contents: contents, contextID: contextID, projectionID: projection)
+        }
+        stopped.cancel()
+        var stoppedLocally = false
+        do { _ = try await stopped.value } catch is CancellationError { stoppedLocally = true }
+        try check("questionWaitHonorsCancellation", stoppedLocally)
     }
     func run() async throws {
         output = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
@@ -171,6 +275,23 @@ private actor ScopeTransport {
         fixture = try await repository.saveDocument(project: fixture, document: note, markdown: noteText)
         let transport = transport
         store = AppStore(sharedAIRequests: AIRequestCoordinator(transport: { try await transport.perform($0) }))
+        var dated = fixture
+        let eventAnchor = try ReadingExperienceRuntime.createAnchor(sourceHash: dated.sourceHash, unitID: "u2",
+            quote: dated.units[1].text, in: dated)
+        let dateAnchor = try ReadingExperienceRuntime.createAnchor(sourceHash: dated.sourceHash, unitID: "u3",
+            quote: dated.units[3].text, in: dated)
+        let month = TemporalExtent(calendar: "测试纪年", start: .init(year: 2, month: 4), precision: .month,
+            uncertainty: .approximate, assertion: .inferred, explanation: "相邻段落补足年月。")
+        dated.temporalKnowledge?.anchors = [eventAnchor, dateAnchor]
+        dated.temporalKnowledge?.eventMetadata = [.init(eventID: "event-u2",
+            extent: .init(precision: .narrative, narrativeStart: 1, narrativeDomain: "source-order"),
+            sourceAnchorIDs: [eventAnchor.id], inferredDate: .init(extent: month, sourceAnchorIDs: [dateAnchor.id]))]
+        let allDates = store.temporalAxisExtents(in: dated, boundary: .all)
+        try check("inferredCalendarIsOfferedAlongsideSourceOrder", allDates.contains(month) && allDates.contains { $0.narrativeStart != nil })
+        let pageOnly = try ReadingQuerySnapshot.freeze(scope: .page, in: dated, context: .init(unitID: "u2", page: 2))
+        let admittedDates = store.temporalAxisExtents(in: dated, boundary: .init(allowedUnitIDs: Set(pageOnly.unitIDs)),
+            admitsAnchor: try pageOnly.anchorAdmitter(in: dated))
+        try check("inferredCalendarNeedsItsOwnVisiblePremises", !admittedDates.contains(month) && admittedDates.contains { $0.narrativeStart != nil })
         store.libraryRootURL = library; store.repository = repository; store.books = [fixture]; store.bookID = fixture.id
         store.loadWorkspaceMemory()
         store.selectedUnitID = "u2"; store.route = "reader"; store.readingScopeCurrent = true
@@ -237,6 +358,7 @@ private actor ScopeTransport {
         try check("originalAnalysisIDsAndContentPreserved", saved.entities == fixture.entities && saved.events == fixture.events && saved.units == fixture.units)
         let savedNote = try await repository.readDocument(bookID: fixture.id, document: note)
         try check("originalNotePreserved", savedNote == noteText)
+        try await checkLegacySelectionScope(viewID: view.id)
         let scopedRoute = store.route
         store.route = "reader"
         try check("leavingComponentRestoresReaderBoundary", store.readingComponentView == nil && store.temporalBoundary.allowedUnitIDs?.contains("u3") == false)
@@ -245,7 +367,7 @@ private actor ScopeTransport {
         store.timeFrom = 12; store.timeTo = 18; store.timeCursor = 15
         store.renderedCompositionState = nil
         try check("compositionNeverAdoptsStandaloneClock", store.makeReadingWorkspaceSnapshot()?.timeFrom == nil)
-        store.renderedCompositionState = .init(contextID: store.readingVisibilityContextID, selectedIDs: ["liu"],
+        store.renderedCompositionState = .init(contextID: store.readingVisibilityContextID, projectionID: nil, selectedIDs: ["liu"],
             maps: [.init(partID: "map", latitude: 30, longitude: 110, latitudeDelta: 3, longitudeDelta: 3,
                 objectIDs: ["liu"], visibleRouteIDs: [], projectedRouteIDs: [])],
             clocks: [.init(groupID: "main", axis: "gregorian", from: 1, to: 2, current: 1.5)])
@@ -315,6 +437,7 @@ private actor ScopeTransport {
         store.bookID = saved.id; store.selectedUnitID = "u2"; store.route = scopedRoute
         try store.installComponentView(route: scopedRoute, snapshot: try ReadingQuerySnapshot.freeze(scope: .book, in: saved), context: nil)
         try await checkWorkspaceSettlement()
+        try await checkBackgroundConfirmation(viewID: scopedRoute)
         if CommandLine.arguments.contains("--inspect") {
             try Data("ready".utf8).write(to: output.appendingPathComponent("inspection-ready"))
             while !FileManager.default.fileExists(atPath: output.appendingPathComponent("end-inspection").path) { try await Task.sleep(nanoseconds: 100_000_000) }

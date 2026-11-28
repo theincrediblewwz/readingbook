@@ -14,7 +14,7 @@ struct CompanionTaskStatusRow: View {
     @EnvironmentObject private var store: AppStore
     private enum Lane: String, Identifiable { case companion, query; var id: String { rawValue } }
     private func running(_ value: AIProgressPresentationState) -> Bool {
-        value.isRunning && value.bookID == bookID && value.libraryRoot == libraryRoot
+        value.isRunning && !value.isBackgroundOrganization && value.bookID == bookID && value.libraryRoot == libraryRoot
     }
     var body: some View {
         if running(state.value) || running(queryState.value) {

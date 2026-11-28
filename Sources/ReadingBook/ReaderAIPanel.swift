@@ -5,14 +5,17 @@ import SwiftUI
 struct ReaderAIPanel: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.isReaderPanelActive) private var panelActive
+    @Environment(\.readingPanelSizingScope) private var sizingScope
     var body: some View {
         ZStack {
                 ReadingCompanionPanel(showsHeader: false)
+                    .environment(\.readingPanelSizingScope, store.readingCompanionTab != "chat" ? sizingScope : nil)
                     .environment(\.isReaderPanelActive, panelActive && store.readingCompanionTab != "chat")
                     .opacity(store.readingCompanionTab == "chat" ? 0 : 1)
                     .allowsHitTesting(store.readingCompanionTab != "chat").accessibilityHidden(store.readingCompanionTab == "chat")
                     .disabled(!store.readingCompanionVisible || store.readingCompanionTab == "chat")
                 EnhancedBookChatView(embedded: true)
+                    .environment(\.readingPanelSizingScope, store.readingCompanionTab == "chat" ? sizingScope : nil)
                     .environment(\.isReaderPanelActive, panelActive && store.readingCompanionTab == "chat")
                     .opacity(store.readingCompanionTab == "chat" ? 1 : 0)
                     .allowsHitTesting(store.readingCompanionTab == "chat").accessibilityHidden(store.readingCompanionTab != "chat")
@@ -23,7 +26,7 @@ struct ReaderAIPanel: View {
             // source sentence or the first chat answer.
             if store.readingCompanionTab != "chat" { CompanionTaskStatusRow(state: store.companionProgressState, queryState: store.queryProgressState,
                 bookID: store.bookID, libraryRoot: store.libraryRootURL,
-                cancel: store.cancelCompanion, cancelQuery: store.cancelQuery) }
+                cancel: store.cancelCompanion, cancelQuery: store.cancelQuery).readingPanelHeight("status") }
         }
     }
 }

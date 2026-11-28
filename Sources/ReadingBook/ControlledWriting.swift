@@ -12,7 +12,8 @@ struct PendingAIChange: Identifiable {
     var latestAIChange: ControlledChangeReceipt? {
         book?.controlledChanges?.receipts.last { $0.undoneAt == nil && $0.originBookID == bookID }
     }
-    func readingProposalAccess(grant: ControlledWriteGrant, snapshot: ReadingQuerySnapshot, runID: UUID? = nil) -> ReadingProposalToolAccess {
+    func readingProposalAccess(grant: ControlledWriteGrant, snapshot: ReadingQuerySnapshot, runID: UUID? = nil,
+                               progressID: UUID? = nil) -> ReadingProposalToolAccess {
         let review: (@Sendable (String) async throws -> Data)?
         if let id = runID {
             review = { @Sendable [weak self] proposalID in
@@ -22,10 +23,11 @@ struct PendingAIChange: Identifiable {
         } else { review = nil }
         return ReadingProposalToolAccess(proposalTools: ["knowledge_changes_propose", "graph_changes_propose", "document_changes_propose", "book_scheme_propose"], prepare: { [weak self] name, data in
             guard let self else { throw CancellationError() }
-            return try await self.prepareReadingProposal(name, data: data, grant: grant, snapshot: snapshot)
+            return try await self.prepareReadingProposal(name, data: data, grant: grant, snapshot: snapshot, progressID: progressID)
         }, currentProject: { [weak self] in await self?.book }, awaitReview: review)
     }
-    func prepareReadingProposal(_ name: String, data: Data, grant: ControlledWriteGrant, snapshot: ReadingQuerySnapshot) async throws -> Data {
+    func prepareReadingProposal(_ name: String, data: Data, grant: ControlledWriteGrant, snapshot: ReadingQuerySnapshot,
+                                progressID: UUID? = nil) async throws -> Data {
         try Task.checkCancellation()
         guard bookID == grant.bookID, book?.sourceHash == grant.sourceHash else { throw ControlledChangeError.conflict("书籍已改变，本次整理未写入其他书。") }
         let prepared = try ReadingProposalPreparation.prepare(name: name, arguments: data)
@@ -38,13 +40,21 @@ struct PendingAIChange: Identifiable {
         guard (knowledgeEvidence + documentEvidence + proposedAnchors).allSatisfy(snapshot.admits) else {
             throw ControlledChangeError.denied("提案证据超出本次选段、页或章节；没有写入。")
         }
+        if let links = batch.knowledge?.eventPlaceLinks, !links.isEmpty, let book {
+            let admits = try snapshot.savedEvidenceAdmitter(in: book)
+            // The repository also checks unit-level permission. Keep the
+            // exact excerpt boundary here when the user shared part of a unit.
+            try ReadingComponentManifest.validateEventPlaceLinks(links, project: book, admits: admits)
+        }
         let proposal = try await repository.prepareChanges(batch, grant: grant)
         try Task.checkCancellation()
         if proposal.requiresConfirmation {
             if !pendingAIChanges.contains(where: { $0.id == proposal.id }) { pendingAIChanges.append(PendingAIChange(proposal: proposal, grant: grant)) }
             return try changeToolReceipt(status: "needs_confirmation", applied: false, proposal: proposal)
         }
-        let committed = try await repository.commitChanges(proposalID: proposal.id, grant: grant)
+        let committed = try await withLocalToolProgress(progressID, phase: .saving) {
+            try await repository.commitChanges(proposalID: proposal.id, grant: grant)
+        }
         guard bookID == grant.bookID else { throw CancellationError() }
         publish(committed.project)
         await recordQueryHostOperation(status: "applied", bookID: grant.bookID, proposal: proposal, receipt: committed.receipt)
@@ -67,12 +77,18 @@ struct PendingAIChange: Identifiable {
             result["scope"] = "data_changes_only"
         }
         let mappings = receipt?.idMap ?? [:]
-        if let deferred = receipt?.deferredKnowledge ?? proposal.deferredKnowledge {
+        if let deferred = receipt?.deferredKnowledge ?? proposal.deferredKnowledge, !deferred.heldCounts.isEmpty {
             result["deferred"] = ["status": "held_not_applied", "counts": deferred.heldCounts,
-                "originalRetained": true, "location": "transaction_receipt", "note": "仅基础资料已进入本次保存；附加原稿保留，补齐后须重交，不表示地图或时间轴已完成。"] as [String: Any]
+                "originalRetained": true, "location": "transaction_receipt", "note": deferred.explanation] as [String: Any]
         }
         var included: [String: String] = [:]
         result["idMapCount"] = mappings.count; result["idMapPartial"] = !mappings.isEmpty
+        if let receipt, !mappings.isEmpty {
+            // Scope the cursor to this exact receipt: a global operations
+            // offset would point elsewhere after the next successful batch.
+            result["idMapContinuation"] = ["tool": "book_schema_get", "arguments": [
+                "section": "operations", "operationID": receipt.operationID, "offset": 0]] as [String: Any]
+        }
         for key in receipt?.inlineMappingKeys ?? mappings.keys.sorted() {
             var candidate = included; candidate[key] = mappings[key]
             result["idMap"] = candidate
@@ -81,6 +97,10 @@ struct PendingAIChange: Identifiable {
             included = candidate
         }
         result["idMap"] = included; result["idMapPartial"] = included.count < mappings.count
+        if included.count < mappings.count, let receipt {
+            result["idMapContinuation"] = ["tool": "book_schema_get", "arguments": [
+                "section": "operations", "operationID": receipt.operationID, "offset": included.count]] as [String: Any]
+        } else { result.removeValue(forKey: "idMapContinuation") }
         let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
         guard data.count <= 3600 else { throw ReadingError.invalid("整理已保存，但简短回执编码超过限制；请在应用中查看记录。") }
         return data

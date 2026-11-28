@@ -39,7 +39,7 @@ struct TemporalKnowledgeToolPlugin: ReadingToolPlugin {
         }
         for value in new.presences where !oldPresences.contains(value) { try admitted(value.sourceAnchorIDs) }
         for value in new.participations where !oldParticipations.contains(value) { try admitted(value.sourceAnchorIDs) }
-        for value in new.eventMetadata where !oldEvents.contains(value) { try admitted(value.sourceAnchorIDs) }
+        for value in new.eventMetadata where !oldEvents.contains(value) { try admitted(value.referencedSourceAnchorIDs) }
         for value in new.relationMetadata where !oldRelations.contains(value) { try admitted(value.sourceAnchorIDs) }
         try TemporalKnowledgeRuntime.validateStoredState(in: project)
     }

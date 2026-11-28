@@ -46,7 +46,9 @@ final class ReadingDiscoveryTests: XCTestCase {
             XCTAssertEqual(first["version"] as? String, second["version"] as? String)
             XCTAssertEqual(first["references"] as? [String: [String]], second["references"] as? [String: [String]])
             XCTAssertEqual(a["match"] as? String, b["match"] as? String)
-            XCTAssertEqual(try JSONSerialization.data(withJSONObject: a["extent"]!, options: [.sortedKeys]), try JSONSerialization.data(withJSONObject: b["extent"]!, options: [.sortedKeys]))
+            XCTAssertEqual(a["timeSummary"] as? String, b["timeSummary"] as? String)
+            XCTAssertNil(a["extent"]); XCTAssertNil(b["extent"])
+            XCTAssertNil(first["temporalExtent"]); XCTAssertNil(second["temporalExtent"])
             XCTAssertNil(first["evidence"]); XCTAssertEqual(first["sourceUnitIDs"] as? [String], ["one"])
             XCTAssertEqual(first["evidenceOmitted"] as? Bool, true)
             XCTAssertFalse(String(describing: a).contains("未来秘密"))
@@ -104,7 +106,7 @@ final class ReadingDiscoveryTests: XCTestCase {
         _ = try await query.execute(name: "source_read", arguments: ["id": "one", "length": 5], maximumBytes: 16000)
         let first = query.sourceExcerpts.count
         _ = try await query.execute(name: "source_read", arguments: ["id": "one", "length": 15], maximumBytes: 16000)
-        XCTAssertGreaterThan(query.sourceExcerpts.count, first)
+        XCTAssertEqual(query.sourceExcerpts.count, first, "包含已读片段时只保留新的完整版本")
         let extended = query.sourceExcerpts.count
         _ = try await query.execute(name: "source_read", arguments: ["id": "one", "length": 5], maximumBytes: 16000)
         XCTAssertEqual(query.sourceExcerpts.count, extended)
@@ -113,11 +115,11 @@ final class ReadingDiscoveryTests: XCTestCase {
 }
 
 extension ReadingDiscoveryTests {
-    func testDefaultDirectoryAliasesOnlyByteIdenticalTimeFieldsAndFullMetadataIsStillAvailable() async throws {
+    func testDetailedDirectoryAliasesOnlyByteIdenticalTimeFieldsAndFullMetadataIsStillAvailable() async throws {
         var b = try fixture(); b.temporalKnowledge?.eventMetadata[0].explanation = String(repeating: "完整依据说明。", count: 100)
         var brief = try session(b), complete = try session(b)
-        let text = try await brief.execute(name: "events_query", arguments: ["limit": 1], maximumBytes: 16000)
-        let full = try await complete.execute(name: "events_query", arguments: ["limit": 1, "includeEvidence": true], maximumBytes: 16000)
+        let text = try await brief.execute(name: "events_query", arguments: ["limit": 1, "includeTimeDetails": true], maximumBytes: 16000)
+        let full = try await complete.execute(name: "events_query", arguments: ["limit": 1, "includeEvidence": true, "includeTimeDetails": true], maximumBytes: 16000)
         let first = try XCTUnwrap((try object(text)["items"] as? [[String: Any]])?.first)
         let second = try XCTUnwrap((try object(full)["items"] as? [[String: Any]])?.first)
         let aliases = try XCTUnwrap(first["sameAs"] as? [String: String])
@@ -132,5 +134,36 @@ extension ReadingDiscoveryTests {
         XCTAssertNotNil((second["metadata"] as? [String: Any])?["extent"])
         XCTAssertTrue(brief.sourceExcerpts.isEmpty); XCTAssertTrue(brief.sourceReferences.isEmpty)
         XCTAssertLessThan(text.utf8.count, full.utf8.count)
+    }
+
+    func testReadableMonthDayKeepsTheEventAssociationAndTheDateReason() async throws {
+        let text = "June 1. Morning observations followed. Instruments were lowered."
+        let unit = SourceUnit(id: "one", order: 0, chapter: "日志", page: 1, text: text)
+        var book = BookProject(id: "journal", title: "日志", originalName: "journal.txt", sourceHash: "field", units: [unit])
+        PluginEngine.seed(&book)
+        let proof = Evidence(unitID: unit.id, quote: "Instruments were lowered.")
+        book.events = [.init(id: "lowering", name: "放下仪器", evidence: [proof])]
+        let anchor = try ReadingExperienceRuntime.createAnchor(sourceHash: book.sourceHash, unitID: unit.id, quote: "June 1", in: book)
+        let reason = "日标后的叙述把这次动作系在同一天。"
+        for (assertion, role, label) in [(KnowledgeAssertion.inferred, RecordedEventDay.Role.occurrence, "从原文上下文推测在June 1"),
+                                         (.explicit, .occurrence, "原文月日 · June 1"), (.inferred, .agreement, "约期 · June 1"),
+                                         (.unknown, .occurrence, "事件是否发生在这一天仍待核对")] {
+            book.temporalKnowledge = .init(anchors: [anchor], eventMetadata: [.init(eventID: "lowering", sourceAnchorIDs: [anchor.id],
+                assertion: assertion, explanation: reason, recordedDay: .init(text: "June 1", sourceAnchorID: anchor.id, role: role))])
+            var query = try session(book)
+            let reply = try await query.execute(name: "events_query", arguments: [:], maximumBytes: 8_000)
+            let row = try XCTUnwrap((try object(reply)["items"] as? [[String: Any]])?.first)
+            XCTAssertTrue((row["timeSummary"] as? String)?.contains(label) == true)
+            XCTAssertTrue((row["timeSummary"] as? String)?.contains("年份未记") == true)
+            XCTAssertEqual(row["timeExplanation"] as? String, assertion == .explicit ? nil : reason)
+            XCTAssertEqual(row["dateSourceAnchorIDs"] as? [String], [anchor.id])
+            XCTAssertNil(row["extent"])
+            XCTAssertNil((row["metadata"] as? [String: Any])?["recordedDay"])
+            XCTAssertTrue(query.sourceExcerpts.isEmpty)
+            let details = try await query.execute(name: "events_query", arguments: ["includeTimeDetails": true], maximumBytes: 8_000)
+            let detailed = try XCTUnwrap((try object(details)["items"] as? [[String: Any]])?.first)
+            XCTAssertEqual(row["timeSummary"] as? String, detailed["timeSummary"] as? String)
+            XCTAssertNotNil((detailed["metadata"] as? [String: Any])?["recordedDay"])
+        }
     }
 }

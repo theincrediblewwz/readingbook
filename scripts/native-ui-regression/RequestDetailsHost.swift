@@ -136,6 +136,23 @@ private actor TraceTransport {
         }
         try check("combinedToolAndRequestTextIsBounded", large.requests.reduce(0) { $0 + ($1.trace?.retainedBytes ?? 0) + ($1.response?.retainedBytes ?? 0) } + large.toolSteps.reduce(0) { $0 + ($1.trace?.retainedBytes ?? 0) } <= 2 * 1024 * 1024)
         try check("toolTextEvictionKeepsEveryOperationStatus", large.toolSteps.count == 48 && large.completedTools == 48 && large.toolSteps.contains { $0.traceExpired })
+        var nested = AIProgressPresentationState(); nested.status = .running
+        let relay = AIWorkerProgressRelay()
+        func applyNested(_ event: AIProgressEvent) { nested.apply(relay.tag(event)) }
+        let writer = UUID(), reviewer = UUID()
+        applyNested(.init(.waitingForResponse, requestID: writer, requestNumber: 1))
+        applyNested(.init(.requestCompleted, requestID: writer, requestNumber: 1))
+        applyNested(.init(.performingTool, toolName: "knowledge_changes_propose", toolIndex: 1, toolTotal: 2))
+        applyNested(.init(.waitingForResponse, requestID: reviewer, requestNumber: 2, requestPurpose: .review))
+        applyNested(.init(.requestCompleted, requestID: reviewer, requestNumber: 2))
+        let saved = AIToolTrace(arguments: "{}", result: #"{"ok":true,"savedTimeSources":{"recordCount":1}}"#)
+        applyNested(.init(.toolCompleted, toolName: "knowledge_changes_propose", toolIndex: 1, toolTotal: 2, toolSucceeded: true, toolTrace: saved))
+        applyNested(.init(.performingTool, toolName: "events_query", toolIndex: 2, toolTotal: 2))
+        applyNested(.init(.toolCompleted, toolName: "events_query", toolIndex: 2, toolTotal: 2, toolSucceeded: true))
+        try check("toolResultStaysWithWriterAcrossIndependentReview", nested.toolSteps.count == 2
+            && nested.toolSteps.allSatisfy { $0.requestID == writer && $0.succeeded == true }
+            && nested.toolSteps.first?.trace?.result.text.contains("savedTimeSources") == true && nested.toolSteps.first?.succeeded == true
+            && nested.requests.last?.id == reviewer && nested.requests.last?.purpose == .review)
         try check("readNamesAreSpecific", AIProgressPresentationState.toolTitle("capabilities_list") == "查看可用功能与参数" && AIProgressPresentationState.toolTitle("objects_search") == "查找已保存的要素")
         try await press("查看第 1 次请求")
         try await wait { self.hasText("2 项操作请求") }
@@ -314,7 +331,13 @@ private actor TraceTransport {
         let needle = comparable(text)
         if labels().contains(where: { comparable($0).contains(needle) }) { return true }
         refreshRaster()
-        return comparable(rasterRows.map(\.0).joined()).contains(needle)
+        if comparable(rasterRows.map(\.0).joined()).contains(needle) { return true }
+        // Vision may return the short continuation of a wrapped line first.
+        let ordered = rasterRows.sorted { lhs, rhs in
+            if lhs.1.midY == rhs.1.midY { return lhs.1.minX < rhs.1.minX }
+            return host.isFlipped ? lhs.1.midY < rhs.1.midY : lhs.1.midY > rhs.1.midY
+        }
+        return comparable(ordered.map(\.0).joined()).contains(needle)
     }
     func opaqueSnapshot(_ root: NSView, in targetWindow: NSWindow) -> CGImage? {
         root.layoutSubtreeIfNeeded(); targetWindow.displayIfNeeded()

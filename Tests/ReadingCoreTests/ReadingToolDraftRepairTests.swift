@@ -57,15 +57,37 @@ final class ReadingToolDraftRepairTests: XCTestCase {
     }
     func testMalformedAndOversizedPatchesAreAtomicAndDoNotReplaceTheRoot() throws {
         let draft = ReadingToolDraft(tool: "component_show", arguments: Data(#"{"array":[1,2],"keep":"yes"}"#.utf8))
-        for path in ["", "$", "array/0", "/array/-", "/array/-1", "/array/00", "/array/2", "/array/+0", "/array/999999999999999999999", "/keep/child", "/bad~2", "/absent/child", "/" + Array(repeating: "a", count: 17).joined(separator: "/")] {
+        for path in ["", "$", "array/0", "/array/-/nested", "/array/-1", "/array/00", "/array/2", "/array/+0", "/array/999999999999999999999", "/keep/child", "/bad~2", "/absent/child", "/" + Array(repeating: "a", count: 17).joined(separator: "/")] {
             XCTAssertThrowsError(try draft.applying(patch(draft.id, path, "bad")), path)
         }
+        XCTAssertEqual(try draft.applying(patch(draft.id, "/array/-", 3))["array"] as? [Int], [1, 2, 3])
+        XCTAssertThrowsError(try draft.applying(["draftID": draft.id, "edits": [["operation": "remove", "path": "/array/-"]]]))
         XCTAssertThrowsError(try draft.applying(patch("stale", "/keep", "no")))
         XCTAssertThrowsError(try draft.applying(patch(draft.id, "/keep", String(repeating: "x", count: 17_000))))
         XCTAssertThrowsError(try draft.applying(["draftID": draft.id, "edits": Array(repeating: ["operation": "set", "path": "/keep", "value": "x"], count: 33)]))
         XCTAssertThrowsError(try draft.applying(["draftID": draft.id, "edits": [["operation": "set", "path": "/keep", "value": "no"], ["operation": "remove", "path": "/absent"]]]))
         XCTAssertEqual(try draft.applying(patch(draft.id, "/keep", "yes"))["keep"] as? String, "yes")
     }
+    func testRejectedPatchReportsTheFailingOperationAndKeepsTheDraft() throws {
+        let draft = ReadingToolDraft(tool: "knowledge_changes_propose", arguments: Data(#"{"batch":{"knowledge":{"keep":true,"drop":1}}}"#.utf8))
+        let prefix = "/batch/knowledge/"
+        let first: [String: Any] = ["operation": "remove", "path": prefix + "drop"]
+        let invalid: [String: Any] = ["operation": "remove", "path": prefix + "missing"]
+        do {
+            _ = try draft.applying(["draftID": draft.id, "edits": [first, invalid]])
+            XCTFail("An invalid patch must not partially modify the saved draft.")
+        } catch let error as ReadingToolArgumentError {
+            XCTAssertEqual(error.issues.first?["path"] as? String, "/edits/1")
+            XCTAssertEqual(error.issues.first?["pathBase"] as? String, "repair_request")
+            XCTAssertEqual(error.issues.first?["draftPath"] as? String, prefix + "missing")
+            XCTAssertNil(error.rawArguments)
+        }
+        let changed = try draft.applying(["draftID": draft.id, "edits": [first]])
+        let group = (changed["batch"] as? [String: Any])?["knowledge"] as? [String: Any]
+        XCTAssertEqual(group?["keep"] as? Bool, true)
+        XCTAssertNil(group?["drop"])
+    }
+
     func testArrayRemovalIsExplicitAndUnknownOperationsCannotExecute() throws {
         let draft = ReadingToolDraft(tool: "knowledge_changes_propose", arguments: Data(#"{"rows":["a","b","c"],"field":true}"#.utf8))
         let result = try draft.applying(["draftID": draft.id, "edits": [["operation": "remove", "path": "/rows/2"], ["operation": "remove", "path": "/field"]]])
@@ -74,20 +96,38 @@ final class ReadingToolDraftRepairTests: XCTestCase {
             XCTAssertThrowsError(try draft.applying(["draftID": draft.id, "edits": [edit]]))
         }
     }
+    func testWorkflowLayerDependencyOffersOnlyItsOwnDraftRemoval() throws {
+        let value = book()
+        let session = try query(value)
+        let input = Data(#"{"batch":{"knowledge":{"newEntityIDs":["new"],"entities":[{"id":"new","typeID":"person","name":"黄盖","summary":"乘风火攻","properties":{},"aliases":[],"evidence":[{"unitID":"u1","quote":"黄盖乘风火攻。"}]}],"anchors":[{"clientID":"anchor","unitID":"u1","quote":"黄盖乘风火攻。"}],"layers":[{"id":"layer","kind":"commentary","title":"附加释义","markdown":"先看原文。","sourceAnchorIDs":["anchor"],"sourceLabel":"依据原文"}]}}}"#.utf8)
+        let draft = ReadingToolDraft(tool: "knowledge_changes_propose", arguments: input)
+        do {
+            _ = try session.preflightProposal(name: draft.tool, data: input)
+            XCTFail("The layered addition needs its own reading workflow")
+        } catch let error as ReadingProposalPreflightError {
+            let edits = error.issues.compactMap { $0["suggestedEdit"] as? [String: String] }
+            XCTAssertEqual(edits, [["operation": "remove", "path": "/batch/knowledge/layers"]])
+            let revisited = try draft.applying(["draftID": draft.id, "edits": edits])
+            let result = try session.preflightProposal(name: draft.tool, data: JSONSerialization.data(withJSONObject: revisited))
+            let changes = try ReadingProposalTools.decode(name: draft.tool, arguments: result)
+            XCTAssertEqual(changes.knowledge?.entities?.first?.name, "黄盖")
+            XCTAssertNil(changes.knowledge?.layers)
+        }
+    }
     func testSessionKeepsLocalFixesButRejectsStaleDraftAndOnlyCallsHostAfterFullValidation() async throws {
         let value = book(), host = DraftRepairHost()
         let access = ReadingHostToolAccess(viewActions: ["component_show"], performViewAction: { await host.show($0, $1) })
         var q = try query(value, host: access)
         do { _ = try await q.execute(name: "component_show", arguments: invalidComposition(), maximumBytes: 16_000); XCTFail("invalid layout") } catch { XCTAssertTrue(error is ReadingCompositionError) }
-        let first = try XCTUnwrap(q.rejectedToolDraft)
+        let first = try XCTUnwrap(q.rejectedComponentDraft)
         do { _ = try await q.execute(name: "tool_draft_repair", arguments: patch(first.id, "/composition/parts/2/timeGroup", "main"), maximumBytes: 16_000); XCTFail("other layout error remains") } catch { XCTAssertTrue(error is ReadingCompositionError) }
-        let second = try XCTUnwrap(q.rejectedToolDraft); XCTAssertNotEqual(second.id, first.id)
+        let second = try XCTUnwrap(q.rejectedComponentDraft); XCTAssertNotEqual(second.id, first.id)
         let raw = try XCTUnwrap(try JSONSerialization.jsonObject(with: second.arguments) as? [String: Any])
         let composition = raw["composition"] as? [String: Any]; XCTAssertEqual((composition?["parts"] as? [[String: Any]])?[2]["timeGroup"] as? String, "main")
         do { _ = try await q.execute(name: "tool_draft_repair", arguments: patch(first.id, "/composition/layout/0/children/0", "map-frame"), maximumBytes: 16_000); XCTFail("stale draft") } catch { }
         let before = await host.calls.count; XCTAssertEqual(before, 0)
         let result = try await q.execute(name: "tool_draft_repair", arguments: patch(second.id, "/composition/layout/0/children/0", "map-frame"), maximumBytes: 16_000)
-        XCTAssertTrue(result.contains("repairedTool")); XCTAssertEqual(q.lastEffectiveTool, "component_show"); XCTAssertNil(q.rejectedToolDraft)
+        XCTAssertTrue(result.contains("repairedTool")); XCTAssertEqual(q.lastEffectiveTool, "component_show"); XCTAssertNil(q.rejectedComponentDraft)
         let calls = await host.calls; XCTAssertEqual(calls.count, 1); XCTAssertEqual(calls.first?.0, "component_show")
         XCTAssertEqual(q.project?.entities.count, 0); XCTAssertTrue(q.project?.views.isEmpty == true)
         do { _ = try await q.execute(name: "tool_draft_repair", arguments: patch(second.id, "/title", "again"), maximumBytes: 16_000); XCTFail("consumed") } catch { }
@@ -97,12 +137,29 @@ final class ReadingToolDraftRepairTests: XCTestCase {
         let value = book(), host = DraftRepairHost()
         var q = try query(value, host: .init(viewActions: ["component_show"], performViewAction: { await host.show($0, $1) }))
         do { _ = try await q.execute(name: "component_show", arguments: invalidComposition(), maximumBytes: 16_000); XCTFail("invalid") } catch { }
-        let draft = try XCTUnwrap(q.rejectedToolDraft)
+        let draft = try XCTUnwrap(q.rejectedComponentDraft)
         let result = try await q.execute(name: "tool_draft_repair", arguments: ["draftID":draft.id,"targetTool":"component_show","edits":[
             ["operation":"set","path":"/composition/parts/2/timeGroup","value":"main"],
             ["operation":"set","path":"/composition/layout/0/children/0","value":"map-frame"]]], maximumBytes:16_000)
-        XCTAssertTrue(result.contains("repairedTool")); XCTAssertNil(q.rejectedToolDraft)
+        XCTAssertTrue(result.contains("repairedTool")); XCTAssertNil(q.rejectedComponentDraft)
         let count = await host.calls.count; XCTAssertEqual(count, 1)
+    }
+    func testSavedKnowledgeAndOpeningExistingViewKeepUnresolvedLayoutDraft() async throws {
+        let value = book(), host = DraftRepairHost()
+        let reads = ReadingHostToolAccess(viewActions: ["component_show"], performViewAction: { await host.show($0, $1) })
+        let proposals = ReadingProposalToolAccess(proposalTools: ["knowledge_changes_propose"], prepare: { _, _ in
+            Data(#"{"ok":true,"status":"success","applied":true,"operationID":"saved-separately"}"#.utf8)
+        })
+        var q = try query(value, host: reads, proposals: proposals)
+        do { _ = try await q.execute(name: "component_show", arguments: invalidComposition(), maximumBytes: 16_000); XCTFail("invalid") } catch is ReadingCompositionError {}
+        let layout = try XCTUnwrap(q.rejectedComponentDraft)
+        do { _ = try await q.execute(name: "knowledge_changes_propose", arguments: invalidKnowledge(), maximumBytes: 16_000); XCTFail("invalid") } catch is ReadingSourceReferenceError {}
+        let knowledge = try XCTUnwrap(q.rejectedToolDraft)
+        _ = try await q.execute(name: "component_show", arguments: ["viewID": "existing"], maximumBytes: 16_000)
+        XCTAssertEqual(q.rejectedComponentDraft?.id, layout.id)
+        _ = try await q.execute(name: "tool_draft_repair", arguments: patch(knowledge.id, "/batch/knowledge/entities/0/evidence/0/sourceRef", "u1"), maximumBytes: 16_000)
+        XCTAssertNil(q.rejectedToolDraft)
+        XCTAssertEqual(q.rejectedComponentDraft?.id, layout.id)
     }
     func testPatchCannotTurnUnsharedSourceIntoEvidenceOrAddHostApproval() async throws {
         let value = book(), host = DraftRepairHost()

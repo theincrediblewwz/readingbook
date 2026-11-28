@@ -158,7 +158,7 @@ struct FrostBookCoverCard: View {
                 Text(book.title).font(.system(size: 16, weight: .medium)).foregroundStyle(.primary)
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .center)
             }.padding(5).contentShape(Rectangle())
-        }.buttonStyle(ReadingQuietButtonStyle(radius: 18)).disabled(store.isBusy)
+        }.buttonStyle(ReadingQuietButtonStyle(radius: 18)).disabled(!store.canOpenBookForReading(book.id))
             .help("打开《" + book.title + "》继续阅读；绿色进度条表示阅读位置。")
             .accessibilityElement(children: .ignore).accessibilityLabel(book.title).accessibilityAddTraits(.isButton)
             .accessibilityValue("阅读 \(Int(progress * 100))%，\(book.activeDocuments.count) 篇笔记")

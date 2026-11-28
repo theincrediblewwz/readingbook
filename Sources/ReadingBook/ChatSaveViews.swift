@@ -54,6 +54,8 @@ private struct BookChatContent: View {
     @State private var selectedAnswers = Set<String>()
     @State private var renderedSelections: [String: RenderedMarkdownSelection] = [:]
     @State private var saveRequest: AnswerSaveRequest?
+    @State private var saveMenuMessageID: String?
+    @State private var saveMenuOwner: WorkspacePickerOwner?
     @State private var openTrashAfterSheet = false
     @State private var reviewingChanges = false
     @State private var showingMemory = false
@@ -66,38 +68,54 @@ private struct BookChatContent: View {
 
     var body: some View {
         let history = ChatHistoryPresentation(store: store)
+        let latestTurn = history.visible.lastIndex { $0.role == "user" } ?? history.visible.indices.last ?? 0
         VStack(spacing: 0) {
-            if selectionMode { selectionBar }
-            conversationCollectionBar(history)
+            if selectionMode { selectionBar.readingPanelHeight("chat.selection") }
+            conversationCollectionBar(history).readingPanelHeight("chat.controls")
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 20) {
                         if history.visible.isEmpty {
                             questionEmptyState
                         }
                         if foldedExpanded { foldedAnswerRows(history) }
-                        ForEach(history.visible) { message in answerCard(message).id(message.id) }
-                    }.padding(.horizontal, embedded ? 16 : 24).padding(.vertical, embedded ? 12 : 20).frame(maxWidth: 940).frame(maxWidth: .infinity)
+                        if latestTurn > 0 {
+                            LazyVStack(alignment: .leading, spacing: 20) {
+                                ForEach(history.visible.prefix(latestTurn)) { message in answerCard(message).id(message.id) }
+                            }
+                        }
+                        // The answer's WebKit height arrives after insertion. Keep
+                        // this turn outside the lazy history's scroll estimates.
+                        ForEach(history.visible.suffix(from: latestTurn)) { message in answerCard(message).id(message.id) }
+                    }.padding(.horizontal, embedded ? 16 : 24).padding(.vertical, embedded ? 12 : 20).frame(maxWidth: 940).frame(maxWidth: .infinity).readingPanelHeight("chat.body")
                 }.onChange(of: history.all.count) { _, _ in
-                    if let last = history.all.last { withAnimation(ReadingMotion.animation(reduce: reduceMotion)) { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    // Bring a newly submitted question into view. Scrolling a
+                    // just-mounted, variable-height WebKit answer to its bottom
+                    // can recursively remeasure LazyVStack during presentation.
+                    // Keep the answer's beginning in place as its height settles.
+                    if composerIsActive, let last = history.visible.last, last.role == "user" {
+                        proxy.scrollTo(last.id, anchor: .top)
+                    }
                 }
                 .onChange(of: memorySourceID) { _, id in
-                    guard let id else { return }; withAnimation(ReadingMotion.animation(reduce: reduceMotion)) { proxy.scrollTo(id, anchor: .center) }; memorySourceID = nil
+                    guard composerIsActive, let id else { return }; withAnimation(ReadingMotion.animation(reduce: reduceMotion)) { proxy.scrollTo(id, anchor: .center) }; memorySourceID = nil
                 }
             }
-            composer
+            composer.readingPanelHeight("chat.composer")
         }.padding(.top, embedded ? 0 : 76).background(embedded ? Color.clear : Palette.canvas)
         .readingTextContext(.conversation)
-        .onChange(of: store.bookID) { _, _ in selectionMode = false; selectedAnswers.removeAll(); renderedSelections.removeAll(); saveRequest = nil; historyBook = nil; historyMessageID = nil }
+        .onChange(of: store.bookID) { _, _ in selectionMode = false; selectedAnswers.removeAll(); renderedSelections.removeAll(); saveRequest = nil; saveMenuMessageID = nil; saveMenuOwner = nil; historyBook = nil; historyMessageID = nil }
         .onAppear { revealRequestedHistory(); revealRequestedMemory() }
         .onChange(of: store.queryMemoryRequested) { _, _ in revealRequestedMemory() }
         .onChange(of: store.queryHistoryMessageID) { _, _ in revealRequestedHistory() }
-        .onChange(of: composerIsActive) { _, active in if !active { composerFocused = false } else { revealRequestedHistory(); revealRequestedMemory() } }
+        .onChange(of: composerIsActive) { _, active in if !active { composerFocused = false; saveMenuMessageID = nil; saveMenuOwner = nil } else { revealRequestedHistory(); revealRequestedMemory() } }
         .onChange(of: store.queryInteractionMode) { _, _ in store.queryAllowsOrganizing = false; resetModePresentation() }
         .onChange(of: store.queryAnswerStyle) { _, _ in resetModePresentation() }
-        .task(id: suggestionRefreshKey(hasVisibleAnswers: history.hasVisibleAnswers)) {
-            store.questionSuggestions.refresh(store: store, active: composerIsActive,
-                eligible: !history.hasVisibleAnswers)
+        .background {
+            if !store.canReturnToEvidenceWorkbench {
+                ChatQuestionSuggestionRefresh(draft: composerDraft, active: composerIsActive,
+                                              hasVisibleAnswers: history.hasVisibleAnswers)
+            }
         }
         .sheet(item: $saveRequest, onDismiss: {
             if openTrashAfterSheet { openTrashAfterSheet = false; store.showingTrash = true }
@@ -136,11 +154,10 @@ private struct BookChatContent: View {
         VStack(spacing: 16) {
             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 24, weight: .medium)).foregroundStyle(Palette.accent)
             Text("想从这本书里弄懂什么？").font(.system(size: 18, weight: .semibold))
-            ModelQuestionSuggestions(state: store.questionSuggestions, draft: composerDraft) { question = $0 }
+            if !store.canReturnToEvidenceWorkbench {
+                ModelQuestionSuggestions(state: store.questionSuggestions, draft: composerDraft) { question = $0 }
+            }
         }.padding(.vertical, 32).frame(maxWidth: .infinity, minHeight: 180)
-    }
-    private func suggestionRefreshKey(hasVisibleAnswers: Bool) -> String {
-        store.collectionOwnerKey + "|" + store.queryScope.rawValue + "|" + (store.selectedUnitID ?? "") + "|" + store.currentQueryPreferences.contextIdentity + "|" + store.settings.baseURL + "|" + store.settings.model + "|" + String(composerIsActive) + "|" + String(store.isQueryBusy) + "|" + String(hasVisibleAnswers)
     }
     private func conversationCollectionBar(_ history: ChatHistoryPresentation) -> some View {
         HStack(spacing: 6) {
@@ -207,25 +224,23 @@ private struct BookChatContent: View {
         let bookID = store.bookID ?? ""
         let prepared = ChatMarkdownBody.prepare(message.content, bookID: bookID, project: store.book)
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Label(assistant ? "一起理解" : "你的问题", systemImage: assistant ? "sparkles" : "person.crop.circle")
-                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(assistant ? Palette.accent : .secondary)
-                Spacer()
-                if assistant {
-                    Button { Task { await store.organizeReaderCollections(.collapse(["chat:" + message.id], true)) } } label: { Image(systemName: "minus").frame(width: 30, height: 32) }
-                        .buttonStyle(ReadingQuietButtonStyle()).help("收起这条回答，仍保留在当前对话上下文。").accessibilityLabel("收起回答").disabled(store.isOrganizingCollections)
+            if assistant {
+                HStack(spacing: 12) {
+                    Label("一起理解", systemImage: "sparkles")
+                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.accent)
+                    Spacer()
+                    Button { Task { await store.organizeReaderCollections(.collapse(["chat:" + message.id], true)) } } label: {
+                        Image(systemName: "minus").frame(width: 30, height: 32)
+                    }.buttonStyle(ReadingQuietButtonStyle())
+                        .help("收起这条回答，仍保留在当前对话上下文。").accessibilityLabel("收起回答").disabled(store.isOrganizingCollections)
                     if selectionMode {
                         Toggle("选择", isOn: Binding(get: { selectedAnswers.contains(message.id) }, set: { selected in
                             if selected { selectedAnswers.insert(message.id) } else { selectedAnswers.remove(message.id) }
                         })).toggleStyle(.checkbox).font(.system(size: 13)).help("将这条回答加入合并选择").disabled(store.isBusy)
                     }
-                    Menu {
-                        answerActions(message, bookID: bookID, prepared: prepared)
-                    } label: { Label("保存", systemImage: "square.and.arrow.down").frame(minHeight: 44).contentShape(Rectangle()) }.font(.system(size: 14)).menuStyle(.borderlessButton).modifier(ReadingHoverSurface()).fixedSize().disabled(store.isBusy)
-                        .help("保存完整回答、精确 Markdown 片段，或进入多选合并；也可右键回答")
-                        .accessibilityLabel("保存回答")
-                }
-            }.controlSize(.regular)
+                    answerSaveControl(message, bookID: bookID, prepared: prepared)
+                }.controlSize(.regular)
+            } else { ChatQuestionHeading() }
             ChatMarkdownBody(markdown: prepared, onSelectionChange: assistant ? { selection in
                 guard store.bookID == bookID,
                       store.book?.chats.first(where: { $0.id == message.id })?.content == message.content else { return }
@@ -254,10 +269,65 @@ private struct BookChatContent: View {
             if assistant, !message.evidence.isEmpty {
                 EvidenceDisclosure(evidence: message.evidence)
             }
+            if message.pendingWorkbenchReview != nil { PendingWorkbenchReviewControls(message: message) }
+            if message.pendingLayoutContinuation != nil { PendingWorkbenchLayoutControl(answerID: message.id) }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
             .contextMenu {
                 if assistant { answerActions(message, bookID: bookID, prepared: prepared) }
             }
+    }
+
+    /// Keep native popup menus out of lazily mounted answer rows. AppKit's
+    /// popup image/layout update can otherwise feed back into an animated
+    /// conversation scroll as a new Markdown answer receives its height.
+    private func answerSaveControl(_ message: ChatMessage, bookID: String, prepared: String) -> some View {
+        Button {
+            saveMenuOwner = WorkspacePickerOwner(store: store); saveMenuMessageID = message.id
+        } label: {
+            HStack(spacing: 5) {
+                Label("保存", systemImage: "square.and.arrow.down")
+                Image(systemName: "chevron.down").font(.system(size: 9))
+            }.font(.system(size: 14)).frame(minHeight: 44)
+        }.buttonStyle(ReadingQuietButtonStyle()).fixedSize().disabled(store.isBusy)
+            .help("保存完整回答、精确 Markdown 片段，或进入多选合并；也可右键回答")
+            .accessibilityLabel("保存回答")
+            .popover(isPresented: Binding(get: { saveMenuMessageID == message.id }, set: { shown in
+                if !shown { saveMenuMessageID = nil; saveMenuOwner = nil }
+            })) {
+                ManagementActionPopover(title: "保存回答", options: answerSaveOptions(message, prepared: prepared),
+                    close: { saveMenuMessageID = nil; saveMenuOwner = nil }, select: { action in
+                        let owner = saveMenuOwner
+                        saveMenuMessageID = nil; saveMenuOwner = nil
+                        // Close the popover before opening the existing save
+                        // sheet, and recheck the book/message after that turn.
+                        DispatchQueue.main.async {
+                            guard owner?.matches(store) == true, !store.isBusy, store.bookID == bookID,
+                                  store.book?.chats.first(where: { $0.id == message.id })?.content == message.content else { return }
+                            switch action {
+                            case "selection":
+                                if let selection = renderedSelections[message.id], selection.sourceMarkdown == prepared {
+                                    saveRenderedSelection(message, bookID: bookID, selection: selection)
+                                }
+                            case "full": request(parts: [SavedAnswerPart(answer: message)], bookID: bookID)
+                            case "source": requestSource(message, bookID: bookID)
+                            case "merge": selectedAnswers.insert(message.id); selectionMode = true
+                            default: break
+                            }
+                        }
+                    })
+            }
+    }
+    private func answerSaveOptions(_ message: ChatMessage, prepared: String) -> [ManagementActionOption] {
+        var options: [ManagementActionOption] = []
+        if renderedSelections[message.id]?.sourceMarkdown == prepared {
+            options.append(.init(id: "selection", title: "保存选中文字…", detail: "将当前文字选区存为笔记，原回答保留。", icon: "text.badge.plus", enabled: !store.isBusy))
+        }
+        options += [
+            .init(id: "full", title: "保存完整回答…", detail: "把这一条回答存为笔记草稿。", icon: "square.and.arrow.down", enabled: !store.isBusy),
+            .init(id: "source", title: "选择 Markdown 片段…", detail: "从源文选择段落、公式或表格后保存。", icon: "text.cursor", enabled: !store.isBusy),
+            .init(id: "merge", title: selectionMode ? "加入合并选择" : "多选合并…", detail: "挑选多条回答，再合并为一篇笔记。", icon: "checklist", enabled: !store.isBusy)
+        ]
+        return options
     }
 
     @ViewBuilder private func answerActions(_ message: ChatMessage, bookID: String, prepared: String) -> some View {
@@ -310,12 +380,32 @@ private struct BookChatContent: View {
     private func send() {
         guard composerIsActive else { return }
         guard store.canStartQuery, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let input = question; store.ask(input, allowsOrganizing: store.queryInteractionMode == .functional && store.queryAllowsOrganizing)
+        let input = question
+        store.ask(input, allowsOrganizing: store.queryInteractionMode == .functional && store.queryAllowsOrganizing,
+            inBackground: !store.queryOpensWorkbenchImmediately)
         if store.isQueryBusy { question = "" }
     }
     private func resetModePresentation() {
         selectionMode = false; selectedAnswers = []; renderedSelections = [:]
         store.queryDisclosure = ""; store.queryRetryQuestion = nil
+    }
+}
+
+/// Draft typing must not invalidate the Markdown history. Observe it only in
+/// this zero-size task owner, and do not spend a suggestion request when the
+/// reader already has a question (including a sentence-card handoff).
+private struct ChatQuestionSuggestionRefresh: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var draft: QueryComposerDraft
+    let active: Bool
+    let hasVisibleAnswers: Bool
+    var body: some View {
+        let maySuggest = active && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let key = store.collectionOwnerKey + "|" + store.querySuggestionSourceKey + "|" + store.currentQueryPreferences.contextIdentity + "|" + store.settings.baseURL + "|" + store.settings.model + "|" + String(maySuggest) + "|" + String(store.isQueryBusy) + "|" + String(hasVisibleAnswers)
+        Color.clear.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
+            .task(id: key) {
+                store.questionSuggestions.refresh(store: store, active: maySuggest, eligible: !hasVisibleAnswers)
+            }
     }
 }
 
@@ -407,7 +497,7 @@ private struct BookChatComposer: View {
                     Text("范围、保存与公式").font(.system(size: 16, weight: .semibold))
                     Text("左下选择本次允许阅读的范围；旁边的模式按钮选择对话模式、讲解方式与本次权限，回形针可附加内容。更多菜单可查看记录、历史与记忆。")
                     Text("回答的保存菜单支持完整保存、选段和多条合并。保留公式与排版时，选择 Markdown 源文片段。")
-                    Text("两种模式都可按需打开或加入组件。纯阅读只查看资料；功能协作可在本次授权后补充整理。老师伴读会分开说明背景，原文考据只谈已读出处。已有内容的修改仍先供你审阅。")
+                    Text("两种模式都可按需打开或加入组件。纯阅读只查看资料；功能协作可在本次授权后补充整理。老师伴读会分开说明背景；纯阅读的原文考据会按预算独立核对引用片段，必要时反馈修正，可能增加请求。核对是辅助判断，仍可能漏检或误判。已有内容的修改仍先供你审阅。")
                 }.font(.system(size: 13)).foregroundStyle(.secondary).lineSpacing(4).padding(20).frame(width: 320)
                 }
             }
@@ -420,13 +510,13 @@ private struct BookChatComposer: View {
             (store.queryInteractionMode == .functional ? (store.queryAllowsOrganizing ? " · 允许本次整理，修改仍需审阅" : " · 只读提问") : " · 仅阅读所选内容")
     }
     private var attachmentCount: Int {
-        (store.queryScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count +
+        (store.queryReadingScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count +
             (store.queryInteractionMode == .functional ? store.queryAuthorizedNodes.count : 0)
     }
     private var sendButton: some View {
         Button(action: onSend) { Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold)).frame(width: 28, height: 30) }
             .controlSize(.large).buttonStyle(.borderedProminent)
-            .disabled(!store.canStartQuery || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.canUseQueryScope(store.queryScope))
+            .disabled(!store.canStartQuery || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.canUseCurrentQuerySource)
             .help("发送问题\n" + permissionSummary).accessibilityLabel("发送问题").accessibilityHint(permissionSummary)
     }
     private var compactModeStyleTitle: String {
@@ -454,11 +544,15 @@ private struct BookChatComposer: View {
             Text("讲解方式").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
             ManagementSegmentedControl(selection: Binding(get: { store.queryAnswerStyle.rawValue }, set: { if let style = ReadingAnswerStyle(rawValue: $0) { store.queryAnswerStyle = style } }), options: [
                 .init(id: "mentor", title: "老师伴读", detail: "解释眼前内容，可以另外补充背景并明确区分。"),
-                .init(id: "research", title: "原文考据", detail: "围绕本次读到的原文与出处讲解，区分明载、推断和未知。")
+                .init(id: "research", title: "原文考据", detail: "区分明载、推断和未知；纯阅读回答按预算独立核对出处，必要时反馈修正，会增加请求。核对仍可能漏检或误判。")
             ])
             if store.queryInteractionMode == .functional {
                 Toggle("允许这次整理", isOn: $store.queryAllowsOrganizing).toggleStyle(.switch)
                     .help("只授权这一次提问；修改已有内容仍需审阅，切换回纯阅读会取消整理权限。")
+                if store.queryAllowsOrganizing, store.route == "reader", !store.hasWorkspaceAuxiliary {
+                    Toggle("整理时直接打开工作台", isOn: $store.queryOpensWorkbenchImmediately).toggleStyle(.switch)
+                        .help("默认继续阅读，成果保存后可从左下角打开。")
+                }
             }
         }.padding(22).frame(width: 370)
     }
@@ -569,11 +663,12 @@ struct SavedConversationHistory: View {
     }
     private var companion: [ReadingAnswerReference] {
         let state = ReaderCollectionRuntime.state(in: current)
-        return state.archivedCompanionIDs.filter { id in
+        let ids = state.archivedCompanionIDs.filter { id in
             guard let folderID else { return true }
             let folder = state.assignments[id]
             return folderID == "@unfiled" ? folder == nil : folder == folderID
-        }.compactMap { ReaderCollectionRuntime.reference($0, in: current) }
+        }
+        return ReaderCollectionRuntime.references(for: ids, in: current)
     }
     init(project: BookProject, focusedMessageID: String?, initialKind: String = "chat", onClose: @escaping () -> Void) {
         self.project = project; self.focusedMessageID = focusedMessageID; self.onClose = onClose
@@ -630,7 +725,7 @@ struct SavedConversationHistory: View {
                             if let reference = companion.first(where: { $0.id == record.id }) {
                                 ReaderRecordFoldCard(record: record, expanded: expanded,
                                     actions: AnyView(referenceActions(reference.id, archived: true))) {
-                                    ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(reference.content, bookID: current.id, project: current), presentationActiveOverride: true)
+                                    ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(reference.content, bookID: current.id, project: current, compact: true), presentationActiveOverride: true)
                                 }
                             }
                         }
@@ -662,7 +757,9 @@ struct SavedConversationHistory: View {
                 let archived = current.readerCollections?.archivedChatIDs.contains(message.id) == true
                 ReaderRecordFoldCard(record: record, expanded: expanded, status: archived ? "已归档" : "当前对话",
                     actions: AnyView(message.role == "assistant" ? AnyView(referenceActions(record.id, archived: archived)) : AnyView(EmptyView()))) {
-                    ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(message.content, bookID: current.id, project: current), presentationActiveOverride: true)
+                    ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(message.content, bookID: current.id, project: current, compact: true), presentationActiveOverride: true)
+                    if message.pendingWorkbenchReview != nil { PendingWorkbenchReviewControls(message: message) }
+                    if !archived, message.pendingLayoutContinuation != nil { PendingWorkbenchLayoutControl(answerID: message.id) }
                 }.background(message.id == focusedMessageID ? Palette.accent.opacity(0.055) : Color.clear)
             }
         }
@@ -863,6 +960,106 @@ private struct AnswerSaveSheet: View {
     }
 }
 
+private struct PendingWorkbenchReviewControls: View {
+    @EnvironmentObject var store: AppStore
+    let message: ChatMessage
+
+    var body: some View {
+        if let review = message.pendingWorkbenchReview {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(Array(review.gaps.enumerated()), id: \.offset) { _, gap in
+                    Text(verbatim: gap).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                Button { store.continueWorkbenchReview(answerID: message.id) } label: {
+                    Label("继续核对", systemImage: "arrow.clockwise")
+                }.buttonStyle(ReadingQuietButtonStyle()).foregroundStyle(Palette.accent)
+                    .disabled(!store.canStartQuery || !store.hasConfiguredModel)
+                    .help("沿用这条答复的工作台和已读引句")
+                    .accessibilityIdentifier("chat.continue-workbench-review")
+            }
+        }
+    }
+}
+
+struct PendingWorkbenchLayoutControl: View {
+    @EnvironmentObject private var store: AppStore
+    let answerID: String
+    var showsConflicts = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if showsConflicts, let pending = store.book?.chats.first(where: { $0.id == answerID })?.pendingLayoutContinuation {
+                ForEach(pending.items.filter { $0.conflict != nil }) { item in
+                    WorkbenchLayoutConflictRow(answerID: answerID, item: item)
+                }
+            }
+            Button { store.continueWorkbenchLayout(answerID: answerID) } label: {
+                Label("继续保存布局", systemImage: "arrow.clockwise")
+            }.buttonStyle(ReadingQuietButtonStyle()).foregroundStyle(Palette.accent)
+                .disabled(!store.canContinueWorkbenchLayout(answerID: answerID))
+                .help("沿用这条对话里已保存的调整，只提交待办项")
+                .accessibilityIdentifier("chat.continue-workbench-layout")
+        }
+    }
+}
+
+struct WorkbenchLayoutConflictRow: View {
+    @EnvironmentObject private var store: AppStore
+    let answerID: String
+    let item: AILayoutSaveItem
+    var onLocated: (() -> Void)? = nil
+
+    var body: some View {
+        let comparison = store.layoutConflictComparison(answerID: answerID, itemID: item.id)
+        VStack(alignment: .leading, spacing: 6) {
+            Label(comparison?.heading ?? item.title + " · 待确认", systemImage: "exclamationmark.circle")
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.copper)
+                .accessibilityIdentifier("layout-save-" + item.id)
+            if let comparison {
+                HStack(alignment: .top, spacing: 6) {
+                    value("当前", comparison.current, requested: false)
+                    value("原请求", comparison.requested, requested: true)
+                }
+            }
+            if let conflict = item.conflict {
+                Text(verbatim: conflict).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            actions
+        }.frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func value(_ label: String, _ text: String, requested: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            Text(verbatim: text).font(.system(size: 12)).foregroundStyle(Palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier((requested ? "layout-requested-" : "layout-current-") + item.id)
+        }.padding(8).frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(requested ? Palette.accent.opacity(0.09) : Palette.ink.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private var actions: some View {
+        HStack(spacing: 5) {
+            Button {
+                Task { await store.locateWorkbenchLayoutCard(answerID: answerID, itemID: item.id, onLocated: onLocated) }
+            } label: {
+                Label("定位卡片", systemImage: "scope").frame(minHeight: 28)
+            }.buttonStyle(ReadingQuietButtonStyle()).foregroundStyle(Palette.accent)
+                .disabled(!store.canLocateWorkbenchLayoutCard(answerID: answerID, itemID: item.id))
+                .help("打开原答复的工作台并定位这张卡片")
+                .accessibilityIdentifier("layout-locate-" + item.id)
+            Button {
+                Task { await store.keepCurrentWorkbenchLayout(answerID: answerID, itemID: item.id) }
+            } label: {
+                Label("保留当前布局", systemImage: "checkmark").frame(minHeight: 28)
+            }.buttonStyle(ReadingQuietButtonStyle())
+                .disabled(!store.canResolveWorkbenchLayout(answerID: answerID, itemID: item.id))
+                .help("确认这一项，沿用现在的卡名或位置")
+                .accessibilityIdentifier("layout-keep-" + item.id)
+        }.font(.system(size: 12, weight: .medium))
+    }
+}
+
 struct ChatMarkdownBody: View {
     @EnvironmentObject var store: AppStore
     var markdown: String
@@ -883,7 +1080,7 @@ struct ChatMarkdownBody: View {
             })
     }
     static func prepare(_ markdown: String, bookID: String, project: BookProject? = nil) -> String {
-        MarkdownReferenceLinks.render(markdown, bookID: bookID, project: project)
+        MarkdownReferenceLinks.render(markdown, bookID: bookID, project: project, compact: true)
     }
 }
 

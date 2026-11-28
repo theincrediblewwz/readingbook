@@ -367,6 +367,10 @@ private actor PreviewTransport {
         try await waitFor("eventTitleVisible", { self.hasText("王允问吕布") })
         try await waitFor("sourceActionVisible", { self.frame("回到原句") != nil })
         try await waitFor("participantsRetainDirectActions", { self.frame("参与者：吕布") != nil && self.frame("参与者：王允") != nil })
+        // Compact mode deliberately scrolls overflow. Inspect the expanded
+        // card through its visible action before requiring all detail rows
+        // to be inside the viewport at once.
+        if frame("延展时间轴") != nil { try await press("延展时间轴") }
         try await waitForSummary()
         let contentFrame = window.convertToScreen(host.convert(host.bounds, to: nil))
         try check("eventSourceActionWithinViewport", frame("回到原句").map { contentFrame.contains($0) } == true)

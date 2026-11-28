@@ -183,6 +183,8 @@ public struct ReadingContextItems: Hashable, Sendable {
 }
 
 public enum ReadingExperienceRuntime {
+    static let maximumAnchorQuoteBytes = 32_768
+
     /// Adjacent context disambiguates repeated quotations. An offset confirms a match;
     /// it never selects one of several otherwise ambiguous matches.
     public static func createAnchor(sourceHash: String, unitID: String, quote: String, prefix: String = "", suffix: String = "", in project: BookProject) throws -> SourceAnchor {
@@ -207,10 +209,7 @@ public enum ReadingExperienceRuntime {
         let range = try uniqueRange(quote: quote, prefix: prefix, suffix: suffix, text: unit.text)
         guard let stringRange = Range(range, in: unit.text) else { throw invalid("原句不是有效的 Unicode 边界。") }
         // Store canonical context so different AI request aliases/context lengths yield an identical record.
-        var canonicalPrefix = String(unit.text[..<stringRange.lowerBound].suffix(1_024))
-        var canonicalSuffix = String(unit.text[stringRange.upperBound...].prefix(1_024))
-        while canonicalPrefix.utf8.count > 1_024 { canonicalPrefix.removeFirst() }
-        while canonicalSuffix.utf8.count > 1_024 { canonicalSuffix.removeLast() }
+        let (canonicalPrefix, canonicalSuffix) = anchorContext(for: stringRange, in: unit.text)
         let canonicalRange = try uniqueRange(quote: quote, prefix: canonicalPrefix, suffix: canonicalSuffix, text: unit.text)
         guard canonicalRange == range else { throw invalid("请改用更完整的原句建立稳定锚点。") }
         let unitHash = try preparedUnitHash ?? BookImporter.sha256(Data(unit.text.utf8))
@@ -218,10 +217,49 @@ public enum ReadingExperienceRuntime {
         return SourceAnchor(id: id, sourceHash: sourceHash, unitID: unit.id, unitTextHash: unitHash, quote: quote, prefix: canonicalPrefix, suffix: canonicalSuffix, utf16Location: range.location, utf16Length: range.length)
     }
 
+    private static func anchorContext(for range: Range<String.Index>, in text: String) -> (String, String) {
+        var prefix = String(text[..<range.lowerBound].suffix(1_024))
+        var suffix = String(text[range.upperBound...].prefix(1_024))
+        while prefix.utf8.count > 1_024 { prefix.removeFirst() }
+        while suffix.utf8.count > 1_024 { suffix.removeLast() }
+        return (prefix, suffix)
+    }
+
+    public static func restoreAnchor(id: String, unitID: String, location: Int, length: Int, in project: BookProject) -> SourceAnchor? {
+        guard let unit = try? sourceUnit(unitID, in: project), location >= 0, length > 0,
+              location <= unit.text.utf16.count, length <= unit.text.utf16.count - location,
+              let range = Range(NSRange(location: location, length: length), in: unit.text) else { return nil }
+        let (prefix, suffix) = anchorContext(for: range, in: unit.text)
+        guard let anchor = try? createAnchor(sourceHash: project.sourceHash, unit: unit, quote: String(unit.text[range]),
+            prefix: prefix, suffix: suffix), anchor.id == id else { return nil }
+        return anchor
+    }
+
     public static func resolve(_ anchor: SourceAnchor, in project: BookProject) throws -> ResolvedSourceAnchor {
         guard !anchor.sourceHash.isEmpty, anchor.sourceHash == project.sourceHash else { throw invalid("锚点属于其他原文版本。") }
         let unit = try sourceUnit(anchor.unitID, in: project)
         return try resolve(anchor, unit: unit)
+    }
+
+    /// A transient preview must select the same occurrence as its saved proof.
+    static func excerptAnchor(_ quote: String, within destination: ReadingEvidenceDestination, in project: BookProject) -> SourceAnchor? {
+        let proof = destination.evidence
+        guard let local = NativeQuoteRangeMatcher.range(of: quote, in: proof.quote as NSString) else { return nil }
+        let unit: SourceUnit, original: NSRange
+        switch destination {
+        case .anchor(let anchor):
+            guard let resolved = try? resolve(anchor, in: project) else { return nil }
+            unit = resolved.unit; original = resolved.range
+        case .quotation:
+            guard let found = try? sourceUnit(proof.unitID, in: project),
+                  let exact = NativeQuoteRangeMatcher.range(of: proof.quote, in: found.text as NSString) else { return nil }
+            unit = found; original = exact
+        }
+        guard !project.sourceHash.isEmpty, NSMaxRange(local) <= original.length,
+              let range = Range(NSRange(location: original.location + local.location, length: local.length), in: unit.text),
+              unit.text[range].utf8.elementsEqual(quote.utf8) else { return nil }
+        let (prefix, suffix) = anchorContext(for: range, in: unit.text)
+        return try? createAnchor(sourceHash: project.sourceHash, unit: unit, quote: quote, prefix: prefix, suffix: suffix)
     }
 
     /// Prepared only for one immutable source unit. It shares the source hash,
@@ -586,7 +624,7 @@ public enum ReadingExperienceRuntime {
         guard matches.count == 1, let unit = matches.first else { throw invalid("锚点源单元不存在或重复，不能跨页猜测。") }; return unit
     }
     private static func checkQuote(_ quote: String, prefix: String, suffix: String) throws {
-        try nonempty(quote, maximum: 32_768)
+        try nonempty(quote, maximum: maximumAnchorQuoteBytes)
         guard prefix.utf8.count <= 1_024, suffix.utf8.count <= 1_024 else { throw invalid("锚点前后文过长。") }
     }
     private static func uniqueRange(quote: String, prefix: String, suffix: String, text: String) throws -> NSRange {
