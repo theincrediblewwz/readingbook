@@ -209,7 +209,9 @@ public struct DocumentRecord: Codable, Identifiable, Hashable, Sendable {
     public var evidence: [Evidence]
     public var createdAt: Date
     public var updatedAt: Date
-    /// Missing in older JSON is decoded as nil; Markdown bodies stay in docs/ while trashed.
+    /// A book-local entry point to a library-level Markdown body.
+    public var sharedKnowledgeID: String? = nil
+    /// Missing in older JSON is decoded as nil.
     public var trashedAt: Date? = nil
     public init(id: String = UUID().uuidString, title: String, relativePath: String = "", origin: String = "user", linkedIDs: [String] = [], evidence: [Evidence] = []) {
         self.id = id; self.title = title; self.relativePath = relativePath.isEmpty ? "docs/\(id).md" : relativePath
@@ -242,6 +244,10 @@ public struct ChatMessage: Codable, Identifiable, Sendable {
     public var conversationMode: ReadingConversationMode? = nil
     public var answerStyle: ReadingAnswerStyle? = nil
     public var readingContext: ReadingChatContext? = nil
+    public internal(set) var knowledgeEditProposal: KnowledgeChatEdit?
+    public var knowledgeChatMaterial: KnowledgeChatMaterial? = nil
+    public var knowledgeChatSourceAnchor: SourceAnchor? = nil
+    public internal(set) var knowledgeReaderOrigin: KnowledgeReaderAnswerOrigin? = nil
     public var eventNavigation: ReadingAnswerEventNavigation? = nil
     public var relationNavigation: ReadingAnswerRelationNavigation? = nil
     public var routeNavigation: ReadingAnswerRouteNavigation? = nil
@@ -258,7 +264,7 @@ public struct ChatMessage: Codable, Identifiable, Sendable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, role, content, evidence, createdAt, conversationMode, answerStyle, readingContext
-        case eventNavigation, relationNavigation, routeNavigation, pendingWorkbench, pendingWorkbenchReview, layoutContinuation
+        case knowledgeEditProposal, knowledgeChatMaterial, knowledgeChatSourceAnchor, knowledgeReaderOrigin, eventNavigation, relationNavigation, routeNavigation, pendingWorkbench, pendingWorkbenchReview, layoutContinuation
         case legacyLayoutContinuation = "pendingLayoutContinuation"
     }
     public init(id: String = UUID().uuidString, role: String, content: String, evidence: [Evidence] = []) { self.id = id; self.role = role; self.content = content; self.evidence = evidence; self.createdAt = Date() }
@@ -313,6 +319,7 @@ public struct BookProject: Codable, Identifiable, Sendable {
     public var chats: [ChatMessage] = []
     public var audit: [ToolAudit] = []
     public var aiRequestHistory: [AIRequestHistoryRecord]? = nil
+    public internal(set) var pdfQuoteReviews: [PDFQuoteReviewRecord]? = nil
     public var plugins: [PluginManifest] = []
     public var disabledPluginIDs: [String] = []
     public var appliedOperationIDs: [String] = []
@@ -363,7 +370,7 @@ public struct BookProject: Codable, Identifiable, Sendable {
     public internal(set) var publicationStamp: LibraryPublicationStamp? = nil
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, id, title, originalName, sourceHash, importedAt, units, coverage, types, entities, events, relations
-        case views, methods, plan, insights, syntheses, documents, nodes, edges, chats, audit, aiRequestHistory
+        case views, methods, plan, insights, syntheses, documents, nodes, edges, chats, audit, aiRequestHistory, pdfQuoteReviews
         case plugins, disabledPluginIDs, appliedOperationIDs, lastUnitID, bookmarks, ocrPages, paragraphReceipts
         case readingStepResults, workflowRuns, receiptBatch, smartReading, readerAnnotations, readingExperience
         case bookSchemes, mathVerifications, temporalKnowledge, graphGroups, controlledChanges, manualTrash, readingKnowledge, generatedOutline, originalBookOutline, readerCollections, coverImage, userTitle, knowledgeUserEdits

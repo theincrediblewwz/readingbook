@@ -109,7 +109,7 @@ private struct StorageSettingsPane: View {
                 }
             }
             SettingsGroupSection(title: "备份与导出") {
-                SettingsActionRow(title: "完整备份", detail: "原书、笔记、分析与回收内容一同保存。", icon: "externaldrive") {
+                SettingsActionRow(title: "完整备份", detail: "原书、笔记、分析、跨书知识库与阅读记忆一同保存。", icon: "externaldrive") {
                     Button("导出完整备份…") { store.exportLibraryBackup() }
                         .buttonStyle(SettingsActionButtonStyle(prominent: true)).disabled(store.isBusy || state.working)
                         .help("将整份书库导出为备份文件，连接设置与密钥留在本机。")

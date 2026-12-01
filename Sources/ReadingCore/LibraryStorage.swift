@@ -58,7 +58,8 @@ extension LibraryRepository {
     private static var transferFileLimit: Int64 { 512 * 1_024 * 1_024 }
     private static var transferTotalLimit: Int64 { 64 * 1_024 * 1_024 * 1_024 }
     private static var persistentRootNames: Set<String> {
-        ["books", "trash", "ConversationMemory", "Workspace", "ModelCatalog", membershipName, ".readingbook-readable.json"]
+        ["books", "trash", KnowledgeEntry.directoryName, ReadingSuggestionCache.directoryName, readerMemoryFileName,
+         "ConversationMemory", "Workspace", "ModelCatalog", membershipName, ".readingbook-readable.json"]
     }
 
     func libraryMembership() throws -> LibraryMembership {
@@ -108,7 +109,7 @@ extension LibraryRepository {
         try forgetRemovedBook(id: id)
         _ = try? refreshReadableViews(id: id)
         _ = try? refreshReadableLibraryIndex()
-        return project
+        return stampForPublication(project)
     }
 
     /// Removes only a library-list registration, never a book or a file. The UI
@@ -275,6 +276,8 @@ extension LibraryRepository {
     private func validateWholeLibrary(at root: URL) throws {
         try requireDirectory(root)
         let allowed = try persistentRoots(in: root)
+        try validateKnowledgeLibrary(at: root)
+        _ = try readReaderMemory(at: root)
         var seenBookIDs: Set<String> = []
         for namespace in ["books", "trash"] {
             guard allowed.contains(namespace) else { continue }
@@ -299,7 +302,7 @@ extension LibraryRepository {
                 else { try requireDirectory(child(child(root, "trash"), id)) }
             }
         }
-        for namespace in ["ConversationMemory", "Workspace", "ModelCatalog"] where allowed.contains(namespace) {
+        for namespace in ["ConversationMemory", "Workspace", "ModelCatalog", ReadingSuggestionCache.directoryName] where allowed.contains(namespace) {
             try requireDirectory(child(root, namespace))
         }
     }

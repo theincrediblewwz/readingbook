@@ -1,6 +1,6 @@
 import Foundation
 
-/// Disposable presentation state. Source books, Markdown and graph nodes never live here.
+/// Presentation state and unfinished input. Original books and saved documents live separately.
 public struct WorkspacePoint: Codable, Equatable, Sendable {
     public var x: Double
     public var y: Double
@@ -110,6 +110,7 @@ public struct BookWorkspaceMemory: Codable, Equatable, Sendable {
     /// Explicit per-component source choices; no text or projected facts.
     public var componentSources: [String: ReadingComponentSourceBookmark]?
     public var pendingWorkbenchReply: ReadingWorkbenchReplyCheckpoint?
+    public var questionDraft: ReadingQuestionDraftBookmark?
     /// A hidden PDF must not override the last text/OCR unit or parallel-reading position.
     public var activePDFPage: Int? { readerShowsPDF && readingSourceMode == "original" ? pdf?.page : nil }
     public init(bookID: String = "", sourceHash: String = "") { self.bookID = bookID; self.sourceHash = sourceHash }
@@ -137,6 +138,7 @@ public struct BookWorkspaceMemory: Codable, Equatable, Sendable {
             || pendingWorkbenchReply.source.bookID != bookID || pendingWorkbenchReply.source.sourceHash != sourceHash {
             value.pendingWorkbenchReply = nil
         }
+        if questionDraft?.isValid == false { value.questionDraft = nil }
         if map?.isValid == false { value.map = nil }
         if let from = timeFrom, let to = timeTo, from.isFinite, to.isFinite, from <= to, abs(from) <= 1e9, abs(to) <= 1e9 {} else { value.timeFrom = nil; value.timeTo = nil }
         if let cursor = timeCursor, !cursor.isFinite || abs(cursor) > 1e9 { value.timeCursor = nil }

@@ -13,12 +13,14 @@ public typealias ReadingDocumentLoader = @Sendable (DocumentRecord) async throws
 
 struct QuerySourceSlice: Hashable, Sendable {
     let unitID: String
-    let locator: String
+    var locator: String
     let chapter: String
     let text: String
     let textHash: String
+    var page: Int? = nil
     var sourceRange: ReadingSourceRange? = nil
     var canonicalTextHash: String? = nil
+    var pdfPageLabel: String? = nil
 }
 
 public struct ReadingQuerySnapshot: Sendable {
@@ -41,7 +43,30 @@ public struct ReadingQuerySnapshot: Sendable {
     let sources: [QuerySourceSlice]
     let documents: [DocumentRecord]
     private let sourceByID: [String: QuerySourceSlice]
+    private let readingUnitID: String?
     func sourceSlice(id: String) -> QuerySourceSlice? { sourceByID[id] }
+    var currentAuthorizedSource: QuerySourceSlice? { readingUnitID.flatMap { sourceByID[$0] } }
+
+    var openingScopeGuide: String {
+        guard let first = sources.first, let last = sources.last else { return "" }
+        let location: String
+        if sourceIsPDF, let start = first.page, let end = last.page {
+            location = start == end ? "PDF 文件第 \(start) 页" : "PDF 文件第 \(start)–\(end) 页"
+        } else {
+            let start = String(first.locator.prefix(100)), end = String(last.locator.prefix(100))
+            location = start == end ? start : start + "至" + end
+        }
+        let current = currentAuthorizedSource.map { source in
+            "本轮当前阅读位置可读取\(String(source.locator.prefix(100)))的获准部分，原文ID为\(source.unitID)。"
+        } ?? "当前阅读位置没有本轮获准的原文单元。"
+        let readByPage = sourceIsPDF
+            ? "读者点明文件页码且该页正文未附时，直接用source_read的id填文件页码数字字符串。"
+            : ""
+        return "\n可读原文首末位置为\(location)，共\(sources.count)个单元，以授权的正文片段为准。"
+            + current + readByPage
+            + "已有正文足够时直接作答。只有需要浏览索引时才用source_outline；首次省略offset或填0，续页照抄返回的nextOffset。"
+    }
+
     public func admits(_ evidence: Evidence) -> Bool {
         guard !evidence.quote.isEmpty, let source = sourceByID[evidence.unitID],
               let range = source.text.range(of: evidence.quote, options: .literal) else { return false }
@@ -201,7 +226,20 @@ public struct ReadingQuerySnapshot: Sendable {
         let fingerprint = try BookImporter.sha256(JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
         return ReadingQuerySnapshot(scope: scope, bookID: bookID, sourceHash: sourceHash,
             scopeFingerprint: fingerprint, displayTitle: displayTitle, sourceIsPDF: sourceIsPDF, authorizedNodeIDs: authorizedNodeIDs,
-            sources: sources, documents: documents, sourceByID: sourceByID)
+            sources: sources, documents: documents, sourceByID: sourceByID, readingUnitID: readingUnitID)
+    }
+
+    func includingAnswerFocusSources(from pages: [Self], labels: [String], in project: BookProject) throws -> Self {
+        var byID = sourceByID
+        for source in pages.flatMap(\.sources) { byID[source.unitID] = source }
+        let ordered = project.units.sorted { ($0.order, $0.id) < ($1.order, $1.id) }
+        let combined = ordered.compactMap { byID[$0.id] }
+        guard combined.count == byID.count else { throw ReadingError.invalid("补读出处身份重复。") }
+        let payload = ["base": scopeFingerprint, "supplements": pages.map(\.scopeFingerprint).sorted()] as [String: Any]
+        let fingerprint = try BookImporter.sha256(JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
+        return Self(scope: scope, bookID: bookID, sourceHash: sourceHash, scopeFingerprint: fingerprint,
+            displayTitle: displayTitle + " · 补读 " + labels.joined(separator: "、"), sourceIsPDF: sourceIsPDF,
+            authorizedNodeIDs: authorizedNodeIDs, sources: combined, documents: documents, sourceByID: byID, readingUnitID: readingUnitID)
     }
 
     /// Local presentation may include already saved, source-bound documents.
@@ -214,7 +252,7 @@ public struct ReadingQuerySnapshot: Sendable {
         }
         return ReadingQuerySnapshot(scope: scope, bookID: bookID, sourceHash: sourceHash,
             scopeFingerprint: scopeFingerprint, displayTitle: displayTitle, sourceIsPDF: sourceIsPDF, authorizedNodeIDs: [],
-            sources: sources, documents: visible, sourceByID: sourceByID)
+            sources: sources, documents: visible, sourceByID: sourceByID, readingUnitID: readingUnitID)
     }
 
     public static func freeze(scope: ReadingQueryScope, in project: BookProject, context suppliedContext: ReadingContext? = nil,
@@ -258,14 +296,11 @@ public struct ReadingQuerySnapshot: Sendable {
             title += " · 从开头至" + current.locator + "（含当前页）"
         case .chapter:
             guard let current else { throw ReadingError.invalid("请先打开原文，再使用当前章节范围。") }
-            let chapter: BookChapterRange
-            if let index = try BookChapterRuntime.index(in: project) {
-                let anchor = context?.selectedSourceAnchor ?? context?.selectedAnchorID.flatMap { id in project.readingExperience?.anchors.first { $0.id == id } }
-                let offset = try anchor.map { try ReadingExperienceRuntime.resolve($0, in: project).range.location }
-                chapter = try index.chapter(unitID: current.id, offsetUTF16: offset)
-            } else if let legacy = try BookChapterRuntime.legacyChapter(in: project, unitID: current.id) { chapter = legacy }
-            else { throw ReadingError.invalid("还没有可信的章节范围，请先在目录中整理章节，或选择当前页。") }
-            guard chapter.isComplete else { throw ReadingError.invalid("这一章的结尾尚未确定，请继续整理目录，或选择当前页。") }
+            let anchor = context?.selectedSourceAnchor ?? context?.selectedAnchorID.flatMap { id in project.readingExperience?.anchors.first { $0.id == id } }
+            let offset = try anchor.map { try ReadingExperienceRuntime.resolve($0, in: project).range.location }
+            guard let chapter = try BookChapterRuntime.currentChapter(in: project, unitID: current.id, offsetUTF16: offset) else {
+                throw ReadingError.invalid("还没有可信的章节范围，请先在目录中整理章节，或选择当前页。")
+            }
             let byID = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0) })
             chapterRanges = chapter.ranges
             selectedSlices = try chapter.ranges.map { range in
@@ -273,7 +308,7 @@ public struct ReadingQuerySnapshot: Sendable {
                 guard let unit = byID[range.unitID] else { throw ReadingError.invalid("章节原文位置不存在。") }
                 let text = try range.text(in: unit)
                 return QuerySourceSlice(unitID: unit.id, locator: unit.locator, chapter: chapter.title, text: text,
-                    textHash: try BookImporter.sha256(Data(text.utf8)), sourceRange: range,
+                    textHash: try BookImporter.sha256(Data(text.utf8)), page: unit.page, sourceRange: range,
                     canonicalTextHash: try BookImporter.sha256(Data(unit.text.utf8)))
             }
             title += " · " + chapter.title
@@ -287,7 +322,7 @@ public struct ReadingQuerySnapshot: Sendable {
                 guard let unit = byID[range.unitID] else { throw ReadingError.invalid("所选范围的原文不存在。") }
                 let text = try range.text(in: unit)
                 return QuerySourceSlice(unitID: unit.id, locator: unit.locator, chapter: unit.chapter, text: text,
-                    textHash: try BookImporter.sha256(Data(text.utf8)), sourceRange: range,
+                    textHash: try BookImporter.sha256(Data(text.utf8)), page: unit.page, sourceRange: range,
                     canonicalTextHash: try BookImporter.sha256(Data(unit.text.utf8)))
             }
             title += " · " + selected.title
@@ -318,11 +353,22 @@ public struct ReadingQuerySnapshot: Sendable {
         }
         let sortedLayoutIDs = layoutIDs.sorted()
         if !sortedLayoutIDs.isEmpty { title += " · 附加 \(sortedLayoutIDs.count) 个布局节点" }
-        let sources = try selectedSlices ?? units.map { unit in
+        var sources = try selectedSlices ?? units.map { unit in
             try Task.checkCancellation()
             let text = unit.text
             return QuerySourceSlice(unitID: unit.id, locator: unit.locator, chapter: unit.chapter, text: text,
-                                    textHash: try BookImporter.sha256(Data(text.utf8)))
+                                    textHash: try BookImporter.sha256(Data(text.utf8)), page: unit.page)
+        }
+        let isPDF = URL(fileURLWithPath: project.originalName).pathExtension.lowercased() == "pdf"
+        if isPDF, !sources.isEmpty {
+            var pages = PDFCitationPages(units: project.units)
+            for index in sources.indices {
+                try Task.checkCancellation()
+                guard let page = sources[index].page, page > 0 else { continue }
+                let label = pages.label(for: page)
+                sources[index].pdfPageLabel = label
+                sources[index].locator = PDFCitationPages.updating(sources[index].locator, page: page, with: label)
+            }
         }
         try Task.checkCancellation()
         guard Set(sources.map(\.unitID)).count == sources.count else { throw ReadingError.invalid("原文单元身份重复，不能建立可靠查询范围。") }
@@ -339,9 +385,9 @@ public struct ReadingQuerySnapshot: Sendable {
         let fingerprint = try BookImporter.sha256(JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
         try Task.checkCancellation()
         return ReadingQuerySnapshot(scope: scope, bookID: project.id, sourceHash: project.sourceHash,
-            scopeFingerprint: fingerprint, displayTitle: title, sourceIsPDF: URL(fileURLWithPath: project.originalName).pathExtension.lowercased() == "pdf",
+            scopeFingerprint: fingerprint, displayTitle: title, sourceIsPDF: isPDF,
             authorizedNodeIDs: sortedLayoutIDs, sources: sources, documents: documents,
-            sourceByID: Dictionary(uniqueKeysWithValues: sources.map { ($0.unitID, $0) }))
+            sourceByID: Dictionary(uniqueKeysWithValues: sources.map { ($0.unitID, $0) }), readingUnitID: current?.id)
     }
 
     private static func selectionSlices(quote: String, context: ReadingContext, project: BookProject, ordered: [SourceUnit]) throws -> [QuerySourceSlice] {
@@ -363,7 +409,7 @@ public struct ReadingQuerySnapshot: Sendable {
             try Task.checkCancellation()
             let resolved = try ReadingExperienceRuntime.resolve(anchor, in: project)
             return [QuerySourceSlice(unitID: unit.id, locator: unit.locator, chapter: unit.chapter,
-                text: anchor.quote, textHash: try BookImporter.sha256(Data(anchor.quote.utf8)),
+                text: anchor.quote, textHash: try BookImporter.sha256(Data(anchor.quote.utf8)), page: unit.page,
                 sourceRange: ReadingSourceRange(unitID: unit.id, startUTF16: resolved.range.location, endUTF16: NSMaxRange(resolved.range)),
                 canonicalTextHash: try BookImporter.sha256(Data(unit.text.utf8)))]
         }
@@ -408,7 +454,7 @@ public struct ReadingQuerySnapshot: Sendable {
                         let intersection = NSIntersectionRange(found, range)
                         if intersection.length > 0 {
                             let text = source.substring(with: intersection)
-                            slices.append(QuerySourceSlice(unitID: unit.id, locator: unit.locator, chapter: unit.chapter, text: text, textHash: try BookImporter.sha256(Data(text.utf8)),
+                            slices.append(QuerySourceSlice(unitID: unit.id, locator: unit.locator, chapter: unit.chapter, text: text, textHash: try BookImporter.sha256(Data(text.utf8)), page: unit.page,
                                 sourceRange: ReadingSourceRange(unitID: unit.id, startUTF16: intersection.location - range.location, endUTF16: NSMaxRange(intersection) - range.location),
                                 canonicalTextHash: try BookImporter.sha256(Data(unit.text.utf8))))
                             identities.append("\(unit.id):\(intersection.location - range.location):\(intersection.length)")
@@ -443,6 +489,8 @@ public struct ReadingAnswerResult: Sendable {
     public var memory: ConversationMemory?
     public var scope: ReadingQuerySnapshot
     public var diagnostics: ReadingAnswerDiagnostics
+    /// Adopt only after this answer has been saved and the reader still has this source open.
+    public internal(set) var nextKnowledgeFocus: KnowledgeReadingFocus? = nil
 }
 
 /// Shared conservative estimator: ProviderClient also budgets UTF-8 transport bytes.
@@ -492,6 +540,9 @@ enum QueryBudget {
 /// Read-only session. Source/document capability lists are frozen before the model runs.
 /// Neither a tool argument nor a historical message can widen them or advance coverage.
 struct ReadingQuerySession {
+    var knowledgeChatMaterial: KnowledgeChatMaterial?
+    var knowledgeEditSuggestion: KnowledgeChatEdit?
+    var readerMemory: ReaderMemoryDelivery?
     let snapshot: ReadingQuerySnapshot
     let history: [ChatMessage]
     let loader: ReadingDocumentLoader?
@@ -535,6 +586,7 @@ struct ReadingQuerySession {
     }
     var readableDocumentIDs: Set<String> { Set(readableDocuments.map(\.id)) }
     var sourceExcerpts: [(String, String)] = []
+    var completeSourcesOnWire = Set<String>()
     var requestedNewReading = false
     var workbenchDateExcerpts: [Evidence] = []
     var checksContextualQuotations = false
@@ -554,15 +606,19 @@ struct ReadingQuerySession {
     var eventCloseout: ReadingEventCloseout?
     var presentedEventSourceIDs = Set<String>()
     var toolCalls = 0
+    private(set) var readerMemoryToolCalls = 0
     var hasOnlyPreloadedSources: Bool {
         sourceWasPreloaded && !modelRequestedSource && !sourceExcerpts.isEmpty && documentExcerpts.isEmpty && conversationExcerpts.isEmpty
+    }
+    mutating func markToolSourceReference(_ id: String) {
+        modelRequestedSource = true
+        toolReferencedSourceIDs.insert(id)
     }
     mutating func recordSourceExcerpt(_ id: String, text: String) {
         guard !text.isEmpty else { return }
         // Citation obligations reflect an actual read, even when the bytes
         // were already supplied. Cache de-duplication is a separate concern.
-        modelRequestedSource = true
-        toolReferencedSourceIDs.insert(id)
+        markToolSourceReference(id)
         guard !sourceExcerpts.contains(where: { $0.0 == id && SourceTextLiteral.contains(text, in: $0.1) }) else { return }
         // Short and long excerpts of the same passage can arrive in either
         // order. Keep the superset so its line wraps resolve as one occurrence.
@@ -787,25 +843,7 @@ struct ReadingQuerySession {
         // The entire authorized collection must fit. A short work is sent
         // together or remains available through the ordinary source tools.
         if snapshot.scope == .range || (preloadWholeScope && snapshot.scope == .book) {
-            guard maximumBytes >= 512 else { return nil }
-            let sourceOrders = Dictionary((project?.units ?? []).map { ($0.id, $0.order) }, uniquingKeysWith: { first, _ in first })
-            var rows: [[String: Any]] = [], bytes = try json(["actualReadFragments": [], "hostToolReceipts": []]).utf8.count
-            for source in snapshot.sources {
-                try Task.checkCancellation()
-                guard source.text.utf8.count <= maximumBytes - bytes else { return nil }
-                var row: [String: Any] = ["kind": "unit", "id": source.unitID, "hash": source.textHash, "locator": source.locator,
-                    "text": source.text, "fragmentTruncated": false, "citation": "[unit:\(source.unitID)]"]
-                if let order = sourceOrders[source.unitID] { row["order"] = order }
-                if source.text.count <= 32_768 { row["sourceRef"] = try sourceReferenceID(unitID: source.unitID, text: source.text) }
-                let added = try json(row).utf8.count + (rows.isEmpty ? 0 : 1)
-                guard added <= maximumBytes - bytes else { return nil }
-                bytes += added; rows.append(row)
-            }
-            let full = try json(["actualReadFragments": rows, "hostToolReceipts": []])
-            guard full.utf8.count <= maximumBytes else { return nil }
-            sourceExcerpts = snapshot.sources.map { ($0.unitID, $0.text) }; sourceWasPreloaded = !sourceExcerpts.isEmpty
-            try registerInitialSourceReferences()
-            return full
+            return try initialWholeSources(snapshot.sources, maximumBytes: maximumBytes, requiresAll: true)
         }
         guard snapshot.scope == .page || snapshot.scope == .selection, maximumBytes >= 512 else { return nil }
         var candidate = self
@@ -830,6 +868,81 @@ struct ReadingQuerySession {
             }
         }
         return supplied
+    }
+
+    private mutating func initialWholeSources(_ sources: [QuerySourceSlice], maximumBytes: Int, requiresAll: Bool) throws -> String? {
+        guard maximumBytes >= 512 else { return nil }
+        let sourceOrders = Dictionary((project?.units ?? []).map { ($0.id, $0.order) }, uniquingKeysWith: { first, _ in first })
+        var rows: [[String: Any]] = [], included: [(String, String)] = []
+        var bytes = try json(["actualReadFragments": [], "hostToolReceipts": []]).utf8.count
+        for source in sources {
+            try Task.checkCancellation()
+            if source.text.utf8.count > maximumBytes - bytes {
+                if requiresAll { return nil }
+                continue
+            }
+            var row: [String: Any] = ["kind": "unit", "id": source.unitID, "hash": source.textHash, "locator": source.locator,
+                "text": source.text, "fragmentTruncated": false, "citation": "[unit:\(source.unitID)]"]
+            if let order = sourceOrders[source.unitID] { row["order"] = order }
+            if source.text.count <= 32_768 { row["sourceRef"] = try sourceReferenceID(unitID: source.unitID, text: source.text) }
+            let added = try json(row).utf8.count + (rows.isEmpty ? 0 : 1)
+            if added > maximumBytes - bytes {
+                if requiresAll { return nil }
+                continue
+            }
+            bytes += added; rows.append(row); included.append((source.unitID, source.text))
+        }
+        guard !rows.isEmpty || requiresAll else { return nil }
+        let packet = try json(["actualReadFragments": rows, "hostToolReceipts": []])
+        guard packet.utf8.count <= maximumBytes else { return nil }
+        sourceExcerpts = included; sourceWasPreloaded = !included.isEmpty
+        try registerInitialSourceReferences()
+        return packet
+    }
+
+    mutating func initialCurrentSource(maximumBytes: Int) throws -> String? {
+        guard let source = snapshot.currentAuthorizedSource, !source.text.isEmpty else { return nil }
+        return try initialWholeSources([source], maximumBytes: min(6_144, maximumBytes), requiresAll: true)
+    }
+
+    mutating func initialAnswerFocusSources(_ ids: [String], maximumBytes: Int) throws -> String? {
+        let sources = ids.compactMap { snapshot.sourceSlice(id: $0) }
+        guard !sources.isEmpty else { return nil }
+        return try initialWholeSources(sources, maximumBytes: min(8_192, maximumBytes), requiresAll: false)
+    }
+
+    /// Reopen only the latest compatible answer's cited units in the new frozen
+    /// scope. The prior answer is a choice of where to start, not source text.
+    mutating func initialFollowUpSources(maximumBytes: Int) throws -> (packet: String, locations: String)? {
+        guard [.book, .readSoFar, .chapter, .range].contains(snapshot.scope),
+              let previous = history.last(where: { $0.role == "assistant" }),
+              let priorScope = previous.readingContext, priorScope.sourceHash == snapshot.sourceHash else { return nil }
+        let priorUnits = Set(priorScope.unitIDs)
+        var seen = Set<String>(), cited: [QuerySourceSlice] = []
+        for evidence in previous.evidence.prefix(24) where priorUnits.contains(evidence.unitID) && snapshot.admits(evidence) {
+            guard seen.insert(evidence.unitID).inserted, let source = snapshot.sourceSlice(id: evidence.unitID) else { continue }
+            cited.append(source)
+            if cited.count == 2 { break }
+        }
+        guard !cited.isEmpty,
+              let packet = try initialWholeSources(cited, maximumBytes: min(8_192, maximumBytes), requiresAll: false) else { return nil }
+        let provided = Set(sourceExcerpts.map(\.0))
+        let neighbors = snapshot.sources.enumerated().flatMap { index, source -> [QuerySourceSlice] in
+            guard provided.contains(source.unitID) else { return [] }
+            return [index - 1, index + 1].compactMap { adjacent in
+                guard snapshot.sources.indices.contains(adjacent) else { return nil }
+                let neighbor = snapshot.sources[adjacent]
+                guard !provided.contains(neighbor.unitID), !neighbor.text.isEmpty else { return nil }
+                if let page = source.page, let neighborPage = neighbor.page,
+                   (page < 1 || neighborPage < 1 || abs(page - neighborPage) != 1) { return nil }
+                return neighbor
+            }
+        }
+        var locations = Set<String>()
+        let rows = neighbors.filter { locations.insert($0.unitID).inserted }.prefix(4).map {
+            "\(String($0.locator.prefix(100))) [unit:\($0.unitID)]"
+        }
+        return (packet, rows.joined(separator: "、"))
     }
 
     /// Repack only genuinely supplied text for a standalone final request.
@@ -923,17 +1036,20 @@ struct ReadingQuerySession {
                 "parameters": ["type": "object", "additionalProperties": false, "properties": fields, "required": required]]]
         }
         let paging: [String: Any] = ["offset": offset, "limit": ["type": "integer", "minimum": 1, "maximum": 20]]
+        var outlinePaging = paging
+        outlinePaging["offset"] = ["type": "integer", "minimum": 0, "description": "索引从0开始。首次省略或填0，后续复制上一页返回的nextOffset。此处不填页码或limit。"]
         var search = paging; search["keywords"] = ["type": "array", "items": string, "minItems": 1, "maxItems": 8]
         search["mode"] = ["type": "string", "enum": ["any", "all"]]
         var documentSearch = search; documentSearch["scanOffset"] = offset
         let reading: [String: Any] = ["id": string, "offset": offset, "length": ["type": "integer", "minimum": 1, "maximum": 12000], "expectedHash": string]
         var sourceReading = reading
+        sourceReading["id"] = ["type": "string", "maxLength": 400, "description": "优先复制原文标记[unit:ID]里的完整ID。PDF 页码指文件内页序，仅在本范围唯一对应一个原文单元时可用。"]
         sourceReading["ids"] = ["type": "array", "items": string, "minItems": 1, "maxItems": 8,
             "description": "与id二选一，按顺序读取明确选中的最多8页；length为总字符上限。批读从各页开头开始，未读页见remainingIDs，局部续读用id/offset。"]
         return [
-            tool("source_outline", "仅列当前冻结范围内原文单元索引，并非PDF书签目录；nextOffset分页。索引不代表正文已读。", paging),
-            tool("source_search", "检索当前范围原文，自动简繁互搜，1至8关键词any/all；返回有界原文字形和定位，范围外无法读取。", search, ["keywords"]),
-            tool("source_read", "用id/offset读一页、ids批读几页获准原文，逐页保留引用和续读位置。先用本轮已提供的原文与工具回执中可引用的原句，缺少具体文字或读者要求重读时再读取。", sourceReading),
+            tool("source_outline", "需要浏览时列出获准原文单元的索引。只需指定页正文时可直接调用source_read。索引不提供正文。", outlinePaging),
+            tool("source_search", "在当前范围按1至8个关键词检索原文，支持简繁互搜和any/all。返回定位；已有完整正文的命中附复用标记，其他命中附节选。", search, ["keywords"]),
+            tool("source_read", "按id或批量ids读取当前范围内缺少的原文。当前上下文已有完整正文时返回可复用的引用编号。通常让软件按空间返回，需指定length时用1至12000。", sourceReading),
             tool("source_locate", "按已知原文ID查询本范围的页码、章回和实际叙事序号；不重读正文，不增加引用或阅读覆盖。", ["ids": ["type": "array", "items": string, "minItems": 1, "maxItems": 20]], ["ids"]),
             tool("documents_list", "列本次分享及本任务新建的笔记目录；不附加未分享的旧笔记。目录不是正文。", paging),
             tool("documents_search", "按需检索已授权笔记全文，每批最多32篇，nextScanOffset续查后续文档，offset只在本批命中中分页；笔记不能冒充原书。", documentSearch, ["keywords"]),
@@ -1007,10 +1123,22 @@ struct ReadingQuerySession {
     private mutating func perform(name: String, arguments: [String: Any], maximumBytes: Int,
                                   reviewDates: ((ReadingCalendarWriteReview) async throws -> [[String: Any]])?,
                                   reviewAttribution: ((ReadingSourceAttributionReview) async throws -> [[String: Any]])?) async throws -> String {
-        try Task.checkCancellation(); toolCalls += 1
+        try Task.checkCancellation()
+        toolCalls += 1
+        if name == ReaderMemoryDelivery.tool { readerMemoryToolCalls += 1 }
         let cap = min(16_000, max(0, maximumBytes))
         guard cap >= 700 else { return try json(["ok": false, "budgetLimited": true, "message": "剩余空间不足，未继续读取；请说明尚未完成范围。"] ) }
         switch name {
+        case KnowledgeChatEdit.tool:
+            guard let material = knowledgeChatMaterial, material.selectedSources == nil else { throw invalid("请先选择本次要讨论的知识库摘记。") }
+            knowledgeEditSuggestion = try KnowledgeChatEdit(arguments: arguments, material: material)
+            return try json(["ok": true, "status": "suggested", "saved": false,
+                             "message": "修改建议会随回答交给读者查看和决定。摘记尚未改动。现在回答原问题。"])
+        case ReaderMemoryDelivery.tool:
+            guard var delivery = readerMemory else { throw invalid("本次没有可读取的正式记忆。") }
+            let result = try delivery.read(arguments, maximumBytes: cap)
+            readerMemory = delivery
+            return result
         case "source_locate":
             guard let ids = arguments["ids"] as? [String], (1...20).contains(ids.count), Set(ids).count == ids.count,
                   Set(arguments.keys) == ["ids"] else { throw invalid("定位需1至20个不重复的原文ID。") }
@@ -1038,10 +1166,24 @@ struct ReadingQuerySession {
             return try page(readableDocuments.map { ["id": $0.id, "title": $0.title, "origin": $0.origin] as [String: Any] }, arguments, cap)
         case "source_read":
             if arguments["ids"] != nil { return try readSourceBatch(arguments, maximumBytes: cap) }
-            let id = try identifier(arguments)
-            guard let source = snapshot.sourceSlice(id: id) else { throw invalid("原文ID不在本次冻结范围内。") }
+            let requestedID = try identifier(arguments)
+            let source = try sourceReadTarget(requestedID)
+            let id = source.unitID
             try checkHash(arguments, actual: source.textHash)
-            let slice = try readSlice(source.text, arguments, cap, metadata: ["ok": true, "id": id, "citation": "[unit:\(id)]", "locator": source.locator, "hash": source.textHash, "scope": snapshot.scope.rawValue])
+            let length = try sourceReadLength(arguments, fallback: 3000)
+            let offset = try number(arguments, "offset", fallback: 0, maximum: source.text.count)
+            var metadata: [String: Any] = ["ok": true, "id": id, "citation": "[unit:\(id)]", "locator": source.locator, "hash": source.textHash, "scope": snapshot.scope.rawValue]
+            if requestedID != id { metadata["resolvedFrom"] = requestedID }
+            if length.limited { metadata["appliedLength"] = length.value }
+            if completeSourcesOnWire.contains(id) {
+                let reused = try json(metadata.merging(["bodyProvided": false, "reusedIDs": [id], "message": sourceReuseMessage([id])]) { _, value in value })
+                guard reused.utf8.count <= cap else {
+                    return try json(["ok": true, "bodyProvided": false, "message": "所请求的完整正文已在当前上下文，请直接复用原文。"])
+                }
+                markToolSourceReference(id)
+                return reused
+            }
+            let slice = try readSlice(source.text, ["offset": offset, "length": length.value], cap, metadata: metadata)
             recordSourceExcerpt(id, text: slice.text)
             return slice.result
         case "document_read":
@@ -1091,6 +1233,7 @@ struct ReadingQuerySession {
         let limit = try number(arguments, "limit", fallback: 8, maximum: 20)
         guard limit > 0 else { throw invalid("limit须为1至20。") }
         let all = arguments["mode"] as? String == "all"
+        let sources = name == "source_search"
         let conversation = name == "conversation_search"
         let knownEmpty = conversation && (all
             ? terms.contains(where: absentConversationTerms.contains)
@@ -1098,24 +1241,27 @@ struct ReadingQuerySession {
         var hits: [[String: Any]] = [], total = 0, failures = 0, scanned = 0
         var nextScan: Int?, scanStart = 0
         var matcher = try LibraryTextSearch.Matcher(queries: terms)
-        func match(_ text: String) throws -> (Int, String)? {
+        func add(_ id: String, _ text: String, _ metadata: @autoclosure () throws -> [String: Any]) throws {
             let matches = try matcher.ranges(in: text)
             guard !matches.isEmpty, !all || matches.count == terms.count,
-                  let first = matches.min(by: { $0.lowerBound < $1.lowerBound }) else { return nil }
-            let start = text.index(first.lowerBound, offsetBy: -70, limitedBy: text.startIndex) ?? text.startIndex
-            let end = text.index(start, offsetBy: 320, limitedBy: text.endIndex) ?? text.endIndex
-            return (text.distance(from: text.startIndex, to: start), String(text[start..<end]))
-        }
-        func add(_ id: String, _ text: String, _ metadata: @autoclosure () throws -> [String: Any]) throws {
-            guard let (start, snippet) = try match(text) else { return }
+                  let first = matches.min(by: { $0.lowerBound < $1.lowerBound }) else { return }
             defer { total += 1 }
             guard total >= offset, hits.count < limit else { return }
             // Hash full chat messages only when this page actually returns
             // their snippet. Nonmatches and skipped pages grant no evidence.
-            var value = try metadata(); value["id"] = id; value["offset"] = start; value["snippet"] = snippet
+            let start = text.index(first.lowerBound, offsetBy: -70, limitedBy: text.startIndex) ?? text.startIndex
+            var value = try metadata()
+            value["id"] = id
+            value["offset"] = text.distance(from: text.startIndex, to: start)
+            if sources, completeSourcesOnWire.contains(id) {
+                value["bodyAlreadyProvided"] = true
+            } else {
+                let end = text.index(start, offsetBy: 320, limitedBy: text.endIndex) ?? text.endIndex
+                value["snippet"] = String(text[start..<end])
+            }
             hits.append(value)
         }
-        if name == "source_search" {
+        if sources {
             for source in snapshot.sources { try Task.checkCancellation(); try add(source.unitID, source.text, ["locator": source.locator, "hash": source.textHash]) }
         } else if name == "documents_search" {
             scanStart = try number(arguments, "scanOffset", fallback: 0, maximum: readableDocuments.count)
@@ -1138,17 +1284,31 @@ struct ReadingQuerySession {
             if try json(["hits": hits]).utf8.count <= cap - 450 { break }
             hits.removeLast()
         }
-        for hit in hits { if let id = hit["id"] as? String, let text = hit["snippet"] as? String {
-            if name == "source_search" { recordSourceExcerpt(id, text: text) }
+        for hit in hits {
+            guard let id = hit["id"] as? String else { continue }
+            if sources, hit["bodyAlreadyProvided"] as? Bool == true { markToolSourceReference(id) }
+            guard let text = hit["snippet"] as? String else { continue }
+            if sources { recordSourceExcerpt(id, text: text) }
             else if name == "documents_search" { documentExcerpts.append((id, text)) }
             else { conversationExcerpts.append((id, text)) }
-        } }
+        }
         let next: Any = !hits.isEmpty && offset + hits.count < total ? offset + hits.count : NSNull()
         var result: [String: Any] = ["ok": true, "hits": hits, "totalMatches": total, "nextOffset": next, "unreadableDocuments": failures,
             "scannedDocuments": scanned, "scanOffset": scanStart, "nextScanOffset": nextScan as Any? ?? NSNull(),
             "complete": failures == 0 && nextScan == nil && scanStart == 0, "budgetLimited": hits.isEmpty && offset < total,
             "note": "仅当前范围/当前扫描批次的命中片段，不代表全文已读；后续笔记按nextScanOffset继续检索，不增加覆盖。无法返回完整条目时不提供重复游标。"]
-        if conversation, total == 0 {
+        if sources {
+            let provided = completeSourcesOnWire.count
+            result["sourceUnitsAlreadyProvided"] = provided
+            result["scopeSourceUnits"] = snapshot.sources.count
+            if provided > 0, provided == snapshot.sources.count {
+                result["note"] = total == 0
+                    ? "已检索本次授权范围内的全部原文，这组词无命中。同一范围的完整正文已在当前上下文，可按原意判断。仅在问题需要另一项字词核对时再检索。"
+                    : "已检索本次授权范围内的全部原文。正文已在当前上下文，按命中的原文ID直接引用。"
+            } else {
+                result["note"] = "在本次授权范围内匹配词组。标记 bodyAlreadyProvided 的命中可用已有正文；其余仅显示命中节选，需要上下文才读取对应原文。"
+            }
+        } else if conversation, total == 0 {
             result["note"] = "已核对当前会话全部\(history.count)条可检索问答，此次词组无命中。工具表单、操作回执和已保存事件请查看相应资料。只有需要其他原问答时才换词。"
             if knownEmpty { result["reusedEmptySearch"] = true }
         }

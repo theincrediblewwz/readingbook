@@ -46,7 +46,7 @@ import ReadingCore
             try Task.checkCancellation()
             guard self.owner == owner, loadRun == load, store.sourceFileURL == url else { return }
             let worker = Task.detached(priority: .userInitiated) {
-                let original = current.originalBookOutline?.entries ?? []
+                let original = current.originalBookOutline?.effectiveEntries ?? []
                 let preparation = original.isEmpty ? try BookOutlineRuntime.prepare(in: current) : nil
                 return (original, preparation)
             }

@@ -24,6 +24,7 @@ struct AIRequestHistoryView: View {
     @State private var showingArchive = false
     @State private var focusedReview: ReviewFocus?
     @State private var returnToRequestID: UUID?
+    @State private var missingMemoryOrigin: UUID?
 
     private var currentRequests: [AIProgressPresentationState.Request] {
         state.value.bookID == store.bookID && state.value.libraryRoot == store.libraryRootURL ? state.value.requests : []
@@ -169,6 +170,7 @@ struct AIRequestHistoryView: View {
         }
         if !request.calendarReviewItems.isEmpty { calendarReviews(request.calendarReviewItems, destination: .current(request.id)) }
         if !request.reusedDates.isEmpty { reusedDates(request.reusedDates) }
+        if let memory = request.readerMemory { readerMemoryDetails(memory) }
         AITraceDisclosure(title: "发送给 AI", subtitle: request.trace.map { "\($0.messages.count) 条文字" } ?? "未保留文字") {
             if let trace = request.trace {
                 ForEach(trace.messages) { message in
@@ -240,6 +242,61 @@ struct AIRequestHistoryView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func readerMemoryDetails(_ receipt: ReaderMemoryRequestReceipt) -> some View {
+        let supplied = receipt.items.count { $0.exposure != .listed }
+        let scope = receipt.scene.map { "全局与" + $0 } ?? "仅全局"
+        let subtitle = switch receipt.availability {
+        case .available: "\(scope) · 正文 \(supplied) 条"
+        case .disabled: "这次已关闭"
+        case .unavailable: "读取失败"
+        }
+        return AITraceDisclosure(title: "本次阅读记忆", subtitle: subtitle) {
+            if receipt.availability == .unavailable { notice("无法加载正式记忆。这次发送了原问题。") }
+            if receipt.availability == .available, receipt.items.isEmpty { notice("本次请求没有提供正式记忆。") }
+            ForEach(receipt.conflictDecisions ?? []) { decision in
+                VStack(alignment: .leading, spacing: 3) {
+                    notice(decision.global + " / " + decision.scene + " · "
+                        + (decision.choice == .pending ? "待选择，本次暂缓" : "本组" + decision.choice.title))
+                    if let detail = decision.blockedPreferenceSummary {
+                        notice(detail)
+                    } else if let id = decision.selectedEntryID, let name = decision.selectedName {
+                        let exposure = switch receipt.items.first(where: { $0.id == id })?.exposure {
+                        case .included: "正文已发"
+                        case .retrieved: "正文已按需取用"
+                        case .listed: "本次只列出名称"
+                        case nil: "本次未发"
+                        }
+                        notice("「\(name)」\(exposure)。")
+                    }
+                }.accessibilityIdentifier("ai-reader-memory-conflict-" + decision.id)
+            }
+            if let omitted = receipt.omittedConflictDecisions, omitted > 0 { notice("另有 \(omitted) 组选择未保留在这条请求记录里。") }
+            ForEach(receipt.items) { item in
+                let exposure = switch item.exposure {
+                case .included: "常态加入"
+                case .retrieved: "按需取用"
+                case .listed: "仅列出名称"
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.name).font(.system(size: 13, weight: .medium))
+                    Text(exposure + " · " + (item.scene ?? "全局")).font(.caption).foregroundStyle(.secondary)
+                    Button {
+                        Task {
+                            if await store.openReaderMemoryOrigin(bookID: item.bookID, messageID: item.messageID) { close() }
+                            else { missingMemoryOrigin = item.id }
+                        }
+                    } label: {
+                        Label(item.bookTitle, systemImage: "text.bubble").font(.caption).foregroundStyle(Palette.accent)
+                    }.buttonStyle(ReadingQuietButtonStyle()).help("查看这条记忆的原对话")
+                        .accessibilityLabel("查看「\(item.name)」的原对话，\(item.bookTitle)")
+                        .accessibilityIdentifier("ai-reader-memory-origin-" + item.id.uuidString)
+                    if missingMemoryOrigin == item.id { notice("原对话暂时不可用。") }
+                }.padding(.vertical, 3)
+            }
+            if receipt.omittedForBudget > 0 { notice("还有 \(receipt.omittedForBudget) 条受本次上下文额度限制。") }
         }
     }
 
@@ -340,6 +397,7 @@ struct AIRequestHistoryView: View {
         if let report = request.taskTiming { AITaskTimingView(report: report) }
         if let items = request.calendarReviewItems, !items.isEmpty { calendarReviews(items, destination: .archived(request.id)) }
         if let dates = request.reusedDates, !dates.isEmpty { reusedDates(dates) }
+        if let memory = request.readerMemory { readerMemoryDetails(memory) }
         ForEach((store.book?.audit ?? []).filter { $0.requestID == request.id }) { audit in
             Text(AIProgressPresentationState.toolTitle(audit.name)).font(.system(size: 13, weight: .medium))
             ForEach(audit.resultDetails ?? [], id: \.self) { Text($0).font(.system(size: 13)).foregroundStyle(.secondary) }

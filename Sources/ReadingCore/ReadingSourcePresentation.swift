@@ -1,6 +1,52 @@
 import Foundation
 
+struct ReadingSourceDelivery {
+    private struct Message: Hashable {
+        let role: String
+        let content: String
+    }
+    private var deliveries: [Message: Set<String>] = [:]
+
+    static func completeIDs(in packet: String, snapshot: ReadingQuerySnapshot) throws -> Set<String> {
+        guard let root = try JSONSerialization.jsonObject(with: Data(packet.utf8)) as? [String: Any] else { return [] }
+        let preloaded = root["actualReadFragments"] as? [[String: Any]]
+        let rows = preloaded ?? (root["ok"] as? Bool == true ? root["items"] as? [[String: Any]] ?? [root] : [])
+        return Set(rows.compactMap { row -> String? in
+            if preloaded != nil {
+                guard row["kind"] as? String == "unit", row["fragmentTruncated"] as? Bool == false else { return nil }
+            } else {
+                guard row["ok"] as? Bool == true, row["offset"] as? Int == 0, row["nextOffset"] is NSNull else { return nil }
+            }
+            guard let id = row["id"] as? String, let source = snapshot.sourceSlice(id: id),
+                  let text = row["text"] as? String, !text.isEmpty, source.text.utf8.elementsEqual(text.utf8) else { return nil }
+            return id
+        })
+    }
+
+    mutating func record(_ ids: Set<String>, role: String, content: String) {
+        if !ids.isEmpty { deliveries[Message(role: role, content: content)] = ids }
+    }
+
+    func visible(in messages: [[String: Any]]) -> Set<String> {
+        guard !deliveries.isEmpty else { return [] }
+        var ids = Set<String>()
+        for row in messages {
+            guard let role = row["role"] as? String, role == "user" || role == "tool", let content = row["content"] as? String,
+                  let delivered = deliveries[Message(role: role, content: content)] else { continue }
+            ids.formUnion(delivered)
+        }
+        return ids
+    }
+}
+
 extension ReadingQuerySession {
+    private var currentBookSourceLine: String? {
+        guard knowledgeChatMaterial != nil else { return nil }
+        guard let project, project.id == snapshot.bookID, project.sourceHash == snapshot.sourceHash else { return "原文来源：当前书（书名未提供）" }
+        let title = project.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return title.isEmpty ? "原文来源：当前书（书名未提供）" : "原文来源：当前书《" + String(title.prefix(240)) + "》"
+    }
+
     /// Present one successful on-demand read as book text, while retaining the
     /// canonical JSON result for host validation and diagnostics. References
     /// bind only the exact returned fragment, never an unread full page.
@@ -27,6 +73,9 @@ extension ReadingQuerySession {
             if let remaining = batch["remainingIDs"] as? [String], !remaining.isEmpty {
                 sections.append("尚未读取的单元：" + remaining.joined(separator: "、") + "（可用source_read的ids继续）。")
             }
+            if let reused = batch["reusedIDs"] as? [String], !reused.isEmpty {
+                sections.append(sourceReuseMessage(reused))
+            }
             var text = sections.joined(separator: "\n\n")
             let displayed = rows.compactMap { row -> Evidence? in
                 guard row["offset"] as? Int == 0, row["nextOffset"] as? Int == nil,
@@ -38,6 +87,7 @@ extension ReadingQuerySession {
             }
             guard text.utf8.count <= payload.utf8.count else { throw invalid("批读正文排版超过已核对预算，未发送正文。") }
             sourceReferences = staged.sourceReferences
+            if showsNeighbors, let line = currentBookSourceLine { return line + "\n" + text }
             return text
         }
         guard let value = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
@@ -54,22 +104,24 @@ extension ReadingQuerySession {
                sourceReferences[id] == nil || sourceReferences[id] == evidence { sourceReferences[id] = evidence }
         }
         let next = value["nextOffset"] as? Int
-        let row: [String: Any] = ["kind": "unit", "id": id, "text": text,
+        var row: [String: Any] = ["kind": "unit", "id": id, "text": text,
             "fragmentTruncated": offset != 0 || next != nil, "sourceRef": reference]
-        var result = try modelSourceText(json(["actualReadFragments": [row]]))
+        if let locator = value["locator"] as? String { row["locator"] = locator }
+        var result = try modelSourceText(json(["actualReadFragments": [row]]), namesCurrentBook: false)
         if let next { result += "\n\n后续起点：\(next)（source_read 的 offset）。" }
         if showsNeighbors, offset == 0, next == nil,
            let note = continuityNotice(for: [evidence], includingRecent: true, maximumBytes: payload.utf8.count - result.utf8.count) {
             result += note
         }
         guard result.utf8.count <= payload.utf8.count else { throw invalid("按需原文排版超过已核对预算，未发送正文。") }
+        if showsNeighbors, let line = currentBookSourceLine { return line + "\n" + result }
         return result
     }
 
     /// The host keeps its canonical evidence envelope for clipping, version
     /// checks and budgets. The model reads the original text with real line
     /// breaks, rather than another JSON string inside its message content.
-    func modelSourceText(_ payload: String) throws -> String {
+    func modelSourceText(_ payload: String, namesCurrentBook: Bool = true) throws -> String {
         guard let value = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
               let rows = value["actualReadFragments"] as? [[String: Any]] else {
             throw invalid("阅读资料的内部封装不完整，未发送正文。")
@@ -113,6 +165,8 @@ extension ReadingQuerySession {
             .sorted { (($0.1["order"] as? Int) ?? Int.max, $0.0) < (($1.1["order"] as? Int) ?? Int.max, $1.0) }
         let fullIndices = Set(full.map { $0.0 })
         let ordered = full.map { $0.1 } + rows.enumerated().filter { !fullIndices.contains($0.offset) }.map(\.element)
+        let sourceLine = namesCurrentBook ? currentBookSourceLine : nil
+        var originBytes = 0
         for row in ordered {
             guard let kind = row["kind"] as? String, ["unit", "doc", "message"].contains(kind),
                   let id = row["id"] as? String, !id.contains("\n"), !id.contains("\r"),
@@ -122,7 +176,12 @@ extension ReadingQuerySession {
             let label = kind == "unit" ? "原文" : kind == "doc" ? "已分享笔记" : "旧问答"
             let complete = !partial && (kind != "unit" || fullOriginal(row) != nil)
             let status = text.isEmpty && kind == "unit" ? "所在单元无提取文字" : complete ? "本范围完整" : "节选"
-            var heading = "【\(label) [\(kind):\(id)]｜\(status)】"
+            let page = kind == "unit" ? snapshot.sourceSlice(id: id)?.pdfPageLabel.map { "｜" + $0 } ?? "" : ""
+            var heading = "【\(label) [\(kind):\(id)]\(page)｜\(status)】"
+            if kind == "unit", originBytes == 0, let sourceLine {
+                heading += "\n" + sourceLine
+                originBytes = 1 + sourceLine.utf8.count
+            }
             if kind == "doc", let title = row["title"] as? String {
                 heading += "\n" + String(title.prefix(200)).components(separatedBy: .newlines).joined(separator: " ")
             }
@@ -138,10 +197,13 @@ extension ReadingQuerySession {
             sections.append(heading + "\n" + text)
         }
         var text = sections.joined(separator: "\n\n")
-        if let note = continuityNotice(for: full.map { $0.2 }, includingRecent: false, maximumBytes: payload.utf8.count - text.utf8.count) {
+        // The host title is message metadata, outside the validated evidence envelope.
+        // The enclosing request budget measures the complete string including the title.
+        let displayBudget = payload.utf8.count + originBytes
+        if let note = continuityNotice(for: full.map { $0.2 }, includingRecent: false, maximumBytes: displayBudget - text.utf8.count) {
             text += note
         }
-        guard text.utf8.count <= payload.utf8.count else { throw invalid("阅读资料排版超过已核对预算，未发送正文。") }
+        guard text.utf8.count <= displayBudget else { throw invalid("阅读资料排版超过已核对预算，未发送正文。") }
         return text
     }
 

@@ -100,6 +100,87 @@ public actor AIReader {
             history: history, model: settings.model, suppliedIDs: Set(batch.rows.compactMap { $0["id"] as? String }))
     }
 
+    public func answerKnowledgeFollowUp(_ followUp: KnowledgeFollowUp, settings: ProviderSettings,
+                                        apiKey: String) async throws -> KnowledgeFollowUpAnswer {
+        try beginOperation(settings: settings)
+        defer { operationActive = false }
+        var messages = try followUp.messages()
+        var used = 0
+        for attempt in 0..<2 {
+            let result = try await AITaskRequestPurpose.$current.withValue(attempt == 0 ? .primary : .correction) {
+                try await request(messages: messages, tools: [], settings: settings, apiKey: apiKey,
+                                  remainingTokens: operationTokenLimit - used)
+            }
+            try Task.checkCancellation()
+            try ReadingTokenBudget.charge(result.tokenCost, to: &used, limit: operationTokenLimit)
+            guard result.finishReason == "stop", result.message.role == "assistant", result.message.tool_calls?.isEmpty != false,
+                  result.message.refusal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false else {
+                throw ReadingError.invalid("对照回答没有完整返回。")
+            }
+            let canCorrect = attempt == 0 && requestCount < settings.maxRequestsPerRun && used < operationTokenLimit
+            guard let content = result.message.content, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                guard canCorrect else { throw ReadingError.invalid("模型没有返回回答正文，可以再试一次。") }
+                messages.append(["role": "user", "content": "上次响应没有回答正文。请沿用上面的问题和选段，在正文中直接提交完整 JSON。"])
+                continue
+            }
+            do { return try followUp.answer(content) }
+            catch {
+                guard canCorrect else {
+                    throw ReadingError.invalid("对照回答的格式仍不完整，可以再试一次。")
+                }
+                messages.append(["role": "assistant", "content": String(content.prefix(18_000))])
+                messages.append(["role": "user", "content": error.localizedDescription + "\n保留已经写对的解读，只修正上述问题，再返回完整 JSON。"])
+            }
+        }
+        throw ReadingError.invalid("对照回答没有完整返回。")
+    }
+
+    public func reviewReaderMemory(_ review: ReaderMemoryReview, settings: ProviderSettings,
+                                   apiKey: String) async throws -> ReaderMemoryReviewResult {
+        try beginOperation(settings: settings); defer { operationActive = false }
+        let messages: [[String: Any]] = [
+            ["role": "system", "content": ReaderMemoryRuntime.instructions],
+            ["role": "user", "content": try ReaderMemoryRuntime.prompt(for: review)]
+        ]
+        let result = try await request(messages: messages, tools: [], settings: settings, apiKey: apiKey,
+                                       remainingTokens: operationTokenLimit)
+        try Task.checkCancellation()
+        guard result.finishReason == "stop", result.message.role == "assistant", result.message.tool_calls?.isEmpty != false,
+              result.message.refusal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+              let text = result.message.content else { throw ReadingError.invalid("记忆回顾未完整返回，可从原位置重试。") }
+        var consumed = 0
+        try ReadingTokenBudget.charge(result.tokenCost, to: &consumed, limit: operationTokenLimit)
+        return try ReaderMemoryRuntime.parse(text, review: review, model: settings.model)
+    }
+
+    public func reviewReaderMemoryConflicts(_ review: ReaderMemoryConflictReview, settings: ProviderSettings,
+                                            apiKey: String) async throws -> [ReaderMemoryConflict] {
+        try beginOperation(settings: settings); defer { operationActive = false }
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": ReaderMemoryConflictRuntime.instructions],
+            ["role": "user", "content": try ReaderMemoryConflictRuntime.prompt(review)]
+        ]
+        var used = 0
+        for attempt in 0..<2 {
+            let result = try await AITaskRequestPurpose.$current.withValue(attempt == 0 ? .review : .correction) {
+                try await request(messages: messages, tools: [], settings: settings, apiKey: apiKey,
+                                  remainingTokens: operationTokenLimit - used, finalOnly: true)
+            }
+            try Task.checkCancellation()
+            guard result.finishReason == "stop", result.message.role == "assistant", result.message.tool_calls?.isEmpty != false,
+                  result.message.refusal?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                  let text = result.message.content else { throw ReadingError.invalid("偏好核对未完整返回，已有选择保留。") }
+            try ReadingTokenBudget.charge(result.tokenCost, to: &used, limit: operationTokenLimit)
+            do { return try ReaderMemoryConflictRuntime.parse(text, review: review) }
+            catch {
+                guard attempt == 0, requestCount < settings.maxRequestsPerRun else { throw error }
+                messages.append(["role": "assistant", "content": String(text.prefix(8_000))])
+                messages.append(["role": "user", "content": "软件检查结果：" + error.localizedDescription + "。沿用之前的偏好，只按正确结构返回。"])
+            }
+        }
+        throw ReadingError.invalid("偏好核对未完整返回，已有选择保留。")
+    }
+
     public func organizeNotesByTopic(notes: [ReadingNoteTopicInput], settings: ProviderSettings, apiKey: String) async throws -> [ReadingNoteTopicGroup] {
         try beginOperation(settings: settings); defer { operationActive = false }
         guard (1...200).contains(notes.count), Set(notes.map(\.id)).count == notes.count else { throw ReadingError.invalid("一次可为1至200篇不同笔记生成分类建议。") }
@@ -638,7 +719,7 @@ public actor AIReader {
                                documentLoader: ReadingDocumentLoader? = nil, appendedDocumentIDs: [String] = [], authorizedNodeIDs: [String] = [],
                                hostOperationContext: String? = nil, workspace: ReadingWorkspaceSnapshot? = nil,
                                hostTools: ReadingHostToolAccess? = nil, proposalAccess: ReadingProposalToolAccess? = nil,
-                               preferences: ReadingAnswerPreferences = .init()) async throws -> ReadingAnswerResult {
+                               preferences: ReadingAnswerPreferences = .init(), readerMemory: ReaderMemoryTurn? = nil) async throws -> ReadingAnswerResult {
         try beginOperation(settings: settings)
         defer { operationActive = false }
         return try await ReadingAnswerEngine.run(question: question, project: project, settings: settings, documents: documents,
@@ -646,7 +727,8 @@ public actor AIReader {
             documentIDs: documentIDs, loader: documentLoader, operationLimit: operationTokenLimit,
             remainingRequests: max(0, settings.maxRequestsPerRun - requestCount), appendedDocumentIDs: appendedDocumentIDs,
             authorizedNodeIDs: authorizedNodeIDs, hostOperationContext: hostOperationContext, workspace: workspace,
-            hostTools: hostTools, proposalAccess: proposalAccess, progress: progressHandler, preferences: preferences) { messages, tools, remaining, finalOnly in
+            hostTools: hostTools, proposalAccess: proposalAccess, progress: progressHandler, preferences: preferences,
+            readerMemory: readerMemory) { messages, tools, remaining, finalOnly in
                 try await self.request(messages: messages, tools: tools, settings: settings, apiKey: apiKey,
                                        remainingTokens: remaining, finalOnly: finalOnly)
             }
@@ -658,7 +740,8 @@ public actor AIReader {
                                documents: [String: String] = [:], memory: ConversationMemory? = nil,
                                memoryEnabled: Bool = true, documentLoader: ReadingDocumentLoader? = nil,
                                hostOperationContext: String? = nil, workspace: ReadingWorkspaceSnapshot? = nil,
-                               hostTools: ReadingHostToolAccess? = nil, proposalAccess: ReadingProposalToolAccess? = nil) async throws -> ReadingAnswerResult {
+                               hostTools: ReadingHostToolAccess? = nil, proposalAccess: ReadingProposalToolAccess? = nil,
+                               readerMemory: ReaderMemoryTurn? = nil) async throws -> ReadingAnswerResult {
         try beginOperation(settings: settings)
         defer { operationActive = false }
         return try await ReadingAnswerEngine.run(question: question, project: prepared.project, settings: settings, documents: documents,
@@ -667,7 +750,7 @@ public actor AIReader {
             remainingRequests: max(0, settings.maxRequestsPerRun - requestCount),
             authorizedNodeIDs: prepared.snapshot.authorizedNodeIDs, hostOperationContext: hostOperationContext, workspace: workspace,
             hostTools: hostTools, proposalAccess: proposalAccess, progress: progressHandler,
-            preferences: prepared.preferences, prepared: prepared) { messages, tools, remaining, finalOnly in
+            preferences: prepared.preferences, prepared: prepared, readerMemory: readerMemory) { messages, tools, remaining, finalOnly in
                 try await self.request(messages: messages, tools: tools, settings: settings, apiKey: apiKey,
                                        remainingTokens: remaining, finalOnly: finalOnly)
             }

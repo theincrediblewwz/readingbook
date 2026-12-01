@@ -199,7 +199,8 @@ extension LibraryRepository {
         guide += "## 笔记与保存的回答\n\n"
         if project.documents.isEmpty { guide += "暂无保存的 Markdown。\n\n" }
         for document in project.documents {
-            guide += "- [\(readableLabel(document.title))](\(target(document.relativePath)))" + (document.trashedAt != nil ? " · 已回收" : "") + "\n"
+            let body = document.sharedKnowledgeID.map { "../../" + KnowledgeEntry.directoryName + "/" + $0 + "/body.md" } ?? document.relativePath
+            guide += "- [\(readableLabel(document.title))](\(target(body)))" + (document.trashedAt != nil ? " · 已回收" : "") + "\n"
         }
         guide += "\n## AI 分析与书本要素\n\n"
         for name in ["阅读摘要", "对象与事件", "人物背景", "句旁译注", "关系与组件", "问答"] { guide += "- [\(name)](\(readableLink("AI分析/" + name + ".md")))\n" }

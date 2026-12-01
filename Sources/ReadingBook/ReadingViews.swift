@@ -128,6 +128,7 @@ struct ReaderWorkspaceView: View {
                                          store.book?.sourceHash == preparationSourceHash else { throw CancellationError() }
                                    return try await store.inferNativeSearchKeywords(query, owner: owner)
                                })
+                            .focusingScanRegion(store.focusedPDFScanRegion)
                             .id(store.pdfDisplayReloadID)
                             .environment(\.workspaceCanvasBlocked, interactionBlocked || noteFan != nil || store.positionNoteRequest != nil)
                         } else if isPDF, showPDF {
@@ -616,7 +617,13 @@ struct DocumentEditorView: View {
                 Label(currentDocument?.origin == "user" || currentDocument == nil ? "用户笔记" : "已保存的 AI 摘记", systemImage: currentDocument?.origin == "user" || currentDocument == nil ? "doc.text" : "sparkles")
                     .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
                 Spacer(minLength: 8)
-                if !noteEvidence.isEmpty {
+                if let entryID = currentDocument?.sharedKnowledgeID {
+                    Button { showingSources.toggle() } label: { Label("原文出处", systemImage: "quote.bubble") }
+                        .buttonStyle(ReadingToolbarButtonStyle()).accessibilityIdentifier("book-note-shared-sources")
+                        .popover(isPresented: $showingSources) { SharedNoteSourcePopover(entryID: entryID).id(entryID) }
+                    DockIconButton(title: "在知识库打开这篇摘记", icon: KnowledgeWorkspaceView.icon) { store.showKnowledgeEntry(entryID) }
+                        .accessibilityIdentifier("book-note-open-knowledge")
+                } else if !noteEvidence.isEmpty {
                     Button { showingSources.toggle() } label: { Label("来源 · \(noteEvidence.count)", systemImage: "quote.bubble") }
                         .buttonStyle(ReadingToolbarButtonStyle()).help("查看这篇笔记的原文依据")
                         .popover(isPresented: $showingSources) {
@@ -627,6 +634,9 @@ struct DocumentEditorView: View {
                 else if store.editorDirty { Label("未保存", systemImage: "circle.fill").font(.system(size: 13)).foregroundStyle(Palette.copper) }
                 else if let document = currentDocument { Text(document.updatedAt, style: .time).font(.system(size: 13)).foregroundStyle(.secondary) }
             }.padding(.horizontal, 28).padding(.vertical, 18)
+            if !showingSources, let id = currentDocument?.id, let notice = store.currentKnowledgeSourceNotice, notice.owner.noteID == id {
+                KnowledgeSourceNoticeView(notice: notice).padding(.horizontal, 28).padding(.bottom, 12)
+            }
             if let error = store.documentError, hasDocument {
                 VStack(alignment: .leading, spacing: 10) {
                     Label(error, systemImage: "exclamationmark.circle").font(.system(size: 14)).foregroundStyle(Palette.copper).textSelection(.enabled)

@@ -11,7 +11,7 @@ struct QueryAttachmentsControl: View {
     @State private var historyFolderID: String?
     @State private var owner: WorkspacePickerOwner?
     @StateObject private var browser = ReaderRecordBrowserState()
-    private var count: Int { (store.queryReadingScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count + (store.queryInteractionMode == .functional ? store.queryAuthorizedNodes.count : 0) }
+    private var count: Int { (store.queryKnowledgeMaterial.map { $0.selectedSources?.count ?? 1 } ?? 0) + (store.queryReadingScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count + (store.queryInteractionMode == .functional ? store.queryAuthorizedNodes.count : 0) }
     var body: some View {
         Button { owner = WorkspacePickerOwner(store: store); presented.toggle() } label: {
             Label(count == 0 ? "附加内容" : "附加 \(count) 项", systemImage: "paperclip")
@@ -30,6 +30,15 @@ struct QueryAttachmentsControl: View {
                 Spacer()
                 Button { presented = false } label: { Image(systemName: "xmark") }.buttonStyle(ReadingToolbarButtonStyle()).accessibilityLabel("关闭附加内容")
             }.padding(.horizontal, 16)
+            Button {
+                guard owner?.matches(store) == true else { return }
+                presented = false
+                store.route = "knowledgeLibrary"
+            } label: {
+                Label(store.queryKnowledgeMaterial == nil ? "从跨书知识库选择…" : "更换知识库材料…", systemImage: KnowledgeWorkspaceView.icon)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).frame(minHeight: 34)
+            }.buttonStyle(ReadingQuietButtonStyle()).padding(.horizontal, 16).padding(.bottom, 6)
+                .accessibilityIdentifier("chat-choose-knowledge-material")
             TextField("搜索笔记、历史回答或节点", text: $search).textFieldStyle(.roundedBorder).padding(.horizontal, 16).padding(.bottom, 12)
             ReaderRecordGroupingBar(state: browser).padding(.horizontal, 16).padding(.bottom, 8)
             ScrollView {

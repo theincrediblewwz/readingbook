@@ -4,12 +4,14 @@ import AppKit
 /// Auxiliary panels do not participate in the persisted canvas route. Keeping
 /// the route truthful also keeps the mounted reader and graph memory identities.
 enum WorkspaceAuxiliaryKind: String {
-    case search = "librarySearch", trash, notes = "editor"
+    case search = "librarySearch", trash, notes = "editor", readerMemory, readerMemoryOptions
     var idealSize: CGSize {
         switch self {
         case .search: return CGSize(width: 900, height: 680)
         case .trash: return CGSize(width: 820, height: 650)
         case .notes: return CGSize(width: 1100, height: 760)
+        case .readerMemory: return CGSize(width: 900, height: 535)
+        case .readerMemoryOptions: return CGSize(width: 440, height: 500)
         }
     }
 }
@@ -28,8 +30,10 @@ struct WorkspaceAuxiliaryPresentation: Identifiable, Equatable {
     @MainActor func matches(_ store: AppStore) -> Bool {
         guard libraryRoot == store.libraryRootURL.standardizedFileURL else { return false }
         // Library-wide search and recovery may deliberately adopt another book.
-        // Notes, including their native editor/undo session, belong to one source.
-        return kind != .notes || (bookID == store.bookID && sourceHash == store.book?.sourceHash)
+        switch kind {
+        case .notes, .readerMemoryOptions: return bookID == store.bookID && sourceHash == store.book?.sourceHash
+        default: return true
+        }
     }
 }
 
@@ -54,7 +58,7 @@ enum WorkspaceAuxiliaryNavigationAdmission: Equatable {
         guard !store.isSavingDocument else { return .ignored }
         let leavesNotes: Bool
         switch intent {
-        case .route(let route): leavesNotes = !["editor", "librarySearch", "trash", "models", "plugins", "book.scheme", "preferences"].contains(route)
+        case .route(let route): leavesNotes = !["editor", "librarySearch", "trash", "readerMemory", "readerMemoryOptions", "models", "plugins", "book.scheme", "preferences"].contains(route)
         case .dismissAuxiliary(let id):
             guard let owner = store.activeAuxiliaryPresentation, owner.id == id, owner.matches(store) else { return .ignored }
             leavesNotes = owner.kind == .notes
@@ -145,7 +149,7 @@ enum WorkspaceAuxiliaryNavigationAdmission: Equatable {
                 auxiliaryPresentation = WorkspaceAuxiliaryPresentation(kind, store: self)
             }
         }
-        queryAllowsOrganizing = false
+        if kind != .readerMemoryOptions { queryAllowsOrganizing = false }
         if kind == .notes { rememberWorkspaceNavigation() }
     }
     func dismissWorkspaceAuxiliary(_ id: UUID) {
@@ -161,6 +165,10 @@ enum WorkspaceAuxiliaryNavigationAdmission: Equatable {
     func commitWorkspaceRoute(_ value: String, preservingAuxiliary: Bool = false) {
         if let kind = WorkspaceAuxiliaryKind(rawValue: value) { presentWorkspaceAuxiliary(kind); return }
         guard !["models", "plugins", "book.scheme", "preferences"].contains(value) else { requestedWorkspaceRoute = value; return }
+        if value == "knowledgeLibrary", baseWorkspaceRoute != value {
+            let selection = readingQueryContext(for: .selection)
+            knowledgePickerSelection = selection.selectedText?.isEmpty == false && queryScope == .selection ? selection : nil
+        }
         if !preservingAuxiliary { auxiliaryPresentation = nil; notesPresentation = nil }
         if let scope = readingComponentView, scope.route != value {
             readingComponentView = nil; readingContextCacheKey = nil
@@ -168,6 +176,8 @@ enum WorkspaceAuxiliaryNavigationAdmission: Equatable {
         if value != "reader", let visit = workbenchEvidenceReturn, !visit.restoring || value != visit.rendererID {
             workbenchEvidenceReturn = nil
         }
+        if value != "reader" { knowledgeEvidenceVisit = nil }
+        if value != "reader" && (value != "knowledgeLibrary" || baseWorkspaceRoute != value) { knowledgeAnswerLocation = nil }
         baseWorkspaceRoute = value
         if value != "query" { queryAllowsOrganizing = false }
         rememberWorkspaceNavigation()
@@ -176,6 +186,7 @@ enum WorkspaceAuxiliaryNavigationAdmission: Equatable {
     func clearWorkspaceAuxiliaryForNewSource() {
         // A search may be in the middle of its validated cross-book admission.
         notesPresentation = nil
+        if auxiliaryPresentation?.kind == .readerMemoryOptions { auxiliaryPresentation = nil }
     }
 }
 
@@ -198,7 +209,7 @@ struct WorkspaceAuxiliaryShell<Content: View>: View {
             }.contentShape(Rectangle()).onTapGesture(perform: dismiss)
             content
                 .frame(width: min(kind.idealSize.width, max(1, viewport.width - 48)),
-                       height: min(kind.idealSize.height, max(1, viewport.height - 48)))
+                       height: kind == .readerMemoryOptions ? nil : min(kind.idealSize.height, max(1, viewport.height - 48)))
                 .readingGlass(radius: 24, prominent: true)
                 .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous)).onTapGesture { }
                 .accessibilityAddTraits(.isModal)

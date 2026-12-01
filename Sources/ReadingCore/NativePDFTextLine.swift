@@ -139,7 +139,7 @@ public struct NativePDFTextLine: Sendable {
         return !(0xD800...0xDBFF).contains(source.character(at: offset - 1)) ||
                !(0xDC00...0xDFFF).contains(source.character(at: offset))
     }
-    private static func usable(_ rectangle: CGRect) -> Bool {
+    static func usable(_ rectangle: CGRect) -> Bool {
         !rectangle.isNull && !rectangle.isInfinite && !rectangle.isEmpty &&
             [rectangle.minX, rectangle.minY, rectangle.maxX, rectangle.maxY].allSatisfy(\.isFinite)
     }

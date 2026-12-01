@@ -63,6 +63,7 @@ struct AIProgressPresentationState: Equatable {
         var purpose: AITaskRequestPurpose?
         var reusedDates: [AICalendarDateReuse] = []
         var calendarReviewItems: [AICalendarReviewItem] = []
+        var readerMemory: ReaderMemoryRequestReceipt?
     }
     var requests: [Request] = []
     var runID: UUID?
@@ -168,7 +169,7 @@ struct AIProgressPresentationState: Equatable {
             activeRequestID = id
             let actualDate = eventDate(event)
             requests.append(Request(id: id, number: event.requestNumber ?? requests.count + 1, startedAt: actualDate,
-                                    trace: event.requestTrace, purpose: event.requestPurpose))
+                                    trace: event.requestTrace, purpose: event.requestPurpose, readerMemory: event.requestTrace?.readerMemory))
             if requests.count > 300 {
                 let removed = requests.removeFirst(); priorReasoning += removed.reasoning; priorAnswer += removed.output; priorBytes += removed.bytes
             }
@@ -255,6 +256,8 @@ struct AIProgressPresentationState: Equatable {
         case "component_show": return "打开阅读组件"
         case "workbench_start": return "保存主线并组装工作台"
         case "source_read": return "阅读原文片段"
+        case "knowledge_entry_suggest_edit": return "拟写摘记修改建议"
+        case "reader_memory_read": return "读取正式记忆"
         case "workspace_content_read": return "查看当前工作台内容"
         case "source_locate": return "查询原文位置"
         case "capabilities_list": return "查看可用功能与参数"
@@ -497,7 +500,8 @@ final class AIWorkerProgressRelay: @unchecked Sendable {
                     taskTiming: request.id == value.requests.last?.id ? value.timing?.report(at: ended) : nil,
                     requestTiming: value.timing?.requestReport(request.id, at: ended),
                     reusedDates: request.reusedDates.isEmpty ? nil : request.reusedDates,
-                    calendarReviewItems: request.calendarReviewItems.isEmpty ? nil : request.calendarReviewItems)
+                    calendarReviewItems: request.calendarReviewItems.isEmpty ? nil : request.calendarReviewItems,
+                    readerMemory: request.readerMemory)
             }
             let owner = repository
             if !records.isEmpty {

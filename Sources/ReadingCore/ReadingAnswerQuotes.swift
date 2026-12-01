@@ -5,12 +5,14 @@ struct ReadingAnswerQuote: Codable, Equatable, Sendable {
     let quote: String
     let locator: String?
     let anchor: SourceAnchor?
+    let reviewedScan: ReviewedScanQuotation?
 
-    init(_ evidence: Evidence, locator: String? = nil, anchor: SourceAnchor? = nil) {
+    init(_ evidence: Evidence, locator: String? = nil, anchor: SourceAnchor? = nil, reviewedScan: ReviewedScanQuotation? = nil) {
         self.unitID = evidence.unitID
         self.quote = evidence.quote
         self.locator = locator
         self.anchor = anchor
+        self.reviewedScan = reviewedScan
     }
 
     var evidence: Evidence { .init(unitID: unitID, quote: quote) }
@@ -26,15 +28,15 @@ extension ChatMessage {
 }
 
 extension ReadingQuerySession {
-    private func canLinkAnswerQuote(_ evidence: Evidence) -> Bool {
+    func canLinkAnswerQuote(_ evidence: Evidence) -> Bool {
         guard evidence.quote.utf8.count <= ReadingExperienceRuntime.maximumAnchorQuoteBytes, snapshot.admits(evidence),
               let unit = project?.units.first(where: { $0.id == evidence.unitID }),
               NativeQuoteRangeMatcher.range(of: evidence.quote, in: unit.text as NSString) != nil else { return false }
         return true
     }
 
-    func answerQuoteMarker(for evidence: Evidence) throws -> String? {
-        guard evidence.quote.count <= 180, canLinkAnswerQuote(evidence) else { return nil }
+    func answerQuoteMarker(for evidence: Evidence, maximumLength: Int = 180) throws -> String? {
+        guard evidence.quote.count <= maximumLength, canLinkAnswerQuote(evidence) else { return nil }
         return "[quote:\(try sourceReferenceID(unitID: evidence.unitID, text: evidence.quote))]"
     }
 
@@ -51,10 +53,10 @@ extension ReadingQuerySession {
         return (anchor.id, .init(evidence, locator: locator, anchor: anchor))
     }
 
-    mutating func retainAnswerQuote(_ evidence: Evidence) throws {
+    mutating func retainAnswerQuote(_ evidence: Evidence, reviewedScan: ReviewedScanQuotation? = nil) throws {
         let reference = try sourceReferenceID(unitID: evidence.unitID, text: evidence.quote)
-        if answerQuoteReferences[reference] == nil {
-            answerQuoteReferences[reference] = .init(evidence)
+        if answerQuoteReferences[reference] == nil || reviewedScan != nil {
+            answerQuoteReferences[reference] = .init(evidence, reviewedScan: reviewedScan)
         }
     }
 
@@ -88,28 +90,43 @@ extension ReadingQuerySession {
 
     func renderAnswerQuotes(_ draft: String) -> String {
         let text = ReadingQuotedCitation.readerText(draft, excerpts: sourceExcerpts, allowsPDFWordWrap: snapshot.sourceIsPDF)
+        func removeRepeatedHeadings(_ answer: String) -> String {
+            guard snapshot.sourceIsPDF else { return answer }
+            return PDFCitationPages.removeRepeatedHeadings(answer, bookID: snapshot.bookID,
+                pageForUnit: { snapshot.sourceSlice(id: $0)?.page },
+                labelForUnit: { snapshot.sourceSlice(id: $0)?.pdfPageLabel })
+        }
         func escaped(_ value: String) -> String {
             value.map { "\\\u{60}*_{}[]()#+-.!<>|$".contains($0) ? "\\" + String($0) : String($0) }.joined()
         }
-        func sourceLink(_ reference: ReadingAnswerQuote) -> (markdown: String, locator: String)? {
+        func sourceLink(_ reference: ReadingAnswerQuote) -> (markdown: String, locatorForms: [String])? {
             let evidence = reference.evidence
             guard let unit = snapshot.sourceSlice(id: evidence.unitID) else { return nil }
-            var url = URLComponents()
-            url.scheme = "readingbook"; url.host = "book"; url.path = "/\(snapshot.bookID)/unit/\(evidence.unitID)"
-            var fields: [URLQueryItem] = [.init(name: "quote", value: evidence.quote)]
-            if let anchor = reference.anchor, let location = anchor.utf16Location, let length = anchor.utf16Length {
-                fields += [.init(name: "anchor", value: anchor.id), .init(name: "location", value: String(location)),
-                           .init(name: "length", value: String(length))]
-            }
-            url.queryItems = fields
-            guard let raw = url.string else { return nil }
-            let destination = raw.replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29")
-            let locator = reference.locator ?? project?.units.first(where: { $0.id == evidence.unitID })
+            guard let url = reference.reviewedScan?.sourceLink ?? MarkdownReferenceLinks.sourceQuotationURL(
+                bookID: snapshot.bookID, unitID: evidence.unitID, quote: evidence.quote, anchor: reference.anchor) else { return nil }
+            let destination = MarkdownReferenceLinks.markdownDestination(url)
+            let plainLocator = reference.locator ?? project?.units.first(where: { $0.id == evidence.unitID })
                 .map { unit in
                     let label = ReadingEvidenceDestination.quotation(evidence).locators(in: unit)
                     return unit.page == nil ? label.compact : label.full
                 } ?? unit.locator
-            return ("[" + escaped(locator) + "](" + destination + ")", locator)
+            let locator = unit.page.flatMap { page in
+                unit.pdfPageLabel.map { PDFCitationPages.updating(plainLocator, page: page, with: $0) }
+            } ?? plainLocator
+            let forms = locator == plainLocator ? [plainLocator] : [locator, plainLocator, "PDF " + plainLocator]
+            let shownLocator: String
+            let cropAction: String
+            if let crop = reference.reviewedScan?.savedCropLink {
+                shownLocator = locator + PDFQuoteReview.partialLabel
+                cropAction = " · [查看已复核片段](\(crop.absoluteString))"
+            } else {
+                shownLocator = locator + (reference.reviewedScan == nil ? "" : PDFQuoteReview.reviewedLabel)
+                cropAction = ""
+            }
+            return ("[" + escaped(shownLocator) + "](" + destination + ")" + cropAction, forms)
+        }
+        func finish(_ rendered: String) -> String {
+            removeRepeatedHeadings(applyingSavedScanSpellings(to: rendered) { sourceLink($0)?.markdown })
         }
         let quoteMarks = MarkdownReferenceLinks.answerQuoteSpans(text)
         let unitMarks = MarkdownReferenceLinks.unitCitationSpans(text)
@@ -125,7 +142,7 @@ extension ReadingQuerySession {
         }
         var explicitQuotes: [Evidence: Int] = [:]
         for (range, alternatives) in verbatim.linkTargets where alternatives.count == 1 {
-            if let evidence = alternatives.first, canLinkAnswerQuote(evidence) {
+            for evidence in alternatives.first ?? [] where canLinkAnswerQuote(evidence) {
                 let key = displayKey(evidence)
                 explicitQuotes[key] = min(range.lowerBound, explicitQuotes[key] ?? Int.max)
             }
@@ -155,7 +172,7 @@ extension ReadingQuerySession {
             let shown = !displayed.insert(key).inserted || explicitQuotes[key].map { $0 < end } == true
             earliestDisplay[key] = min(end, earliestDisplay[key] ?? Int.max)
             let quotation = shown || repeatsLiteral ? (line.isEmpty || [9, 32].contains(line.last ?? 0) ? "" : " ")
-                : "「" + escaped(ReadingReviewQuote.display(evidence.quote)) + "」 "
+                : "「" + escaped(reference.reviewedScan?.text ?? ReadingReviewQuote.display(evidence.quote)) + "」 "
             var range = mark.range
             if let next = unitMarks.first(where: { $0.range.lowerBound >= range.upperBound }),
                next.id == evidence.unitID,
@@ -171,15 +188,30 @@ extension ReadingQuerySession {
                     displaying: evidence.quote, allowsPDFWordWrap: snapshot.sourceIsPDF)
                 range = range.lowerBound..<(range.upperBound + count)
             }
-            let finish = ReadingQuotedCitation.repeatedLocatorEnd(after: range.upperBound, matching: link.locator, bytes: bytes)
+            let finish = ReadingQuotedCitation.repeatedLocatorEnd(after: range.upperBound, matching: link.locatorForms, bytes: bytes)
             return (range.lowerBound..<finish, quotation + link.markdown)
         }
-        for (range, alternatives) in verbatim.linkTargets where !redundantUnits.contains(range) {
-            guard alternatives.count == 1, let evidence = alternatives.first, canLinkAnswerQuote(evidence),
-                  let link = sourceLink(.init(evidence)) else { continue }
+        for group in verbatim.paragraphCitations {
+            for (offset, evidence) in group.links {
+                let links = evidence.compactMap { sourceLink(.init($0))?.markdown }
+                if !links.isEmpty { replacements.append((offset..<offset, " " + links.joined(separator: " · "))) }
+            }
+            if let footer = group.movedFooter { replacements.append((footer, "")) }
+        }
+        for (range, alternatives) in verbatim.linkTargets where !redundantUnits.contains(range)
+            && !verbatim.paragraphCitations.contains(where: { $0.movedFooter?.overlaps(range) == true }) {
+            guard alternatives.count == 1, let evidence = alternatives.first else { continue }
+            let parts = evidence.filter(canLinkAnswerQuote)
+            let links = parts.compactMap { sourceLink(.init($0)) }
+            guard let link = links.first else { continue }
+            if evidence.count > 1 {
+                replacements.append((range, links.map(\.markdown).joined(separator: " · ")))
+                continue
+            }
+            guard let evidence = parts.first else { continue }
             let key = displayKey(evidence)
             let repeated = earliestDisplay[key].map { $0 < range.lowerBound } == true
-            let finish = ReadingQuotedCitation.repeatedLocatorEnd(after: range.upperBound, matching: link.locator, bytes: bytes)
+            let finish = ReadingQuotedCitation.repeatedLocatorEnd(after: range.upperBound, matching: link.locatorForms, bytes: bytes)
             let tail = bytes[finish...].prefix(while: { $0 != 10 && $0 != 13 })
             if repeated, tail.allSatisfy({ $0 == 32 || $0 == 9 }) {
                 let previous = bytes[max(0, range.lowerBound - 1024)..<range.lowerBound]
@@ -193,7 +225,7 @@ extension ReadingQuerySession {
             }
             replacements.append((range.lowerBound..<finish, link.markdown))
         }
-        guard !replacements.isEmpty else { return text }
+        guard !replacements.isEmpty else { return finish(text) }
         var result = [UInt8](), start = 0
         for replacement in replacements.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) where replacement.range.lowerBound >= start {
             result.append(contentsOf: bytes[start..<replacement.range.lowerBound])
@@ -201,6 +233,37 @@ extension ReadingQuerySession {
             start = replacement.range.upperBound
         }
         result.append(contentsOf: bytes[start...])
+        return finish(String(decoding: result, as: UTF8.self))
+    }
+
+    private func applyingSavedScanSpellings(to text: String, sourceLink: (ReadingAnswerQuote) -> String?) -> String {
+        guard snapshot.sourceIsPDF, let book = project, book.pdfQuoteReviews?.isEmpty == false else { return text }
+        let bytes = Array(text.utf8)
+        let links = MarkdownReferenceLinks.unitLinks(text, bookID: snapshot.bookID)
+        var result = [UInt8](), cursor = 0, previousEnd = 0
+        for link in links {
+            var lower = max(previousEnd, link.range.lowerBound - 2_048)
+            while lower < link.range.lowerBound, bytes[lower] & 0xc0 == 0x80 { lower += 1 }
+            defer { previousEnd = link.range.upperBound }
+            let label = String(decoding: bytes[link.label], as: UTF8.self)
+            guard !label.contains(PDFQuoteReview.reviewedLabel), !label.contains(PDFQuoteReview.partialLabel),
+                  let quote = link.quote, (6...320).contains(quote.count) else { continue }
+            let evidence = Evidence(unitID: link.unitID, quote: quote)
+            guard canLinkAnswerQuote(evidence),
+                  sourceExcerpts.contains(where: { $0.0 == evidence.unitID && SourceTextLiteral.contains(quote, in: $0.1) }),
+                  let (_, review) = PDFQuoteReview.matchingQuotation(quote, in: book, verified: evidence, readFragments: { _ in [quote] }),
+                  let (word, replacement) = ReadingQuotedCitation.copiedSpelling(
+                    in: String(decoding: bytes[lower..<link.range.lowerBound], as: UTF8.self), quote: quote, reviewed: review.text),
+                  let renderedLink = sourceLink(.init(evidence, reviewedScan: review)) else { continue }
+            let change = (lower + word.lowerBound)..<(lower + word.upperBound)
+            result.append(contentsOf: bytes[cursor..<change.lowerBound])
+            result.append(contentsOf: replacement.utf8)
+            result.append(contentsOf: bytes[change.upperBound..<link.range.lowerBound])
+            result.append(contentsOf: renderedLink.utf8)
+            cursor = link.range.upperBound
+        }
+        guard cursor > 0 else { return text }
+        result.append(contentsOf: bytes[cursor...])
         return String(decoding: result, as: UTF8.self)
     }
 }

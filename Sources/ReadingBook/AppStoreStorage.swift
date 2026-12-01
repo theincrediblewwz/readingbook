@@ -81,6 +81,7 @@ private final class StorageProgressRelay: @unchecked Sendable {
     private var canManageStorage: Bool {
         !isBusy && !isSavingDocument && !isExportingProject && !isImportingBookCommit && !isCommittingLocalWrite
             && !storageState.working && !isManagingQueryMemory && pendingAIHistoryWrites == 0
+            && knowledgeFollowUp?.running != true && knowledgeFollowUp?.saving != true
             && !teacherBackground.hasRunningTasks && !sentenceTranslation.hasRunningTasks
             && catalogOperations == 0 && !editorDirty && pendingAIChanges.isEmpty
             && deletionRequest == nil
@@ -91,7 +92,11 @@ private final class StorageProgressRelay: @unchecked Sendable {
             return false
         }
         NotificationCenter.default.post(name: Notification.Name("ReadingBookCaptureWorkspaceMemory"), object: nil)
-        flushWorkspaceMemory(); flushDocumentDraft()
+        flushWorkspaceMemory(); flushDocumentDraft(); flushKnowledgeFollowUpDraft()
+        guard !knowledgeFollowUpDraftPending else {
+            storageState.error = knowledgeFollowUp?.draftWriteError ?? "对照草稿还在保存，请稍后重试。"
+            return false
+        }
         readableRefreshTask?.cancel(); readableRefreshTask = nil
         storageState.error = nil; storageState.notice = ""; storageState.completed = 0; storageState.total = 0
         storageState.runID = UUID()

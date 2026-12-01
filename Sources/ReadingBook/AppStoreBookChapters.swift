@@ -79,7 +79,7 @@ private actor OriginalChapterOutlineCache {
         let worker = Task.detached(priority: .userInitiated) {
             var snapshot = project
             if let outline = try await OriginalChapterOutlineCache.shared.preview(url: source, project: project, password: password) {
-                snapshot.originalBookOutline = outline
+                snapshot.originalBookOutline = outline.retainingReviewedStarts(from: project.originalBookOutline)
             }
             return snapshot
         }
@@ -103,7 +103,9 @@ private actor OriginalChapterOutlineCache {
         let worker = Task.detached(priority: .userInitiated) {
             let outline = try await OriginalChapterOutlineCache.shared.read(url: source, project: project, password: password)
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-            let needsSave = try outline.map { try encoder.encode($0) != encoder.encode(project.originalBookOutline) } ?? false
+            let needsSave = try outline.map {
+                try encoder.encode($0.retainingReviewedStarts(from: project.originalBookOutline)) != encoder.encode(project.originalBookOutline)
+            } ?? false
             return (outline, needsSave)
         }
         let (outline, needsSave) = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })

@@ -8,6 +8,15 @@ enum ReadingQuotedCitation {
         let quote: String
         let citedIDs: [String]
         let matchingIDs: [String]
+        let inlineRange: Range<Int>?
+
+        init(line: Int, quote: String, citedIDs: [String], matchingIDs: [String], inlineRange: Range<Int>? = nil) {
+            self.line = line
+            self.quote = quote
+            self.citedIDs = citedIDs
+            self.matchingIDs = matchingIDs
+            self.inlineRange = inlineRange
+        }
 
         var feedback: [String: Any] {
             ["path": "answer.line.\(line)", "quote": String(quote.prefix(240)),
@@ -22,14 +31,30 @@ enum ReadingQuotedCitation {
 
     struct Check {
         var verified: [String: [String]] = [:]
-        var linkTargets: [Range<Int>: Set<Evidence>] = [:]
+        var linkTargets: [Range<Int>: Set<[Evidence]>] = [:]
+        var paragraphCitations: [ParagraphCitations] = []
         var issues: [Issue] = []
+
+        mutating func record(_ evidence: [Evidence]) {
+            for part in evidence where verified[part.unitID]?.contains(part.quote) != true {
+                verified[part.unitID, default: []].append(part.quote)
+            }
+        }
     }
+
+    struct ParagraphCitations {
+        let movedFooter: Range<Int>?
+        let links: [(offset: Int, evidence: [Evidence])]
+    }
+
+    private typealias UnitMark = (range: Range<Int>, id: String)
 
     private struct Claim {
         let line: Int
         let text: String
-        let marks: [(range: Range<Int>, id: String)]
+        let marks: [UnitMark]
+        let requiresVerification: Bool
+        let inlinePrefix: Range<Int>?
     }
 
     private static let quoteBody = #"(?:“([^“”]+)”|「([^「」]+)」|『([^『』]+)』|"([^"]+)"|‘([^‘’]+)’)"#
@@ -59,7 +84,7 @@ enum ReadingQuotedCitation {
     private static let betweenLinks = CharacterSet(charactersIn: " \t、，,")
     private static let locatorNumbers = #"[0-9]+(?:[ \t]*[-–—至][ \t]*[0-9]+)?"#
     private static let locatorOnly = try! NSRegularExpression(pattern:
-        #"(?i)^(?:(?:出自|出[处處](?:[见見])?|原文[见見]?|[见見]|sources?)[:： \t]*)?(?:(?:第[ \t]*)?"#
+        #"(?i)^(?:(?:出自|出[处處](?:[见見])?|原文[见見]?|[见見]|sources?)[:： \t]*)?(?:(?:PDF[ \t]*)?(?:第[ \t]*)?"#
         + locatorNumbers + #"[ \t]*(?:[页頁](?:[ \t]*[·,，][ \t]*行[ \t]*"# + locatorNumbers +
         #")?|行)|(?:行|lines?|pp?\.?|pages?)[ \t]*"# + locatorNumbers + #")$"#)
 
@@ -80,13 +105,19 @@ enum ReadingQuotedCitation {
 
     /// The generated link already carries the verified locator. Only consume
     /// a matching, standalone parenthetical immediately after that link.
-    static func repeatedLocatorEnd(after offset: Int, matching locator: String, bytes: [UInt8]) -> Int {
+    static func repeatedLocatorEnd(after offset: Int, matching locators: [String], bytes: [UInt8]) -> Int {
         let tail = bytes[offset..<min(bytes.count, offset + 384)].prefix { $0 != 10 && $0 != 13 }
         let suffix = String(decoding: tail, as: UTF8.self)
         guard let start = suffix.firstIndex(where: { $0 != " " && $0 != "\t" }) else { return offset }
         let opening = suffix[start]
-        guard opening == "（" || opening == "(",
-              let end = suffix[suffix.index(after: start)...].firstIndex(of: opening == "（" ? "）" : ")") else { return offset }
+        guard opening == "（" || opening == "(" else { return offset }
+        let closing: Character = opening == "（" ? "）" : ")"
+        var depth = 1
+        guard let end = suffix.indices.drop(while: { $0 <= start }).first(where: { index in
+            if suffix[index] == opening { depth += 1 }
+            if suffix[index] == closing { depth -= 1 }
+            return depth == 0
+        }) else { return offset }
         let supplied = suffix[suffix.index(after: start)..<end].trimmingCharacters(in: .whitespaces)
         func normalized(_ value: String) -> String {
             String(value.compactMap { character -> Character? in
@@ -96,7 +127,7 @@ enum ReadingQuotedCitation {
                 return character
             }).lowercased()
         }
-        guard !supplied.isEmpty, normalized(supplied) == normalized(locator) else { return offset }
+        guard !supplied.isEmpty, locators.contains(where: { normalized(supplied) == normalized($0) }) else { return offset }
         return offset + suffix[...end].utf8.count
     }
 
@@ -148,7 +179,8 @@ enum ReadingQuotedCitation {
     }
 
     private static func introducesDocument(_ quote: String, in fragment: String, allowsPDFWordWrap: Bool) -> Bool {
-        guard let literal = resolve(quote, in: [fragment], allowsPDFWordWrap: allowsPDFWordWrap),
+        guard let parts = resolve(quote, in: [fragment], allowsPDFWordWrap: allowsPDFWordWrap),
+              parts.count == 1, let literal = parts.first,
               let range = fragment.range(of: literal, options: .literal),
               fragment[range.upperBound...].range(of: literal, options: .literal) == nil else { return false }
         let before = String(fragment[..<range.lowerBound].suffix(360))
@@ -157,33 +189,175 @@ enum ReadingQuotedCitation {
             && openingCue.firstMatch(in: after, range: NSRange(after.startIndex..., in: after)) != nil
     }
 
-    static func check(_ content: String, excerpts: [(String, String)], allowsPDFWordWrap: Bool, guide: Bool) -> Check {
-        let claims = claims(in: content)
-        guard !claims.isEmpty else { return Check() }
+    static func check(_ content: String, excerpts: [(String, String)], allowsPDFWordWrap: Bool, guide: Bool,
+                      selectedPassages: Bool = false, canLink: (Evidence) -> Bool) -> Check {
+        guard content.contains(selectedPassages ? "[passage:" : "[unit:") else { return Check() }
+        let marks = selectedPassages ? MarkdownReferenceLinks.answerQuoteSpans(content, prefix: "passage:")
+            : MarkdownReferenceLinks.unitCitationSpans(content)
+        guard !marks.isEmpty else { return Check() }
+        let bytes = Array(content.utf8)
+        let claims = claims(in: content, marks: marks, bytes: bytes)
         let supplied = Dictionary(grouping: excerpts.filter { !$0.1.isEmpty }, by: { $0.0 }).mapValues { $0.map(\.1) }
         var result = Check()
         for claim in claims {
             let cited = claim.marks.filter { supplied[$0.id] != nil }
             var matched = false
             for (range, id) in cited {
-                if let original = resolve(claim.text, in: supplied[id] ?? [], allowsPDFWordWrap: allowsPDFWordWrap) {
+                if let parts = resolve(claim.text, in: supplied[id] ?? [], allowsPDFWordWrap: allowsPDFWordWrap) {
                     matched = true
-                    if result.verified[id]?.contains(original) != true { result.verified[id, default: []].append(original) }
-                    result.linkTargets[range, default: []].insert(Evidence(unitID: id, quote: original))
+                    let evidence = parts.map { Evidence(unitID: id, quote: $0) }
+                    result.record(evidence)
+                    result.linkTargets[range, default: []].insert(evidence)
                 }
             }
             // Adjacent links can support different clauses of one sentence.
             // A quotation still has to resolve in one of those supplied
             // fragments. A single wrong page or a cross-page splice fails.
-            if !matched, !cited.isEmpty {
+            if !matched, claim.requiresVerification, !cited.isEmpty {
                 let citedIDs = Array(Set(cited.map(\.id))).sorted()
                 let matches = guide ? Array(supplied.keys.sorted().lazy
                     .filter { !citedIDs.contains($0) && resolve(claim.text, in: supplied[$0] ?? [], allowsPDFWordWrap: allowsPDFWordWrap) != nil }.prefix(4)) : []
-                result.issues.append(.init(line: claim.line, quote: claim.text, citedIDs: citedIDs, matchingIDs: matches))
+                let range = guide ? inlineRepairRange(for: claim, bytes: bytes) : nil
+                result.issues.append(.init(line: claim.line, quote: claim.text, citedIDs: citedIDs, matchingIDs: matches, inlineRange: range))
                 if result.issues.count == (guide ? 8 : 1) { break }
             }
         }
+        if result.issues.isEmpty {
+            result.paragraphCitations = paragraphCitations(in: content, marks: marks, supplied: supplied,
+                                                          allowsPDFWordWrap: allowsPDFWordWrap, canLink: canLink,
+                                                          direct: result.linkTargets)
+            for group in result.paragraphCitations {
+                for (_, evidence) in group.links { result.record(evidence) }
+            }
+        }
         return result
+    }
+
+    private static func inlineRepairRange(for claim: Claim, bytes: [UInt8]) -> Range<Int>? {
+        guard let prefix = claim.inlinePrefix, let mark = claim.marks.first else { return nil }
+        let text = String(decoding: bytes[prefix], as: UTF8.self)
+        guard let match = inlineQuotation.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
+              let span = Range(match.range, in: text), literal(in: match, text: text) == claim.text else { return nil }
+        let end = prefix.lowerBound + text[..<span.upperBound].utf8.count
+        guard let locator = accompanyingLocator(after: end, unit: mark.range, bytes: bytes) else { return nil }
+        return (prefix.lowerBound + text[..<span.lowerBound].utf8.count)..<locator.upperBound
+    }
+
+    private static let paragraphGap = try! NSRegularExpression(pattern: #"\n[ \t\r]*\n"#)
+
+    /// Link the exact quotes covered by a trailing source group. A page
+    /// without a uniquely located quote keeps its original page link.
+    private static func paragraphCitations(in content: String, marks: [UnitMark], supplied: [String: [String]],
+                                           allowsPDFWordWrap: Bool, canLink: (Evidence) -> Bool,
+                                           direct: [Range<Int>: Set<[Evidence]>]) -> [ParagraphCitations] {
+        guard !supplied.isEmpty else { return [] }
+        let bytes = Array(content.utf8)
+        var cursor = 0, previousEnd = 0, result: [ParagraphCitations] = []
+        while cursor < marks.count {
+            let first = marks[cursor].range.lowerBound
+            let start = cursor
+            var end = marks[cursor].range.upperBound
+            cursor += 1
+            while cursor < marks.count,
+                  bytes[end..<marks[cursor].range.lowerBound].count <= 24,
+                  String(decoding: bytes[end..<marks[cursor].range.lowerBound], as: UTF8.self)
+                      .trimmingCharacters(in: betweenLinks.union(.newlines)).isEmpty {
+                end = marks[cursor].range.upperBound; cursor += 1
+            }
+            let lower = previousEnd
+            previousEnd = end
+            let tail = bytes[end...].prefix(while: { $0 != 10 && $0 != 13 })
+            guard first - lower <= 8_192, tail.count <= 16,
+                  String(decoding: tail, as: UTF8.self).trimmingCharacters(in: .whitespaces).allSatisfy({ ".。!?！？".contains($0) })
+            else { continue }
+            let group = marks[start..<cursor]
+            let ids = Set(group.map(\.id))
+            guard (1...8).contains(ids.count), ids.allSatisfy({ supplied[$0] != nil }) else { continue }
+
+            let prefix = String(decoding: bytes[lower..<first], as: UTF8.self)
+            // Leave fenced code, links, formulae and tables to the Markdown
+            // renderer. These characters also guard the scope of the scan.
+            guard !prefix.contains(where: { "\u{60}$\\[]<|~".contains($0) }),
+                  !prefix.split(separator: "\n").contains(where: { $0.hasPrefix("    ") || $0.hasPrefix("\t") }) else { continue }
+            let lastLine = prefix.lastIndex(of: "\n").map { prefix.index(after: $0) } ?? prefix.startIndex
+            let label = prefix[lastLine...].trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasLabel = sourceLabel.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)) != nil
+            let bodyEnd = hasLabel ? lastLine : prefix.endIndex
+            guard let lastContent = prefix[..<bodyEnd].lastIndex(where: { !$0.isWhitespace }) else { continue }
+            let preceding = String(prefix[...lastContent])
+            let gaps = paragraphGap.matches(in: preceding, range: NSRange(preceding.startIndex..., in: preceding))
+            let boundary = gaps.count >= 6
+                ? Range(gaps[gaps.count - 6].range, in: preceding)?.upperBound ?? preceding.startIndex : preceding.startIndex
+            let relative = preceding[..<boundary].utf8.count
+            let paragraph = String(preceding[boundary...])
+            let lastParagraphStart = paragraphGap.matches(in: paragraph, range: NSRange(paragraph.startIndex..., in: paragraph)).last
+                .flatMap { Range($0.range, in: paragraph)?.upperBound }
+                .map { paragraph[..<$0].utf8.count } ?? 0
+            let existing = Set(group.flatMap { marker -> [Evidence] in
+                guard let matches = direct[marker.range], matches.count == 1 else { return [] }
+                return matches.first ?? []
+            })
+            var seen = Set<[Evidence]>()
+            var links: [(offset: Int, evidence: [Evidence])] = []
+            var movedFromEarlierParagraph = false
+            var ambiguous = false
+            for quote in footerQuotes(in: paragraph) {
+                let matches: [[Evidence]] = ids.compactMap { id in
+                    resolve(quote.text, in: supplied[id] ?? [], allowsPDFWordWrap: allowsPDFWordWrap)
+                        .map { $0.map { Evidence(unitID: id, quote: $0) } }
+                }
+                if matches.count > 1 { ambiguous = true }
+                guard matches.count == 1, let evidence = matches.first, evidence.allSatisfy(canLink),
+                      seen.insert(evidence).inserted else { continue }
+                movedFromEarlierParagraph = movedFromEarlierParagraph || quote.isBlock || quote.offset < lastParagraphStart
+                links.append((lower + relative + quote.offset, evidence))
+            }
+            guard links.count >= 2 || (!links.isEmpty && movedFromEarlierParagraph) else { continue }
+            let proofs = Set(links.flatMap(\.evidence))
+            guard !proofs.isSubset(of: existing) else { continue }
+            let move = !ambiguous && Set(proofs.map(\.unitID)) == ids && existing.isSubset(of: proofs)
+            if !move { links.removeAll { $0.evidence.allSatisfy(existing.contains) } }
+            guard !links.isEmpty else { continue }
+            let footerOffset = hasLabel ? lower + prefix[..<lastLine].utf8.count : first
+            result.append(.init(movedFooter: move ? footerOffset..<end : nil, links: links))
+        }
+        return result
+    }
+
+    private static func footerQuotes(in body: String) -> [(offset: Int, text: String, isBlock: Bool)] {
+        // Each offset is the end of the displayed quote in the original
+        // Markdown, so its text and surrounding formatting stay intact.
+        var result: [(offset: Int, text: String, isBlock: Bool)] = []
+        func add(_ text: String, at offset: Int, isBlock: Bool) {
+            guard text.utf8.count <= 1_400,
+                  text.lazy.filter({ $0.isLetter || $0.isNumber }).prefix(6).count == 6,
+                  isBlock || !text.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.letters.contains($0) }) else { return }
+            result.append((offset, text, isBlock))
+        }
+        let bytes = Array(body.utf8)
+        if body.contains(">") {
+            let lineStarts = [0] + bytes.indices.filter { bytes[$0] == 10 }.map { $0 + 1 }
+            let bounds = lineStarts.last == bytes.count ? lineStarts : lineStarts + [bytes.count]
+            for block in displayedBlocks(in: body, lineStarts: bounds) {
+                let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let last = bytes[..<block.end].lastIndex(where: { ![9, 10, 13, 32].contains($0) }) {
+                    add(unwrappedQuote(text) ?? text, at: last + 1, isBlock: true)
+                }
+            }
+        }
+        var offset = 0
+        for line in body.components(separatedBy: "\n") {
+            defer { offset += line.utf8.count + 1 }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix(">"), !trimmed.hasPrefix("#") else { continue }
+            let matches = inlineQuotation.matches(in: line, range: NSRange(line.startIndex..., in: line)).prefix(12)
+            for match in matches {
+                if let range = Range(match.range, in: line), let value = literal(in: match, text: line) {
+                    add(value, at: offset + line[..<range.upperBound].utf8.count, isBlock: false)
+                }
+            }
+        }
+        return Array(result.sorted { $0.offset < $1.offset }.suffix(16))
     }
 
     static func contextualIssues(in content: String, excerpts: [(String, String)], allowsPDFWordWrap: Bool) -> [Issue] {
@@ -218,6 +392,45 @@ enum ReadingQuotedCitation {
         return matchesDisplay(literal, original, allowsPDFWordWrap: allowsPDFWordWrap, atEnd: true)
     }
 
+    /// Find the copied spelling in a literal attached to an exact source link.
+    /// Edit the word in place so quote marks and Markdown formatting survive.
+    static func copiedSpelling(in prefix: String, quote: String, reviewed: String) -> (Range<Int>, String)? {
+        let original = ReadingReviewQuote.display(quote, joiningPDFWords: true).split(whereSeparator: \.isWhitespace)
+        let revised = reviewed.split(whereSeparator: \.isWhitespace)
+        guard original.count == revised.count else { return nil }
+        let differences = zip(original, revised).filter { $0.0 != $0.1 }
+        guard differences.count == 1, let (old, new) = differences.first else { return nil }
+
+        let trimmed = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let end = prefix.lastIndex(where: { !$0.isWhitespace }).map({ prefix.index(after: $0) }) else { return nil }
+        let lineStart = prefix[..<end].lastIndex(where: \.isNewline).map { prefix.index(after: $0) } ?? prefix.startIndex
+        let line = String(prefix[lineStart..<end])
+        let range: Range<String.Index>
+        if let match = quotation.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+           let body = (1..<match.numberOfRanges).compactMap({ Range(match.range(at: $0), in: line) }).first,
+           let visible = visibleProse(String(line[body])), matchesDisplay(visible, quote, allowsPDFWordWrap: true) {
+            let start = prefix.utf8.index(lineStart, offsetBy: line[..<body.lowerBound].utf8.count)
+            range = start..<prefix.utf8.index(start, offsetBy: line[body].utf8.count)
+        } else if let start = prefix.firstIndex(where: { !$0.isWhitespace }) {
+            let block = trimmed.split(whereSeparator: \.isNewline)
+            let body: String
+            if block.allSatisfy({ $0.hasPrefix("> ") }) {
+                body = block.map { $0.dropFirst(2) }.joined(separator: "\n")
+            } else {
+                body = line
+            }
+            guard let visible = visibleProse(body), matchesDisplay(unwrappedQuote(visible) ?? visible, quote, allowsPDFWordWrap: true) else { return nil }
+            range = (body == line ? lineStart : start)..<end
+        } else { return nil }
+        let literal = String(prefix[range])
+        let pattern = "(?<![\\p{L}\\p{M}])" + NSRegularExpression.escapedPattern(for: String(old)) + "(?![\\p{L}\\p{M}])"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let occurrences = regex.matches(in: literal, range: NSRange(literal.startIndex..., in: literal))
+        guard occurrences.count == 1, let match = occurrences.first, let word = Range(match.range, in: literal) else { return nil }
+        let lower = prefix[..<range.lowerBound].utf8.count + literal[..<word.lowerBound].utf8.count
+        return (lower..<(lower + literal[word].utf8.count), String(new))
+    }
+
     static func appendedQuoteBytes(in suffix: String, displaying original: String, allowsPDFWordWrap: Bool) -> Int {
         guard let match = appendedQuotation.firstMatch(in: suffix, range: NSRange(suffix.startIndex..., in: suffix)),
               let range = Range(match.range, in: suffix), let copy = literal(in: match, text: suffix),
@@ -226,6 +439,18 @@ enum ReadingQuotedCitation {
     }
 
     private static let inlineQuotation = try! NSRegularExpression(pattern: quoteBody)
+    private static let followingGloss = try! NSRegularExpression(pattern:
+        #"(?i)^[ \t]*(?:（[^（）]{1,160}）|\([^()]{1,160}\)|[，,：:—–][ \t]*(?:即|也就是(?:说)?|意思是|意为|译[为作]|\b(?:that is|which means|meaning)\b)[ \t]*\S)"#)
+
+    private static func quotationWithGloss(in text: String) -> String? {
+        guard text.contains(where: { "“「『\"‘".contains($0) }), let plain = visibleProse(text) else { return nil }
+        let candidates = inlineQuotation.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)).compactMap { quote -> String? in
+            guard let range = Range(quote.range, in: plain), let literal = literal(in: quote, text: plain) else { return nil }
+            let tail = String(plain[range.upperBound...].prefix(162))
+            return followingGloss.firstMatch(in: tail, range: NSRange(tail.startIndex..., in: tail)) == nil ? nil : literal
+        }
+        return candidates.count == 1 ? candidates.first : nil
+    }
 
     private static func quotationCopies(_ value: String) -> [String] {
         guard let visible = visibleProse(value) else { return [] }
@@ -312,7 +537,7 @@ enum ReadingQuotedCitation {
         return String(inline.characters)
     }
 
-    private static func resolve(_ quote: String, in excerpts: [String], allowsPDFWordWrap: Bool) -> String? {
+    private static func resolve(_ quote: String, in excerpts: [String], allowsPDFWordWrap: Bool) -> [String]? {
         func part(_ text: String, in sources: [String]) -> String? {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             func matching(_ value: String) -> String? {
@@ -324,7 +549,7 @@ enum ReadingQuotedCitation {
             guard let visible = inlineText(trimmed), visible != trimmed else { return nil }
             return matching(visible)
         }
-        if let literal = part(quote, in: excerpts) { return literal }
+        if let literal = part(quote, in: excerpts) { return [literal] }
         // Explicit omissions may skip words inside one supplied fragment.
         // They never stitch together two pages or separately read excerpts.
         let marked = quote.replacingOccurrences(of: "…", with: "\u{1f}").replacingOccurrences(of: "...", with: "\u{1f}")
@@ -333,26 +558,22 @@ enum ReadingQuotedCitation {
             .split(separator: "\u{1f}").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !parts.isEmpty else { return nil }
         for fragment in excerpts {
-            var rest = fragment, first: String?
+            var rest = fragment
+            var verified: [String] = []
             for segment in parts {
                 guard let exact = part(segment, in: [rest]), let range = rest.range(of: exact, options: .literal) else {
-                    first = nil
                     break
                 }
-                if first == nil { first = exact }
+                verified.append(exact)
                 rest = String(rest[range.upperBound...])
             }
-            if let first { return first }
+            if verified.count == parts.count { return verified }
         }
         return nil
     }
 
-    private static func claims(in content: String) -> [Claim] {
-        guard content.contains("[unit:") else { return [] }
-        let marks = MarkdownReferenceLinks.unitCitationSpans(content)
-        guard !marks.isEmpty else { return [] }
+    private static func claims(in content: String, marks: [UnitMark], bytes: [UInt8]) -> [Claim] {
         let quoteMarks = MarkdownReferenceLinks.answerQuoteSpans(content)
-        let bytes = Array(content.utf8)
         func text(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
         func quotedText(_ range: Range<Int>, preceding unit: Range<Int>? = nil) -> String {
             // A quotation ID is its own citation, including inside a
@@ -403,7 +624,13 @@ enum ReadingQuotedCitation {
                     limit = next.range.upperBound
                     markIndex += 1
                 }
-                let prefix = body(quotedText(cursor..<mark.range.lowerBound, preceding: mark.range))
+                var preceding = quotedText(cursor..<mark.range.lowerBound, preceding: mark.range)
+                if links.count == 1, let opening = preceding.lastIndex(where: { $0 == "（" || $0 == "(" }),
+                   let wrapper = accompanyingLocator(after: cursor + preceding[..<opening].utf8.count, unit: mark.range, bytes: bytes),
+                   wrapper.upperBound > mark.range.upperBound {
+                    preceding = String(preceding[..<opening])
+                }
+                let prefix = body(preceding)
                 let range = NSRange(prefix.startIndex..<prefix.endIndex, in: prefix)
                 let withoutLocation = footer.stringByReplacingMatches(in: prefix, range: range, withTemplate: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -428,9 +655,17 @@ enum ReadingQuotedCitation {
                         .compactMap { literal(in: $0, text: withoutFooter) }
                     literals = embedded + (trailing.flatMap { embedded.contains($0) ? nil : [$0] } ?? [])
                 }
-                for literal in literals where !literal.contains("[doc:") && !literal.contains("[message:")
+                // An inline gloss can separate a quotation from its link.
+                // Upgrade that link only when a single such quote matches
+                // the cited, supplied text. Unmatched glosses stay prose.
+                let optionalQuote = literals.isEmpty && !quotedBlock ? quotationWithGloss(in: withoutFooter) : nil
+                let candidates = optionalQuote.map { [$0] } ?? literals
+                let inlinePrefix = !quotedBlock && block.isEmpty && literals.count == 1 && links.count == 1
+                    ? cursor..<mark.range.lowerBound : nil
+                for literal in candidates where !literal.contains("[doc:") && !literal.contains("[message:")
                     && literal.lazy.filter({ $0.isLetter || $0.isNumber }).prefix(6).count == 6 {
-                    claims.append(.init(line: index + 1, text: literal, marks: links))
+                    claims.append(.init(line: index + 1, text: literal, marks: links, requiresVerification: optionalQuote == nil,
+                                        inlinePrefix: inlinePrefix))
                 }
                 cursor = limit
                 block.removeAll()
@@ -456,9 +691,18 @@ enum ReadingQuotedCitation {
 
 extension ReadingQuerySession {
     func checkQuotedCitations(_ text: String, guide: Bool = false) -> ReadingQuotedCitation.Check {
-        var result = ReadingQuotedCitation.check(text, excerpts: sourceExcerpts, allowsPDFWordWrap: snapshot.sourceIsPDF, guide: guide)
+        // A repair packet may include a verified quote as well as its whole
+        // authorized unit. Use the full slice once when proving occurrences.
+        let excerpts = Dictionary(grouping: sourceExcerpts, by: { $0.0 }).flatMap { id, rows in
+            guard rows.count > 1, let source = snapshot.sourceSlice(id: id),
+                  let complete = rows.first(where: { source.text.utf8.elementsEqual($0.1.utf8) }) else { return rows }
+            return [complete]
+        }
+        var result = ReadingQuotedCitation.check(text, excerpts: excerpts, allowsPDFWordWrap: snapshot.sourceIsPDF,
+                                                guide: guide, canLink: canLinkAnswerQuote)
         if checksContextualQuotations, guide || result.issues.isEmpty {
-            result.issues += ReadingQuotedCitation.contextualIssues(in: text, excerpts: sourceExcerpts, allowsPDFWordWrap: snapshot.sourceIsPDF)
+            let shared = knowledgeChatMaterial?.selectedSources?.map { ($0.id, $0.source.text) } ?? []
+            result.issues += ReadingQuotedCitation.contextualIssues(in: text, excerpts: excerpts + shared, allowsPDFWordWrap: snapshot.sourceIsPDF)
         }
         return result
     }

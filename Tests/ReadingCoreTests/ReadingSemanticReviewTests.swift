@@ -162,7 +162,7 @@ final class ReadingSemanticReviewTests: XCTestCase {
         try session.retainAnswerQuote(proof)
         let id = String(marker.dropFirst().dropLast())
         let checked = try XCTUnwrap(ReadingSemanticReview.packet(draft: "The report locates this on PDF page 26.\n\(marker)", session: session))
-        XCTAssertTrue(checked.text.contains("软件阅读位置：第 26 页"))
+        XCTAssertTrue(checked.text.contains("软件阅读位置：PDF 第 26 页"))
         XCTAssertTrue(checked.text.contains("Printed page 11"))
         XCTAssertTrue(checked.text.contains("【已核原句 \(marker) · [unit:field-report]】\n" + excerpt))
         XCTAssertEqual(checked.fragments[id], [excerpt])

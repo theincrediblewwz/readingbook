@@ -255,11 +255,24 @@ public enum ReadingExperienceRuntime {
                   let exact = NativeQuoteRangeMatcher.range(of: proof.quote, in: found.text as NSString) else { return nil }
             unit = found; original = exact
         }
-        guard !project.sourceHash.isEmpty, NSMaxRange(local) <= original.length,
+        return excerptAnchor(quote, local: local, original: original, unit: unit, sourceHash: project.sourceHash)
+    }
+
+    /// A source selected for comparison was already resolved before the request.
+    static func excerptAnchor(_ quote: String, within anchor: SourceAnchor, unit: SourceUnit) -> SourceAnchor? {
+        guard anchor.unitID == unit.id, let start = anchor.utf16Location, let length = anchor.utf16Length,
+              let local = NativeQuoteRangeMatcher.range(of: quote, in: anchor.quote as NSString) else { return nil }
+        return excerptAnchor(quote, local: local, original: NSRange(location: start, length: length),
+                             unit: unit, sourceHash: anchor.sourceHash)
+    }
+
+    private static func excerptAnchor(_ quote: String, local: NSRange, original: NSRange, unit: SourceUnit, sourceHash: String) -> SourceAnchor? {
+        guard !sourceHash.isEmpty, original.location >= 0, original.location <= unit.text.utf16.count,
+              original.length <= unit.text.utf16.count - original.location, NSMaxRange(local) <= original.length,
               let range = Range(NSRange(location: original.location + local.location, length: local.length), in: unit.text),
               unit.text[range].utf8.elementsEqual(quote.utf8) else { return nil }
         let (prefix, suffix) = anchorContext(for: range, in: unit.text)
-        return try? createAnchor(sourceHash: project.sourceHash, unit: unit, quote: quote, prefix: prefix, suffix: suffix)
+        return try? createAnchor(sourceHash: sourceHash, unit: unit, quote: quote, prefix: prefix, suffix: suffix)
     }
 
     /// Prepared only for one immutable source unit. It shares the source hash,

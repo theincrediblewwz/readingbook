@@ -262,9 +262,9 @@ final class MarkdownReferenceLinksTests: XCTestCase {
         func render(_ source: String) -> String {
             MarkdownReferenceLinks.render(source, bookID: "b", project: project)
         }
-        let page = "[第 383 页](readingbook://book/b/unit/page-a)"
+        let page = "[PDF 第 383 页](readingbook://book/b/unit/page-a)"
         XCTAssertEqual(render("见[第383页][unit:page-a]。"), "见\(page)。")
-        XCTAssertEqual(render("[unit:page-a][unit:page-b]"), "\(page)[第 384 页](readingbook://book/b/unit/page-b)")
+        XCTAssertEqual(render("[unit:page-a][unit:page-b]"), "\(page)[PDF 第 384 页](readingbook://book/b/unit/page-b)")
         for literal in ["[标签][unit:missing]", "`[第383页][unit:page-a]`", "![图像][unit:page-a]",
                         "[标签][unit:page-a](https://example.test/source)",
                         "[外部参考][unit:page-a]\n\n[unit:page-a]: https://example.test/source"] {

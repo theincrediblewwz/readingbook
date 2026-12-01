@@ -70,6 +70,20 @@ extension AppStore {
         return pdfSessionPasswords[bookID]
     }
 
+    func checkingPDFQuoteImages(in message: ChatMessage, project: BookProject, repository: LibraryRepository) async throws -> String {
+        guard project.originalName.lowercased().hasSuffix(".pdf"), !message.evidence.isEmpty,
+              message.content.contains("?quote=") else { return message.content }
+        let password = pdfPassword(for: project.id)
+        let file = await repository.sourceURL(for: project)
+        try Task.checkCancellation()
+        let worker = Task.detached(priority: .userInitiated) {
+            try PDFQuoteVisualReview.annotate(message, in: project, sourceURL: file, password: password)
+        }
+        let reviewed = await withTaskCancellationHandler(operation: { try? await worker.value }, onCancel: { worker.cancel() })
+        try Task.checkCancellation()
+        return reviewed ?? message.content
+    }
+
     /// Also receives successful unlocks from the native PDF viewer.
     func rememberPDFPassword(_ password: String, bookID: String) {
         guard password.count <= 1024, books.contains(where: { $0.id == bookID }) else { return }

@@ -9,7 +9,7 @@ const root = path.resolve(__dirname, '..');
 const resource = path.join(root, 'Sources/ReadingBook/Resources/Markdown');
 const renderer = path.join(resource, 'renderer.js');
 const vendor = path.join(resource, 'vendor/markdown-it/browser/markdown-it.umd.min.js');
-const context = { markdownit: require(vendor) };
+const context = { markdownit: require(vendor), katex: require(path.join(resource, 'vendor/katex/katex.min.js')) };
 vm.runInNewContext(fs.readFileSync(renderer, 'utf8'), context, { filename: renderer, timeout: 3000 });
 const render = context.ReadingBookMarkdown.renderHTML;
 const marker = '<!-- conversation-message: 00000000-0000-4000-8000-000000000031 -->';
@@ -27,6 +27,48 @@ function check(name, source, options, verify) {
 check('standalone-host-marker-hidden-prose-retained', '前文。\n\n' + marker + '\n\n后文 e\u0301 👩🏽‍💻。', {}, html => {
   assert(!html.includes('conversation-message')); assert(html.includes('前文。')); assert(html.includes('后文 e\u0301 👩🏽‍💻。'));
 });
+const uuid = '00000000-0000-4000-8000-000000000031';
+const comparisonMarker = '<!-- readingbook-comparison: ' + uuid + ' -->';
+const readerAnswerMarker = '<!-- readingbook-reader-answer: ' + uuid + '/' + uuid + ' -->';
+const savedDocument = ['## 1. 完整回答', '### 对应问题', '读者的问题', '### 回答内容',
+  '正文', '## 回答自己的标题', '继续读', marker].join('\n\n');
+check('saved-chat-question-and-answer-are-addressable', savedDocument, { readingContext: 'notes' }, html => {
+  assert(html.includes('data-reader-answer="saved/' + uuid + '"'));
+  assert(html.includes('data-reader-answer-block="saved/' + uuid + '">继续读'));
+  assert(!html.includes('conversation-message'));
+});
+check('a-fenced-saved-chat-is-only-an-example', ['~~~markdown', savedDocument, '~~~'].join('\n'),
+  { readingContext: 'notes' }, html => { assert(!html.includes('data-reader-answer=')); assert(html.includes('conversation-message')); });
+const answerDocument = ['## 书内追问', '### 原文引句', '> 原句正文里的公式 \\(x+1\\) 。',
+  '[书名 \\(1790\\)](readingbook://book/' + uuid + '/unit/u1)', '### 读者提问', '为什么？',
+  '### AI 解读', '**不能这么说。**这里容易误解。', readerAnswerMarker].join('\n\n');
+check('saved-reader-answer-identifies-section-and-renders-its-own-cjk-emphasis', answerDocument,
+  { readingContext: 'notes' }, html => {
+    assert(html.includes('data-reader-answer="' + uuid + '/' + uuid + '"'));
+    assert(html.includes('<strong>不能这么说。</strong>这里'));
+    assert(!html.includes('readingbook-reader-answer:'));
+  });
+check('saved-reader-source-title-keeps-literal-year-and-quoted-math', answerDocument,
+  { readingContext: 'notes' }, html => {
+    assert(html.includes('>书名 (1790)</a>'));
+    assert.equal((html.match(/class="math-inline"/g) || []).length, 1);
+  });
+check('ordinary-note-markdown-and-fenced-marker-stay-authored',
+  '**不能这么说。**这里仍是作者原稿。\n\n```\n' + answerDocument + '\n```',
+  { readingContext: 'notes' }, html => {
+    assert(html.includes('**不能这么说。**')); assert(!html.includes('data-reader-answer='));
+    assert(html.includes('readingbook-reader-answer:'));
+  });
+check('knowledge-note-displays-old-and-new-sections-without-host-markers',
+  ['## 对照追问', '旧回答', comparisonMarker, '## 书内追问', '新理解', readerAnswerMarker].join('\n\n'), {}, html => {
+    assert(html.includes('旧回答')); assert(html.includes('新理解'));
+    assert(!html.includes('readingbook-comparison')); assert(!html.includes('readingbook-reader-answer'));
+  });
+check('knowledge-marker-examples-and-malformed-ids-remain-readable',
+  ['`' + readerAnswerMarker + '`', '```\n' + comparisonMarker + '\n```', '<!-- readingbook-reader-answer: my-own-id -->'].join('\n\n'), {}, html => {
+    assert(html.includes('readingbook-reader-answer: ' + uuid + '/' + uuid));
+    assert(html.includes('readingbook-comparison: ' + uuid)); assert(html.includes('my-own-id'));
+  });
 check('adjacent-marker-interrupts-only-its-line', '前文。\n' + marker + '\n后文。', {}, html => {
   assert(!html.includes('conversation-message')); assert(html.includes('前文。')); assert(html.includes('后文。'));
 });

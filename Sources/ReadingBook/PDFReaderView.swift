@@ -32,6 +32,7 @@ struct PDFReaderView: NSViewRepresentable {
     var sourceDecorationRevision: Int?
     var sourcePageTexts: [Int: PDFPageSourceText]
     var focusedDecorationID: String?
+    var focusedScanRegion: PDFScanRegion?
     var onSourceDecorationTap: ((String) -> Void)?
     var onSourceSelection: ((SourceReadingSelection?) -> Void)?
     var onSourceDecorationHover: ((SourceReadingHover?) -> Void)?
@@ -77,6 +78,12 @@ struct PDFReaderView: NSViewRepresentable {
         self.noteMarginVisible = noteMarginVisible
         self.onQuotePositionNote = onQuotePositionNote; self.onReadingConversation = onReadingConversation
         self.notePlacements = notePlacements; self.onCreatePositionNote = onCreatePositionNote
+    }
+
+    func focusingScanRegion(_ region: PDFScanRegion?) -> Self {
+        var view = self
+        view.focusedScanRegion = region
+        return view
     }
 
     func makeNSView(context: Context) -> PDFReaderContainerView {
@@ -336,6 +343,9 @@ struct PDFReaderView: NSViewRepresentable {
     private var onSourceSelection: ((SourceReadingSelection?) -> Void)?
     private var onSourceDecorationHover: ((SourceReadingHover?) -> Void)?
     private var pendingQuote: (page: Int, quote: String, prefix: String?, suffix: String?, decoration: SourceReadingDecoration?)?
+    private var pendingScanRegion: (page: Int, bounds: CGRect)?
+    private var visibleScanRegion: (page: Int, bounds: CGRect)?
+    private var appliedScanRegionToken: Int?
     /// Navigation emphasis is not a user text selection. In particular, a
     /// remounted reader may restore a focused anchor while hover stays usable.
     private var quoteFocusHighlight: PDFSelection?
@@ -857,7 +867,8 @@ struct PDFReaderView: NSViewRepresentable {
             // A page echoed by our own scroll callback acknowledges a native
             // scroll. Do not snap it back to the page top on the SwiftUI update.
             // The PDF may already have scrolled farther before that echo arrives.
-            let isAcknowledgement = navigationToken == lastParentNavigationToken
+            let explicitNavigation = navigationToken != lastParentNavigationToken
+            let isAcknowledgement = !explicitNavigation
                 && lastCallback?.token == navigationToken && lastCallback?.page == requestedPage
             lastParentPage = requestedPage; lastParentNavigationToken = navigationToken; sourcePage = requestedPage
             lastCallback = nil
@@ -865,6 +876,13 @@ struct PDFReaderView: NSViewRepresentable {
                 allowsSearchAutoNavigation = false
                 invalidateNavigation()
                 if let requestedPage { navigate(to: requestedPage, notifyParent: false) }
+                // An explicit return to the same citation has a new navigation
+                // token even if SwiftUI coalesces the old and new anchor IDs.
+                // Its freshly cleared highlight needs to be located again.
+                if explicitNavigation, input.focusedDecorationID != nil {
+                    appliedSourceDecorationFocusID = nil
+                    appliedSourceDecorationProofIdentity = nil
+                }
             }
         }
         if document?.isLocked == true, let password = input.password, !password.isEmpty,
@@ -888,6 +906,15 @@ struct PDFReaderView: NSViewRepresentable {
             appliedSourceDecorationFocusID = nil; appliedSourceDecorationProofIdentity = nil; pendingQuote = nil
         }
         focusSourceDecorationIfReady()
+        if let region = input.focusedScanRegion, region.page == requestedPage, appliedScanRegionToken != navigationToken,
+           let document, !document.isLocked, let page = document.page(at: region.page - 1),
+           let raw = page.pageRef, let geometry = PDFScanPageGeometry(raw) {
+            appliedScanRegionToken = navigationToken
+            navigate(to: region.page, notifyParent: false)
+            pendingScanRegion = (region.page, geometry.pdfBounds(of: region))
+        } else if input.focusedScanRegion == nil {
+            appliedScanRegionToken = nil
+        }
         refreshControls()
         if pendingNavigation == nil, pendingWorkspaceMemory != nil, document?.isLocked == false { restoreWorkspaceDestination() }
     }
@@ -897,7 +924,7 @@ struct PDFReaderView: NSViewRepresentable {
         if !editingAnnotationSheet { closeAnnotationPanel() }
         pdfView.cancelNotePlacement()
         clearSourceDecorations(); resetQuoteCache(); sourceDecorationFocusID = nil; appliedSourceDecorationFocusID = nil; appliedSourceDecorationProofIdentity = nil; pendingQuote = nil
-        invalidateNavigation(); installingDocument = true
+        invalidateNavigation(); appliedScanRegionToken = nil; installingDocument = true
         defer { installingDocument = false }
         allowsSearchAutoNavigation = false; lastCallback = nil
         dismissSearch(restoreFocus: false)
@@ -1116,6 +1143,8 @@ struct PDFReaderView: NSViewRepresentable {
         pendingNoteWidthTransition = false; clearNoteWidthTransition()
         awaitingSourceFocusProof = false
         navigationRequestID &+= 1; pageObservationID &+= 1; pendingNavigation = nil; pendingQuote = nil
+        pendingScanRegion = nil
+        if visibleScanRegion != nil { visibleScanRegion = nil; sourceCanvas.needsDisplay = true }
     }
 
     private func position(at page: PDFPage, landing: PageLanding = .start) {
@@ -1180,6 +1209,14 @@ struct PDFReaderView: NSViewRepresentable {
         }
         if let quote = pendingQuote, quote.page == pending.page {
             pendingQuote = nil; applyQuoteFocus(on: quote.page, quote: quote.quote, prefix: quote.prefix, suffix: quote.suffix, decoration: quote.decoration)
+        }
+        if let region = pendingScanRegion, region.page == pending.page, let page = document?.page(at: region.page - 1) {
+            pendingScanRegion = nil
+            visibleScanRegion = region
+            let inset = 18 / max(0.1, pdfView.scaleFactor)
+            let context = region.bounds.insetBy(dx: -inset, dy: -inset).intersection(page.readingSourceBounds(for: .cropBox))
+            pdfView.go(to: context, on: page)
+            sourceCanvas.needsDisplay = true
         }
         if pending.notifyParent { schedulePageCallback(pending.page) }
         else { lastEmittedPage = pending.page }
@@ -2854,6 +2891,17 @@ struct PDFReaderView: NSViewRepresentable {
     }
     private func drawSourceDecorations(in dirty: CGRect) {
         guard let document, !document.isLocked else { return }
+        if let region = visibleScanRegion, let page = document.page(at: region.page - 1) {
+            let rect = sourceCanvas.convert(pdfView.convert(region.bounds, from: page), from: pdfView)
+            if rect.intersects(dirty) {
+                let outline = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
+                NSColor.systemBlue.withAlphaComponent(0.11).setFill()
+                outline.fill()
+                NSColor.systemBlue.withAlphaComponent(0.9).setStroke()
+                outline.lineWidth = 1.7
+                outline.stroke()
+            }
+        }
         for number in lastVisiblePages {
             guard let page = document.page(at: number - 1), let cache = sourceGeometryPages[number] else { continue }
             let dirtyInPDF = sourceCanvas.convert(dirty.insetBy(dx: -4, dy: -4), to: pdfView)

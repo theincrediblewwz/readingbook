@@ -111,15 +111,19 @@ struct WorkspaceView: View {
                 topIslands(width: geometry.size.width).padding(.top, ReadingLayout.workspaceToolbarTopInset).padding(.leading, 16).padding(.trailing, 24)
                     .allowsHitTesting(!hasWorkspaceOverlay && store.positionNoteRequest == nil)
                     .opacity(hasWorkspaceOverlay ? 0 : 1).accessibilityHidden(hasWorkspaceOverlay)
-                if store.book != nil, store.route != "library", store.route != "query",
+                if store.book != nil, store.route != "library", store.route != "query", store.route != "knowledgeLibrary",
                    store.route == "reader" || store.readingCompanionVisible || companionOpened || floatingDock.attachments["panel.reader.companion"] != nil {
                     readingCompanion(in: geometry).zIndex(4)
                 }
                 if (store.book?.smartReading != nil || store.hasBackgroundReadingProgress || store.hasPendingWorkbenchLayout || (store.aiProgress.isRunning && store.aiProgress.bookID == store.bookID && store.aiProgress.libraryRoot == store.libraryRootURL) || (store.isCompanionGenerating && store.companionProgress.bookID == store.bookID && store.companionProgress.libraryRoot == store.libraryRootURL) || (store.isQueryBusy && store.queryProgressState.value.bookID == store.bookID && store.queryProgressState.value.libraryRoot == store.libraryRootURL) || (store.isSummaryRequestRunning && store.summaryProgressState.value.bookID == store.bookID && store.summaryProgressState.value.libraryRoot == store.libraryRootURL)) && !store.storageState.working && !hasWorkspaceOverlay && !navigationExpanded && store.route != "library" {
                     floatingProgress(in: geometry).zIndex(6)
                 }
-                if store.route == "reader" && store.book != nil && !hasWorkspaceOverlay {
-                    readingPosition(in: geometry).zIndex(5)
+                if !hasWorkspaceOverlay {
+                    readingPosition(in: geometry).zIndex(6.5)
+                }
+                if store.book != nil && store.route != "library" && !hasWorkspaceOverlay && !navigationExpanded
+                    && !store.isBusy && store.positionNoteRequest == nil {
+                    readerMemoryNotice(in: geometry).zIndex(5)
                 }
                 if let notes = store.notesPresentation, notes.matches(store) {
                     auxiliaryOverlay(notes, viewport: geometry.size).id(notes.id)
@@ -159,7 +163,10 @@ struct WorkspaceView: View {
             }
             .onChange(of: store.readingCompanionVisible) { _, visible in if visible { companionOpened = true } }
             .onChange(of: store.canReturnToEvidenceWorkbench) { _, visiting in if !visiting { showsCompanionDuringEvidenceVisit = false } }
-            .onChange(of: store.pdfNavigationToken) { _, _ in if store.canReturnToEvidenceWorkbench { showsCompanionDuringEvidenceVisit = false } }
+            .onChange(of: store.pdfNavigationToken) { _, _ in
+                if store.canReturnToEvidenceWorkbench { showsCompanionDuringEvidenceVisit = false }
+                if store.focusedPDFScanRegion != nil { readerShowsPDF = true }
+            }
             .onChange(of: store.readingCompanionRevealRequest) { _, request in
                 guard request != nil, store.route == "reader", !hasWorkspaceOverlay else { return }
                 if store.canReturnToEvidenceWorkbench { showsCompanionDuringEvidenceVisit = true }
@@ -175,6 +182,7 @@ struct WorkspaceView: View {
         .serviceProfileChangeConfirmation(store: store)
         .tint(Palette.accent)
         .focusedSceneValue(\.readerFindAction, readerFindAction)
+        .task(id: store.libraryRootURL) { await store.refreshReaderMemory() }
     }
 
     /// Keep the live conversation above both canvases. Opening a source page
@@ -235,6 +243,10 @@ struct WorkspaceView: View {
             case .cover(let request): BookCoverCropView(request: request, close: { closeSheet(.cover(request)) },
                 previewWidth: min(320, max(180, min(detailWidth - 88, (workspaceHeight - 180) * 0.78)))).environmentObject(store)
             case .workbenchPack(let request): WorkbenchPackSheet(request: request, close: { closeSheet(.workbenchPack(request)) }).environmentObject(store)
+            case .scanReview(let request):
+                PDFScanReviewSheet(request: request, availableWidth: max(350, detailWidth),
+                                   maximumPreviewHeight: min(610, max(230, workspaceHeight - 205)),
+                                   activity: store.pdfReviewActivity).environmentObject(store)
             }
         }
         .onChange(of: modalSignature) { _, _ in reconcileSheet() }
@@ -248,7 +260,10 @@ struct WorkspaceView: View {
         }
         .onChange(of: store.activeAuxiliaryPresentation?.id) { _, id in
             if let pendingSearchResultOwner, pendingSearchResultOwner.id != id { clearPendingSearchResult() }
-            if id != nil { dismissNavigationPickers(); readerPopover = nil; navigationExpanded = false; bookPopover = false; servicePopover = false; store.queryAllowsOrganizing = false }
+            if id != nil {
+                dismissNavigationPickers(); readerPopover = nil; navigationExpanded = false; bookPopover = false; servicePopover = false
+                if store.activeAuxiliaryPresentation?.kind != .readerMemoryOptions { store.queryAllowsOrganizing = false }
+            }
         }
         .onChange(of: store.isSavingDocument) { _, saving in if !saving { reconcileSheet() } }
         .onChange(of: resolvingNavigation) { _, resolving in if !resolving { reconcileSheet() } }
@@ -342,20 +357,28 @@ struct WorkspaceView: View {
         guard let unit = store.selectedUnit, let count = store.book?.units.count, count > 0 else { return 0 }
         return min(100, max(0, Int((Double(unit.order + 1) / Double(count) * 100).rounded())))
     }
-    @ViewBuilder private func readingPosition(in geometry: GeometryProxy) -> some View {
+    private func readingPosition(in geometry: GeometryProxy) -> some View {
         let global = geometry.frame(in: .global)
         let obstacles = chromeBounds.filter { $0.key != "reading-position" && $0.key != "window-drag" }.values.map { $0.offsetBy(dx: -global.minX, dy: -global.minY) }
+        let isReading = store.route == "reader" && store.book != nil
+        let quoteReviewTitle: String?
+        if viewingPDF, pdfController.isReady, let target = store.currentFocusedPDFQuoteReview,
+           pdfController.page == target.page, let book = store.book {
+            quoteReviewTitle = PDFQuoteReview.record(for: target, in: book) == nil ? "复核原句" : "查看复核"
+        } else { quoteReviewTitle = nil }
+        return WorkspaceReadingStatus(activity: store.pdfReviewActivity, preparation: store.readingPreparationState,
+            viewport: geometry.size, obstacles: obstacles, isReading: isReading,
+            percentage: isReading && showReadingPosition ? positionPercent : nil,
+            quoteReviewTitle: quoteReviewTitle, openQuoteReview: store.openFocusedPDFQuoteReview)
+    }
+    @ViewBuilder private func readerMemoryNotice(in geometry: GeometryProxy) -> some View {
+        let global = geometry.frame(in: .global)
+        let obstacles = chromeBounds.filter { $0.key != "reader-memory" }.values.map { $0.offsetBy(dx: -global.minX, dy: -global.minY) }
         let area = CGRect(x: 16, y: 88, width: max(0, geometry.size.width - 32), height: max(0, geometry.size.height - 104))
-        let size = CGSize(width: showReadingPosition ? 78 : 24, height: 24)
-        if let frame = FloatingChromeGeometry.place(size: size, preferredOrigin: CGPoint(x: 20, y: geometry.size.height - 42), within: area, avoiding: obstacles) {
-            HStack(spacing: 0) {
-                if showReadingPosition {
-                    Text("\(positionPercent)%").font(.system(size: 12, weight: .regular, design: .monospaced)).foregroundStyle(.secondary).opacity(0.6)
-                        .frame(width: 50, height: 24).allowsHitTesting(false).accessibilityLabel("阅读位置 \(positionPercent)%")
-                }
-                ReadingPreparationStatusDot(state: store.readingPreparationState)
-            }.frame(width: size.width, height: size.height)
-                .workspaceChromeBounds("reading-position").position(x: frame.midX, y: frame.midY)
+        if let frame = FloatingChromeGeometry.place(size: CGSize(width: 126, height: 36),
+            preferredOrigin: CGPoint(x: 22, y: geometry.size.height - 97), within: area, avoiding: obstacles) {
+            ReaderMemoryNotice(session: store.readingMemory) { navigate("readerMemory") }
+                .workspaceChromeBounds("reader-memory").position(x: frame.midX, y: frame.midY)
         }
     }
     private func floatingProgress(in geometry: GeometryProxy) -> some View {
@@ -488,7 +511,7 @@ struct WorkspaceView: View {
     }
     private func captureAndFlushWorkspace() {
         NotificationCenter.default.post(name: Notification.Name("ReadingBookCaptureWorkspaceMemory"), object: nil)
-        store.flushWorkspaceMemory(); store.flushDocumentDraft()
+        store.flushWorkspaceMemory(); store.flushDocumentDraft(); store.flushKnowledgeFollowUpDraft()
     }
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -502,6 +525,9 @@ struct WorkspaceView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 5) {
                     routeButton("书库", icon: "books.vertical", route: "library")
+                    routeButton("跨书知识库", icon: KnowledgeWorkspaceView.icon, route: "knowledgeLibrary")
+                    routeButton("阅读记忆", icon: "brain", route: "readerMemory")
+                        .accessibilityIdentifier("workspace-open-reader-memory")
                     if store.book != nil {
                         Divider().padding(.vertical, 8)
                         routeButton("原文阅读", icon: "book.pages", route: "reader")
@@ -559,7 +585,7 @@ struct WorkspaceView: View {
             transferPickerOwner = WorkspacePickerOwner(store: store)
         } label: { WorkspacePickerEntryLabel(title: "导入与导出", icon: "square.and.arrow.up", expanded: transferPickerOwner != nil) }
             .buttonStyle(ReadingQuietButtonStyle()).disabled(!navigationPickerEnabled)
-            .help(store.editorDirty ? "先保存当前笔记草稿，再导入或导出。" : "导入书籍、导入书项目，或导出完整书项目")
+            .help(store.editorDirty ? "先保存当前笔记草稿，再导入或导出。" : "导入书籍或转移单册书项目。跨书知识库可从设置导出完整备份。")
             .popover(item: $transferPickerOwner, arrowEdge: .trailing) { owner in
                 WorkspaceTransferPicker(width: navigationPickerWidth, maximumHeight: navigationPickerHeight, enabled: navigationPickerEnabled,
                     hasBook: store.book != nil, close: { closeTransferPicker(owner) }, select: { selectTransfer($0, owner: owner) })
@@ -606,7 +632,7 @@ struct WorkspaceView: View {
     }
     private var componentViews: [ViewDefinition] { WorkspaceComponentRegistry.shared.navigationViews(store.enabledViews) }
     private var navigationContentHeight: CGFloat {
-        let rows = store.book == nil ? 6 : 10
+        let rows = store.book == nil ? 7 : 11
         let components = store.book == nil ? 0 : CGFloat(componentViews.count) * 53 + 42
         let add = store.book != nil ? CGFloat(53) : 0
         return 56 + CGFloat(rows) * 53 + (store.book == nil ? 26 : 52) + components + add
@@ -679,7 +705,7 @@ struct WorkspaceView: View {
             HStack(spacing: 2) {
                 DockIconButton(title: navigationExpanded ? "收起导航" : "展开导航", icon: "sidebar.left", isSelected: navigationExpanded) {
                     withAnimation(ReadingMotion.animation(reduce: reduceMotion)) { navigationExpanded.toggle(); bookPopover = false; servicePopover = false; readerPopover = nil }
-                }
+                }.padding(.leading, 4)
                 if store.route == "reader", store.book != nil {
                     DockIconButton(title: "阅读导航：目录、缩略图与书签", icon: "book.pages", isSelected: readerPopover == .navigation || readerOutline || pdfController.thumbnailsVisible) {
                         if readerOutline || pdfController.thumbnailsVisible {
@@ -692,25 +718,44 @@ struct WorkspaceView: View {
                 DockDivider()
                 Button { bookPopover.toggle(); servicePopover = false; navigationExpanded = false; readerPopover = nil } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "book.closed").foregroundStyle(Palette.accent)
+                        Image(systemName: store.route == "knowledgeLibrary" ? KnowledgeWorkspaceView.icon : "book.closed")
+                            .font(.system(size: 19, weight: .semibold)).foregroundStyle(.primary).frame(width: 23)
                         if store.route != "reader" {
                             Text(workspaceTitle).font(.system(size: 14, weight: .medium)).lineLimit(1).truncationMode(.middle).frame(width: min(limit, max(36, measured)), alignment: .leading)
                         }
                         Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                    }.padding(.horizontal, 10).frame(height: 44).contentShape(Capsule())
-                }.buttonStyle(ReadingQuietButtonStyle()).help("图书与工作区 · " + workspaceTitle).accessibilityLabel("图书与工作区菜单").accessibilityValue(workspaceTitle)
+                    }.padding(.leading, 10).padding(.trailing, 15)
+                }.buttonStyle(ReadingIslandEndButtonStyle(selected: bookPopover))
+                    .help("图书与工作区 · " + workspaceTitle).accessibilityLabel("图书与工作区菜单").accessibilityValue(workspaceTitle)
+                    .accessibilityIdentifier("workspace-book-menu")
                     .popover(isPresented: $bookPopover) {
                         if servicePopover {
                             ServiceSwitcherPanel(back: { servicePopover = false }, manage: { navigate("models") }, dismissForConfirmation: { servicePopover = false; bookPopover = false }).environmentObject(store)
                         } else { bookMenu }
                     }
-            }.padding(.horizontal, 4).readingGlass(radius: 24, interactive: true).fixedSize().workspaceChromeBounds("book")
+            }.readingGlass(radius: 24, interactive: true).fixedSize().workspaceChromeBounds("book")
             if store.canReturnToEvidenceWorkbench {
                 Button { store.returnToEvidenceWorkbench() } label: {
                     Label("返回工作台", systemImage: "chevron.left")
                         .font(.system(size: 13, weight: .medium)).padding(.horizontal, 12).frame(height: 44)
                 }.buttonStyle(ReadingQuietButtonStyle()).readingGlass(radius: 22, interactive: true)
                     .fixedSize().accessibilityIdentifier("workbench-evidence-return").workspaceChromeBounds("workbench-return")
+            } else if store.canReturnToKnowledge {
+                HStack(spacing: 0) {
+                    Button { store.returnToKnowledge() } label: {
+                        Label("返回知识库", systemImage: "chevron.left")
+                            .font(.system(size: 13, weight: .medium)).padding(.horizontal, 12).frame(height: 44)
+                    }.accessibilityIdentifier("knowledge-evidence-return")
+                    if let question = store.availableKnowledgeReaderQuestion {
+                        Divider().frame(height: 16)
+                        Button { store.startKnowledgeReaderQuestion() } label: {
+                            Image(systemName: "text.bubble").frame(width: 40, height: 44)
+                        }.help(question.focus.isScan ? "沿这处裁图继续聊" : "沿这句原文继续聊")
+                            .accessibilityLabel("沿这句聊").accessibilityIdentifier("knowledge-reader-continue")
+                            .disabled(!store.canStartQuery)
+                    }
+                }.buttonStyle(ReadingQuietButtonStyle()).readingGlass(radius: 22, interactive: true)
+                    .fixedSize().workspaceChromeBounds("workbench-return")
             }
             FrostWindowDragRegion().frame(minWidth: 12, maxWidth: .infinity).frame(height: 44).workspaceChromeBounds("window-drag")
             if showsObjectInspector {
@@ -719,7 +764,7 @@ struct WorkspaceView: View {
                         if let id = store.selectedObjectID { ObjectInspector(id: id, onClose: { compactInspector = false }).environmentObject(store).frame(width: 370).readingFittedHeight(minimum: 220, maximum: 520) }
                     }
             }
-            if store.book != nil && store.route != "library" {
+            if store.book != nil && store.route != "library" && store.route != "knowledgeLibrary" {
                 if store.activeComponentView != nil || store.enabledViews.contains(where: { $0.id == store.route }) {
                     ReadingComponentScopeControl().workspaceChromeBounds("component-scope")
                 }
@@ -728,7 +773,7 @@ struct WorkspaceView: View {
                 }
                 ReaderCompanionLauncher(active: store.readingCompanionVisible && !concealsCompanionForEvidence(width: width), action: toggleReadingCompanion)
                     .workspaceChromeBounds("primary")
-            } else {
+            } else if store.route != "knowledgeLibrary" {
                 Button { store.chooseBook() } label: { Label("导入书籍", systemImage: "plus").frame(minHeight: 34) }.buttonStyle(.borderedProminent).controlSize(.large).clipShape(Capsule()).disabled(store.isBusy).fixedSize().workspaceChromeBounds("primary")
             }
         }.frame(maxWidth: .infinity).readingGlassGroup()
@@ -782,6 +827,14 @@ struct WorkspaceView: View {
                 Divider().padding(.horizontal, 10).padding(.vertical, 4)
             }
             DockMenuRow(title: "书库", icon: "books.vertical") { bookPopover = false; navigate("library") }
+            DockMenuRow(title: "跨书知识库", icon: KnowledgeWorkspaceView.icon) { bookPopover = false; navigate("knowledgeLibrary") }
+                .accessibilityIdentifier("workspace-open-knowledge")
+            if store.route == "reader", let anchor = store.selectedSourceAnchor {
+                DockMenuRow(title: "将所选原文加入知识库…", icon: "quote.bubble") {
+                    bookPopover = false
+                    store.selectKnowledgeSource(anchor)
+                }.accessibilityIdentifier("workspace-knowledge-selected-source")
+            }
             Divider().padding(.horizontal, 10).padding(.vertical, 4)
             DockMenuRow(title: "AI 服务", icon: "slider.horizontal.3", detail: store.serviceName.isEmpty ? "尚未配置" : store.serviceName) { servicePopover = true }
             if store.book != nil {
@@ -799,6 +852,7 @@ struct WorkspaceView: View {
     private var workspaceTitle: String {
         switch store.route {
         case "library": return "书库"
+        case "knowledgeLibrary": return "知识库"
         case "models": return "模型设置"
         case "plugins": return "插件与组件"
         case "trash": return "回收站"
@@ -891,6 +945,19 @@ struct WorkspaceView: View {
                     onNavigateToResult: { requestNavigation(.searchResult(owner.id)) })
             } else if owner.kind == .trash {
                 LibraryTrashView(embedded: true, onClose: { requestNavigation(.dismissAuxiliary(owner.id)) })
+            } else if owner.kind == .readerMemory {
+                ReaderMemoryPanel(session: store.readingMemory, onClose: { requestNavigation(.dismissAuxiliary(owner.id)) })
+            } else if owner.kind == .readerMemoryOptions {
+                ChatReaderMemoryOptions(memory: store.readingMemory, listHeightLimit: min(300, max(90, viewport.height - 220)),
+                    onClose: { requestNavigation(.dismissAuxiliary(owner.id)) },
+                    openOrigin: { source in
+                        guard WorkspaceAuxiliaryNavigation.commit(.dismissAuxiliary(owner.id), store: store) else { return }
+                        Task { @MainActor in
+                            await Task.yield()
+                            guard owner.matches(store), !store.hasWorkspaceAuxiliary else { return }
+                            await store.openReaderMemorySource(source)
+                        }
+                    })
             } else {
                 DocumentEditorView(embedded: true, active: store.auxiliaryPresentation == nil && managementRoute == nil, onClose: { requestNavigation(.dismissAuxiliary(owner.id)) })
             }
@@ -1013,8 +1080,20 @@ struct WorkspaceView: View {
                 Divider().padding(.horizontal, 10)
                 DockMenuRow(title: "问所选内容", icon: "bubble.left") { readerPopover = nil; store.askAboutReadingContext() }
                 DockMenuRow(title: "把选段写成笔记", icon: "text.badge.plus") { readerPopover = nil; store.noteSelectedSource() }.disabled(store.isBusy)
+                if let anchor = store.selectedSourceAnchor {
+                    DockMenuRow(title: "将选段加入知识库…", icon: "quote.bubble") {
+                        readerPopover = nil
+                        store.selectKnowledgeSource(anchor)
+                    }
+                }
             }
             if store.sourceFileURL?.pathExtension.lowercased() == "pdf" {
+                if viewingPDF, pdfController.isReady {
+                    DockMenuRow(title: "框选扫描原文…", icon: "viewfinder") {
+                        readerPopover = nil
+                        store.beginPDFScanReview(page: pdfController.page)
+                    }.accessibilityIdentifier("pdf-scan-review-menu")
+                }
                 DockMenuRow(title: "识别页面…", icon: "viewfinder") { readerPopover = nil; store.showingOCR = true }.disabled(store.isBusy)
             }
             Divider().padding(.horizontal, 10)
@@ -1027,7 +1106,7 @@ struct WorkspaceView: View {
     }
     private var modalSignature: String {
         "\(store.showingSettings)|\(store.showingOCR)|\(store.showingTrash)|\(store.showingPlugins)|\(store.showingLibrarySearch)|\(store.pdfPasswordRequest?.id.uuidString ?? "")|\(store.pdfPasswordRequest?.message ?? "")|\(store.bookCoverCropRequest?.id.uuidString ?? "")"
-            + "|\(store.workbenchPackRequest?.id.uuidString ?? "")"
+            + "|\(store.workbenchPackRequest?.id.uuidString ?? "")|\(store.pdfScanReviewRequest?.id.uuidString ?? "")"
     }
     private var sheetBinding: Binding<WorkspaceSheet?> {
         Binding(get: { activeSheet }, set: { value in
@@ -1055,11 +1134,14 @@ struct WorkspaceView: View {
             if store.bookCoverCropRequest?.id == request.id { store.bookCoverCropRequest = nil }
         case .workbenchPack(let request):
             if store.workbenchPackRequest?.id == request.id { store.workbenchPackRequest = nil }
+        case .scanReview(let request):
+            if store.pdfScanReviewRequest?.id == request.id { store.pdfScanReviewRequest = nil }
         }
     }
     private func reconcileSheet() {
         guard !sheetClosing else { return }
         if let request = store.bookCoverCropRequest, !request.owner.matches(store) { store.bookCoverCropRequest = nil }
+        if let request = store.pdfScanReviewRequest, !request.owner.matches(store) { store.pdfScanReviewRequest = nil }
         if ["models", "plugins"].contains(managementRoute ?? "") && !store.showingSettings && !store.showingPlugins { managementRoute = nil }
         if let activeSheet {
             let supersededByPassword: Bool
@@ -1076,6 +1158,7 @@ struct WorkspaceView: View {
         if let request = store.pdfPasswordRequest { next = .password(request) }
         else if let request = store.bookCoverCropRequest { next = .cover(request) }
         else if let request = store.workbenchPackRequest, request.owner.matches(store) { next = .workbenchPack(request) }
+        else if let request = store.pdfScanReviewRequest { next = .scanReview(request) }
         else if store.showingSettings { guard store.finishWorkspaceNotesEditing() else { store.showingSettings = false; return }; managementRoute = "models"; return }
         else if store.showingOCR { next = .ocr }
         else if store.showingTrash {
@@ -1099,6 +1182,7 @@ struct WorkspaceView: View {
     }
     @ViewBuilder private var content: some View {
         if store.route == "library" { FrostLibraryView() }
+        else if store.route == "knowledgeLibrary" { KnowledgeWorkspaceView().id(store.libraryRootURL) }
         else if store.book == nil { WelcomeView().padding(.top, 88) }
         else if store.route == "reader" { ReaderWorkspaceView(showPDF: $readerShowsPDF, showOutline: $readerOutline, bookmarksOnly: $readerBookmarks, positionNotes: $positionNotes).id(store.bookID) }
         else if let component = WorkspaceComponentRegistry.shared.render(id: store.route) { component }
@@ -1159,6 +1243,7 @@ extension View {
 
 private enum WorkspaceSheet: Identifiable {
     case settings, ocr, plugins, password(PDFPasswordRequest), cover(BookCoverCropRequest), workbenchPack(WorkbenchPackRequest)
+    case scanReview(WorkspacePDFScanReview)
     var id: String {
         switch self {
         case .settings: return "settings"
@@ -1167,6 +1252,7 @@ private enum WorkspaceSheet: Identifiable {
         case .password(let request): return "password-\(request.id)"
         case .cover(let request): return "cover-\(request.id)"
         case .workbenchPack(let request): return "workbench-pack-\(request.id)"
+        case .scanReview(let request): return "scan-review-\(request.id)"
         }
     }
     @MainActor func isRequested(in store: AppStore) -> Bool {
@@ -1177,6 +1263,7 @@ private enum WorkspaceSheet: Identifiable {
         case .password(let request): return store.pdfPasswordRequest?.id == request.id
         case .cover(let request): return store.bookCoverCropRequest?.id == request.id && request.owner.matches(store)
         case .workbenchPack(let request): return store.workbenchPackRequest?.id == request.id && request.owner.matches(store)
+        case .scanReview(let request): return store.pdfScanReviewRequest?.id == request.id && request.owner.matches(store)
         }
     }
 }

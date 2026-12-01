@@ -4,6 +4,52 @@ import Foundation
 /// mathematics or ordinary Markdown links. Explicit doc/unit/message URL aliases
 /// are normalized through the same protected scanner. This is presentation-only.
 public enum MarkdownReferenceLinks {
+    /// A note may end inside a fenced code block. Close it at the old end of the document so the
+    /// reader's code keeps its formatting and newly appended text and citations remain readable.
+    static func appendSeparator(after markdown: String) -> String {
+        guard !markdown.isEmpty else { return "" }
+        let separator = markdown.hasSuffix("\n") ? "\n" : "\n\n"
+        guard markdown.contains("```") || markdown.contains("~~~") else { return separator }
+        var open: (marker: UInt8, count: Int)?
+        for line in markdown.split(whereSeparator: \.isNewline) {
+            _ = consumeFence(line, open: &open)
+        }
+        guard let open else { return separator }
+        return (markdown.hasSuffix("\n") ? "" : "\n") + String(decoding: Array(repeating: open.marker, count: open.count), as: UTF8.self) + "\n\n"
+    }
+
+    /// Consume a delimiter or a line inside a top-level fenced block.
+    static func consumeFence(_ line: Substring, open: inout (marker: UInt8, count: Int)?) -> Bool {
+        let inside = open != nil
+        let indent = line.prefix(while: { $0 == " " }).count
+        guard indent <= 3, let first = line.dropFirst(indent).first, first == "`" || first == "~" else { return inside }
+        let bytes = Array(line.utf8)
+        guard let fence = fenceMarker(bytes, start: indent) else { return inside }
+        let rest = bytes[fence.end...]
+        if let current = open {
+            if fence.marker == current.marker, fence.count >= current.count, rest.allSatisfy({ $0 == 9 || $0 == 32 }) { open = nil }
+        } else if fence.marker != 96 || !rest.contains(96) {
+            open = (fence.marker, fence.count)
+        }
+        return inside || open != nil
+    }
+
+    static func sourceQuotationURL(bookID: String, unitID: String, quote: String, anchor: SourceAnchor?) -> URL? {
+        var url = URLComponents()
+        url.scheme = "readingbook"; url.host = "book"; url.path = "/\(bookID)/unit/\(unitID)"
+        var fields: [URLQueryItem] = [.init(name: "quote", value: quote)]
+        if let anchor, let location = anchor.utf16Location, let length = anchor.utf16Length {
+            fields += [.init(name: "anchor", value: anchor.id), .init(name: "location", value: String(location)),
+                       .init(name: "length", value: String(length))]
+        }
+        url.queryItems = fields
+        return url.url
+    }
+
+    static func markdownDestination(_ url: URL) -> String {
+        url.absoluteString.replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29")
+    }
+
     public static func render(_ source: String, bookID: String, compact: Bool = false, labelForReference: ((String, String) -> String?)? = nil) -> String {
         guard !bookID.isEmpty else { return source }
         return transform(normalizedCitationURLs(source), bookID: bookID, compact: compact, labelForReference: labelForReference)
@@ -64,7 +110,7 @@ public enum MarkdownReferenceLinks {
         _ = transform(source, bookID: nil, compact: false, labelForReference: { _, _ in "" },
                       recordContextCitation: { kind, id in
             if kind == "document" { documents.insert(id) } else { messages.insert(id) }
-        }, recordLink: mayHaveDirectLink ? { destination in
+        }, recordLink: mayHaveDirectLink ? { _, _, destination in
             guard let target = destination.split(whereSeparator: \.isWhitespace).first,
                   let url = URLComponents(string: target.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))),
                   url.scheme?.lowercased() == "readingbook" else { return }
@@ -74,12 +120,42 @@ public enum MarkdownReferenceLinks {
         return (documents, messages, direct)
     }
 
-    static func answerQuoteSpans(_ source: String) -> [(range: Range<Int>, id: String)] {
-        guard source.contains("[quote:") else { return [] }
+    static func answerQuoteSpans(_ source: String, prefix: String = "quote:") -> [(range: Range<Int>, id: String)] {
+        guard source.contains("[" + prefix) else { return [] }
         var marks: [(Range<Int>, String)] = []
         _ = transform(source, bookID: nil, compact: false, labelForReference: { _, _ in "" },
-                      recordAnswerQuote: { marks.append(($0, $1)) })
+                      recordAnswerQuote: { marks.append(($0, $1)) }, answerQuotePrefix: prefix)
         return marks
+    }
+
+    struct UnitLink {
+        let range: Range<Int>
+        let label: Range<Int>
+        let unitID: String
+        let quote: String?
+        let url: URL
+    }
+
+    static func bookLinks(_ source: String, bookID: String? = nil, kind: String? = nil) -> [(range: Range<Int>, label: Range<Int>, id: String, url: URL)] {
+        guard source.contains("readingbook://book/") else { return [] }
+        var links: [(Range<Int>, Range<Int>, String, URL)] = []
+        let bytes = Array(source.utf8)
+        _ = transform(source, bookID: nil, compact: false, labelForReference: nil, recordLink: { range, label, destination in
+            guard bytes[range.lowerBound] == 91, range.lowerBound == 0 || bytes[range.lowerBound - 1] != 33,
+                  destination.hasPrefix("readingbook://book/"), let url = URLComponents(string: destination),
+                  let source = url.url else { return }
+            let path = url.path.split(separator: "/")
+            guard path.count == 3, bookID.map({ path[0] == $0 }) != false, kind.map({ path[1] == $0 }) != false else { return }
+            links.append((range, label, String(path[2]), source))
+        })
+        return links
+    }
+
+    static func unitLinks(_ source: String, bookID: String) -> [UnitLink] {
+        bookLinks(source, bookID: bookID, kind: "unit").map { link in
+            let quote = URLComponents(url: link.url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "quote" })?.value
+            return .init(range: link.range, label: link.label, unitID: link.id, quote: quote, url: link.url)
+        }
     }
 
     static func normalizedQuoteAliases(_ source: String) -> String {
@@ -134,13 +210,14 @@ public enum MarkdownReferenceLinks {
                                   plainEventLink: (title: [UInt8], destination: String)? = nil,
                                   recordUnitCitation: ((Range<Int>, String) -> Void)? = nil,
                                   recordContextCitation: ((String, String) -> Void)? = nil,
-                                  recordLink: ((String) -> Void)? = nil,
+                                  recordLink: ((Range<Int>, Range<Int>, String) -> Void)? = nil,
                                   recordAnswerQuote: ((Range<Int>, String) -> Void)? = nil,
-                                  normalizeCopiedPageLabels: Bool = false,
+                                  answerQuotePrefix: String = "quote:", normalizeCopiedPageLabels: Bool = false,
                                   normalizeQuoteAliases: Bool = false,
                                   compactQuoteLinksForModel: Bool = false, strippedNavigationKind: String? = nil, editedTitles: [String: String] = [:],
                                   displayNames: [String: String] = [:], originalForEvent: ((String) -> String?)? = nil,
-                                  arrowPrefix: [UInt8] = [], arrowDestination: ((String) -> (title: String, url: String)?)? = nil) -> String {
+                                  arrowPrefix: [UInt8] = [], arrowDestination: ((String) -> (title: String, url: String)?)? = nil,
+                                  updatePDFLocator: ((String, String) -> String?)? = nil) -> String {
         let bytes = Array(source.utf8)
         let mathClosers = MathCloserIndex(bytes)
         let backtickClosers = BacktickCloserIndex(bytes)
@@ -154,7 +231,7 @@ public enum MarkdownReferenceLinks {
             if label.starts(with: Array("unit:".utf8)) { kind = "unit"; prefix = 5 }
             else if label.starts(with: Array("doc:".utf8)) { kind = "document"; prefix = 4 }
             else if label.starts(with: Array("message:".utf8)) { kind = "message"; prefix = 8 }
-            else if recordAnswerQuote != nil, label.starts(with: "quote:".utf8) { kind = "quote"; prefix = 6 }
+            else if recordAnswerQuote != nil, label.starts(with: answerQuotePrefix.utf8) { kind = "quote"; prefix = answerQuotePrefix.utf8.count }
             else { return false }
             let id = label.dropFirst(prefix)
             return !id.isEmpty && id.allSatisfy(isIdentifier) && labelForReference?(kind, String(decoding: id, as: UTF8.self)) != nil
@@ -257,7 +334,10 @@ public enum MarkdownReferenceLinks {
             }
             if value == 60, !noAngleCloser {
                 if let end = bytes[(offset + 1)...].firstIndex(of: 62) {
-                    recordLink?(String(decoding: bytes[(offset + 1)..<end], as: UTF8.self))
+                    if let recordLink {
+                        let target = (offset + 1)..<end
+                        recordLink(offset..<(end + 1), target, String(decoding: bytes[target], as: UTF8.self))
+                    }
                     output.append(contentsOf: bytes[offset...end]); offset = end + 1; continue
                 }
                 noAngleCloser = true
@@ -331,10 +411,23 @@ public enum MarkdownReferenceLinks {
                 }
                 if after < bytes.count, bytes[after] == 40, let end = parenthesisEnds[after] {
                     let destination = bytes[(after + 1)..<end]
-                    recordLink?(String(decoding: destination, as: UTF8.self))
+                    if let recordLink {
+                        recordLink(offset..<(end + 1), (offset + 1)..<close, String(decoding: destination, as: UTF8.self))
+                    }
                     if let strippedNavigationKind, isNavigationLink(destination, kind: strippedNavigationKind) {
                         output.append(contentsOf: bytes[(offset + 1)..<close])
                         offset = end + 1; continue
+                    }
+                    if let updatePDFLocator, let bookID, !(offset > 0 && bytes[offset - 1] == 33),
+                       destination.starts(with: "readingbook://book/".utf8),
+                       let url = URLComponents(string: String(decoding: destination, as: UTF8.self)) {
+                        let path = url.path.split(separator: "/")
+                        if path.count == 3, path[0] == bookID, path[1] == "unit",
+                           let label = updatePDFLocator(String(path[2]), String(decoding: bytes[(offset + 1)..<close], as: UTF8.self)) {
+                            output.append(contentsOf: "[\(escapedLabel(label))](".utf8)
+                            output.append(contentsOf: destination); output.append(41)
+                            offset = end + 1; continue
+                        }
                     }
                     if compactQuoteLinksForModel, !(offset > 0 && bytes[offset - 1] == 33),
                        destination.starts(with: "readingbook://book/".utf8),
@@ -415,8 +508,8 @@ public enum MarkdownReferenceLinks {
                         output.append(contentsOf: normalized.utf8); offset = close + 1; continue
                     }
                 }
-                if let recordAnswerQuote, inside.starts(with: "quote:".utf8) {
-                    let id = String(decoding: inside.dropFirst(6), as: UTF8.self)
+                if let recordAnswerQuote, inside.starts(with: answerQuotePrefix.utf8) {
+                    let id = String(decoding: inside.dropFirst(answerQuotePrefix.utf8.count), as: UTF8.self)
                     if !id.isEmpty { recordAnswerQuote(offset..<(close + 1), id) }
                     output.append(contentsOf: bytes[offset...close]); offset = close + 1; continue
                 }
@@ -458,17 +551,28 @@ public enum MarkdownReferenceLinks {
     }
 
     public static func render(_ source: String, bookID: String, project: BookProject?, compact: Bool = false) -> String {
+        guard !bookID.isEmpty else { return source }
         // Build only an index that this answer actually needs. Repeated source
         // citations no longer linearly search the whole book for every label.
-        var unitLabels: [String: String]?, messageLabels: [String: String]?, documentLabels: [String: String]?
-        return render(source, bookID: bookID, compact: compact, labelForReference: { kind, id in
+        var units: [String: SourceUnit]?, pdfPages: PDFCitationPages?, messageLabels: [String: String]?, documentLabels: [String: String]?
+        let isPDF = project.map { URL(fileURLWithPath: $0.originalName).pathExtension.lowercased() == "pdf" } ?? false
+        func findUnit(_ id: String) -> SourceUnit? {
+            if units == nil {
+                units = Dictionary((project?.units ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            }
+            return units?[id]
+        }
+        func pdfLabel(_ page: Int) -> String? {
+            if pdfPages == nil { pdfPages = PDFCitationPages(units: project?.units ?? []) }
+            return pdfPages?.label(for: page)
+        }
+        func labelForReference(_ kind: String, _ id: String) -> String? {
             if kind == "unit" {
-                if unitLabels == nil {
-                    unitLabels = Dictionary((project?.units ?? []).map { unit in
-                        (unit.id, unit.page.map { "第 \($0) 页" } ?? (unit.chapter.isEmpty ? "原文" : unit.chapter))
-                    }, uniquingKeysWith: { first, _ in first })
+                guard let unit = findUnit(id) else { return nil }
+                if let page = unit.page {
+                    return isPDF ? pdfLabel(page) : "第 \(page) 页"
                 }
-                return unitLabels?[id]
+                return unit.chapter.isEmpty ? "原文" : unit.chapter
             }
             if kind == "message" {
                 if messageLabels == nil {
@@ -483,7 +587,23 @@ public enum MarkdownReferenceLinks {
                 return documentLabels?[id]
             }
             return nil
-        })
+        }
+        func updatePDFLocator(_ id: String, _ original: String) -> String? {
+            // Only relabel the app's old, plain page/line captions. Keep
+            // handwritten captions, other books, and the exact URL unchanged.
+            guard original.hasPrefix("第 "), let page = findUnit(id)?.page else { return nil }
+            let prefix = "第 \(page) 页"
+            let linePrefix = prefix + " · 行 "
+            if original != prefix {
+                guard original.hasPrefix(linePrefix) else { return nil }
+                let lines = original.dropFirst(linePrefix.count)
+                guard (1...20).contains(lines.count), lines.utf8.count <= 22,
+                      lines.allSatisfy({ "0123456789–".contains($0) }) else { return nil }
+            }
+            return pdfLabel(page).map { PDFCitationPages.updating(original, page: page, with: $0) }
+        }
+        return transform(normalizedCitationURLs(source), bookID: bookID, compact: compact, labelForReference: labelForReference,
+                         updatePDFLocator: isPDF ? updatePDFLocator : nil)
     }
 
     static func escapedLabel(_ value: String) -> String {

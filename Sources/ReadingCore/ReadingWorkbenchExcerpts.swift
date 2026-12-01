@@ -50,11 +50,11 @@ enum ReadingWorkbenchExcerpts {
             .filter { units.insert($0.proof.unitID).inserted }.prefix(limit).map(\.proof)
     }
 
-    static func rankedPassages(from evidence: [Evidence], matching title: String, relatedTerms: Set<String> = [])
+    static func rankedPassages(from evidence: [Evidence], matching title: String, relatedTerms: Set<String> = [], maximumCandidates: Int = 16)
         -> [(index: Int, proof: Evidence, score: Int)] {
-        let labelTerms = terms(normalized(title))
+        let labelTerms = passageTerms(in: title)
         var passages: [(index: Int, proof: Evidence, score: Int)] = []
-        for (index, proof) in evidence.prefix(16).enumerated() {
+        for (index, proof) in evidence.prefix(maximumCandidates).enumerated() {
             if let (fragment, score) = excerpt(of: proof, labelTerms: labelTerms, queryTerms: relatedTerms) {
                 passages.append((index, fragment, score))
             }
@@ -67,7 +67,7 @@ enum ReadingWorkbenchExcerpts {
         let text = String(proof.quote.prefix(12_000))
         guard !text.isEmpty else { return nil }
         func score(_ text: String) -> Int {
-            let words = terms(normalized(text))
+            let words = passageTerms(in: text)
             return 3 * words.intersection(labelTerms).count + words.intersection(queryTerms).count
         }
         if text.count <= 180 { return (proof, score(text)) }
@@ -95,6 +95,10 @@ enum ReadingWorkbenchExcerpts {
             if rank > bestScore || rank == bestScore && fragment.count < best.count { best = fragment; bestScore = rank }
         }
         return best.isEmpty ? nil : (.init(unitID: proof.unitID, quote: best), bestScore)
+    }
+
+    static func passageTerms(in text: String) -> Set<String> {
+        terms(normalized(text))
     }
 
     private static func normalized(_ text: String) -> String {

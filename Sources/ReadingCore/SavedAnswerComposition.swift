@@ -28,6 +28,7 @@ public struct SavedAnswerComposition: Sendable {
     public let suggestedTitle: String
     public let markdown: String
     public let evidence: [Evidence]
+    let selectedCitations: [KnowledgeCitation]
     public let linkedIDs: [String]
     public let messageIDs: [String]
     public let parts: [SavedAnswerPart]
@@ -44,6 +45,7 @@ public struct SavedAnswerComposition: Sendable {
 
         var ordered: [SavedAnswerPart] = [], sections: [String] = [], evidence: [Evidence] = [], linked = Set<String>()
         let units = Dictionary(uniqueKeysWithValues: project.units.map { ($0.id, $0) })
+        var selectedCitations: [KnowledgeCitation] = []
         var firstQuestion = ""
         for (number, answer) in matches.enumerated() {
             guard let part = wanted[answer.id], part.sourceContent == answer.content,
@@ -75,14 +77,83 @@ public struct SavedAnswerComposition: Sendable {
             var section = "## \(number + 1). \(label)\n\n### 对应问题\n\n\(question)\n\n### 回答内容\n\n\(content)\n\n<!-- conversation-message: \(answer.id) -->\n"
             let referenceHeading = part.kind == .fullAnswer ? "原回答的原文依据" : "原回答的原文依据（不代表摘录逐句引证）"
             var referenceLines: [String] = []
+            let bytes = Array(answer.content.utf8)
+            let preciseLinks = Dictionary(grouping: MarkdownReferenceLinks.unitLinks(answer.content, bookID: project.id)
+                .compactMap { link in link.quote.map { (Evidence(unitID: link.unitID, quote: $0), link) } }, by: \.0)
             for item in answer.evidence {
                 guard let unit = units[item.unitID], !item.quote.isEmpty,
                       unit.text.range(of: item.quote, options: .literal) != nil else { throw invalid("原回答存在失效的原文证据，保存已停止。") }
                 if !evidence.contains(item) { evidence.append(item) }
                 linked.insert(item.unitID)
-                referenceLines.append("- [\(unit.locator)](readingbook://book/\(project.id)/unit/\(item.unitID))\n\n" + item.quote.split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n"))
+                let links = preciseLinks[item, default: []].map(\.1)
+                if let link = links.first, links.allSatisfy({ $0.url == link.url }) {
+                    let label = String(decoding: bytes[link.label], as: UTF8.self)
+                    if part.kind == .renderedText || !content.contains(link.url.absoluteString) {
+                        referenceLines.append("- [\(label)](\(link.url.absoluteString))")
+                    }
+                } else {
+                    referenceLines.append("- [\(unit.locator)](readingbook://book/\(project.id)/unit/\(item.unitID))\n\n" + item.quote.split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n"))
+                }
             }
             if !referenceLines.isEmpty { section += "\n### \(referenceHeading)\n\n" + referenceLines.joined(separator: "\n\n") + "\n" }
+            let reviews = PDFQuoteReview.savedReferences(in: answer, book: project)
+                .filter { part.kind == .renderedText || !content.contains($0.url.absoluteString) }
+            if !reviews.isEmpty {
+                section += "\n### 已保存的读图复核\n\n"
+                for review in reviews {
+                    section += "- [\(review.title)](\(review.url.absoluteString))\n"
+                }
+            }
+            if let material = answer.knowledgeChatMaterial, let article = KnowledgeEntry.articleURL(material.entryID) {
+                if !material.text.isEmpty {
+                    section += "\n### 当时参考的旧理解\n\n[\(plainTextForMarkdown(material.entryTitle))](\(article.absoluteString))\n\n"
+                    section += KnowledgeReaderAnswerPreview.quotedMarkdown(material.text) + "\n"
+                }
+                if let prior = material.priorComparisons, !prior.isEmpty {
+                    section += "\n### 接着讨论的旧问答\n\n[\(plainTextForMarkdown(material.entryTitle))](\(article.absoluteString))\n"
+                    for turn in prior {
+                        section += "\n**\(plainTextForMarkdown(turn.question))**\n\n"
+                        section += KnowledgeReaderAnswerPreview.quotedMarkdown(turn.modelText) + "\n"
+                    }
+                }
+                if let attachments = material.selectedSources, !attachments.isEmpty {
+                    section += "\n### 提问时选用的出处\n"
+                    for attachment in attachments {
+                        let source = attachment.source
+                        try source.validateSavedSource()
+                        guard let url = source.url else { throw KnowledgeSourceProblem.positionChanged }
+                        if case .quotation(let citation) = source {
+                            if !selectedCitations.contains(citation) { selectedCitations.append(citation) }
+                            if citation.bookID == project.id {
+                                _ = try citation.resolve(in: project)
+                                let item = Evidence(unitID: citation.unitID, quote: citation.quote)
+                                if !evidence.contains(item) { evidence.append(item) }
+                                linked.insert(citation.unitID)
+                            }
+                        }
+                        let label = (source.isScan ? "裁图 · " : "") + source.bookTitle + " · " + source.locator
+                        section += "\n[\(plainTextForMarkdown(label))](\(MarkdownReferenceLinks.markdownDestination(url)))"
+                        if let origin = KnowledgeEntry.articleURL(attachment.choice.entryID) {
+                            section += " · [来源摘记](\(origin.absoluteString))"
+                        }
+                        section += "\n\n"
+                        section += KnowledgeReaderAnswerPreview.quotedMarkdown(source.text) + "\n"
+                    }
+                }
+                if let anchor = answer.knowledgeChatSourceAnchor {
+                    let source = try KnowledgeCitation(anchor: anchor, in: project)
+                    guard let url = KnowledgeFollowUpSource.quotation(source).url else {
+                        throw invalid("找不到这次提问选用的原句，请重新打开原书核对。")
+                    }
+                    if !selectedCitations.contains(source) { selectedCitations.append(source) }
+                    let item = Evidence(unitID: source.unitID, quote: source.quote)
+                    if !evidence.contains(item) { evidence.append(item) }
+                    linked.insert(source.unitID)
+                    section += "\n### 当时所选的原文\n\n"
+                    section += KnowledgeReaderAnswerPreview.quotedMarkdown(source.quote) + "\n\n"
+                    section += "[\(plainTextForMarkdown(source.locator))](\(MarkdownReferenceLinks.markdownDestination(url)))\n"
+                }
+            }
             let referencedDocuments = documentReferences(in: answer.content, project: project)
             if !referencedDocuments.isEmpty {
                 section += "\n### 原回答引用的文档\n\n"
@@ -105,7 +176,7 @@ public struct SavedAnswerComposition: Sendable {
         let wholeID = "answer-\(ordered[0].messageID)"
         let documentID = ordered.count == 1 && ordered[0].kind == .fullAnswer && legalID(wholeID) ? wholeID : "answer-selection-\(digest)"
         return SavedAnswerComposition(bookID: project.id, documentID: documentID, suggestedTitle: chosen, markdown: body,
-                                      evidence: evidence, linkedIDs: linked.sorted(), messageIDs: ordered.map(\.messageID), parts: ordered)
+                                      evidence: evidence, selectedCitations: selectedCitations, linkedIDs: linked.sorted(), messageIDs: ordered.map(\.messageID), parts: ordered)
     }
 
     private static func legalID(_ value: String) -> Bool {
@@ -115,6 +186,16 @@ public struct SavedAnswerComposition: Sendable {
         value.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "[", with: "\\[")
             .replacingOccurrences(of: "]", with: "\\]").replacingOccurrences(of: "#", with: "\\#")
+    }
+    static let markdownPunctuation = #"\`*_{}[]()#+-.!<>|~$&:"#
+
+    static func plainTextForMarkdown(_ value: String) -> String {
+        var escaped = ""
+        for character in value {
+            if markdownPunctuation.contains(character) { escaped.append("\\") }
+            escaped.append(character)
+        }
+        return escaped
     }
     private static func literalBlock(_ value: String) -> String {
         var fence = "```"

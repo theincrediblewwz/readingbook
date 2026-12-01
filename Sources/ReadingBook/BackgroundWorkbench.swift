@@ -172,6 +172,9 @@ struct BackgroundWorkbenchResult: Equatable {
                 var message = try await queryReader.completeWorkbenchReply(prepared?.reply ?? reply,
                     snapshot: prepared?.snapshot ?? output.snapshot, settings: requestSettings, apiKey: requestKey)
                 try Task.checkCancellation()
+                guard queryRunID == run, bookID == current.id, libraryRootURL == root,
+                      book?.sourceHash == current.sourceHash else { throw CancellationError() }
+                message.content = try await checkingPDFQuoteImages(in: message, project: current, repository: owner)
                 guard queryRunID == run, let base = book, base.id == current.id, libraryRootURL == root,
                       base.sourceHash == current.sourceHash, pendingBackgroundWorkbenchReply == reply else { throw CancellationError() }
                 message.readingContext = question.readingContext
@@ -187,6 +190,7 @@ struct BackgroundWorkbenchResult: Equatable {
                 }
                 guard queryRunID == run, bookID == current.id, libraryRootURL == root else { throw CancellationError() }
                 publish(committed)
+                reviewReaderMemory(bookID: committed.id, automatic: true)
                 finishWorkbenchReply(progress)
                 requestsUsed = await queryReader.requestCount
                 queryDisclosure = "已用本次保存回执和已读原文补写回答。"

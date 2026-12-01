@@ -124,13 +124,67 @@ struct ReadingQuietButtonStyle: ButtonStyle {
 
 /// Native Menu labels keep their intrinsic size and extraction semantics.
 struct ReadingHoverSurface: ViewModifier {
+    var radius: CGFloat = 10
     @State private var hovered = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.readingReduceMotion) private var reduceMotion
     func body(content: Content) -> some View {
-        content.background(Palette.accent.opacity(enabled && hovered ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        content.background {
+            ReadingGlassHighlight(shape: RoundedRectangle(cornerRadius: radius, style: .continuous),
+                                  strength: enabled && hovered ? 0.6 : 0)
+        }
             .onHover { hovered = $0 }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: hovered)
+    }
+}
+
+/// Tint and specular light both sit inside the parent glass material.
+struct ReadingGlassHighlight<Outline: InsettableShape>: View {
+    let shape: Outline
+    let strength: Double
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.readingReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let dark = scheme == .dark
+        let tint = Palette.accent.opacity(strength * (reduceTransparency ? 0.14 : 0.075))
+        let light = Color.white.opacity(strength * (dark ? 0.09 : 0.49))
+        shape.fill(tint)
+            .overlay {
+                if !reduceTransparency {
+                    shape.fill(LinearGradient(stops: [.init(color: light, location: 0),
+                        .init(color: .clear, location: 0.42), .init(color: light.opacity(0.30), location: 1)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+            }
+            .overlay {
+                shape.strokeBorder(LinearGradient(colors: [light, tint.opacity(0.74), light.opacity(0.42)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8)
+            }
+            .allowsHitTesting(false)
+    }
+}
+
+/// The terminal segment reaches the island's top, bottom and outer edge. The
+/// enclosing glass clips its trailing corners to the shared silhouette.
+struct ReadingIslandEndButtonStyle: ButtonStyle {
+    let selected: Bool
+    @State private var hovered = false
+    @Environment(\.readingReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let glow = enabled ? (configuration.isPressed ? 1.45 : selected ? (hovered ? 1.35 : 1) : hovered ? 1 : 0) : 0
+        configuration.label
+            .frame(height: ReadingLayout.controlHeight)
+            .background {
+                ReadingGlassHighlight(shape: UnevenRoundedRectangle(topLeadingRadius: 14, bottomLeadingRadius: 14),
+                                      strength: glow)
+            }
+            .opacity(enabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: glow)
     }
 }
 
@@ -145,14 +199,8 @@ struct ReadingToolbarButtonStyle: ButtonStyle {
             .font(.system(size: 15, weight: .medium))
             .padding(.horizontal, 10).frame(minWidth: ReadingLayout.controlHeight, minHeight: ReadingLayout.controlHeight)
             .background {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Palette.accent.opacity(configuration.isPressed ? (selected ? 0.24 : 0.18) : selected ? (hovered ? 0.20 : 0.14) : hovered ? 0.075 : 0))
-                    .padding(4)
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Palette.accent.opacity(selected ? 0.15 : 0), lineWidth: 0.7)
-                    .padding(4).allowsHitTesting(false)
+                ReadingGlassHighlight(shape: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                    strength: configuration.isPressed ? 1.85 : selected ? (hovered ? 1.65 : 1.30) : hovered ? 0.75 : 0).padding(4)
             }
             .foregroundStyle(selected ? Palette.accent : .primary)
             .opacity(enabled ? 1 : 0.42)

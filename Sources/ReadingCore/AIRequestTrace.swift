@@ -54,6 +54,7 @@ public struct AIRequestTrace: Equatable, Sendable {
     public let messages: [Message]
     public let toolNames: [String]
     public let omittedMessages: Int
+    public let readerMemory: ReaderMemoryRequestReceipt?
     public var retainedBytes: Int { messages.reduce(0) { $0 + $1.content.text.utf8.count } }
 
     static func capture(_ prepared: ProviderClient.Prepared, maximumBytes: Int = 262_144) -> Self? {
@@ -84,7 +85,7 @@ public struct AIRequestTrace: Equatable, Sendable {
             messages.append(Message(id: index, role: row["role"] as? String ?? "unknown", content: content))
         }
         let names = (body["tools"] as? [[String: Any]] ?? []).compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
-        return Self(messages: messages, toolNames: names, omittedMessages: omitted)
+        return Self(messages: messages, toolNames: names, omittedMessages: omitted, readerMemory: ReaderMemoryRequestReceipt.outgoing)
     }
 }
 

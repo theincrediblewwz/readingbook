@@ -26,7 +26,7 @@ public actor LibraryRepository {
     let rootURL: URL
     let files = FileManager.default
     private static let metadataLimit = 64 * 1_024 * 1_024
-    private static let documentLimit = 16 * 1_024 * 1_024
+    static let documentLimit = 16 * 1_024 * 1_024
     private static let packageLimit = 512 * 1_024 * 1_024
     private static let changePreviewLimit = 8 * 1_024 * 1_024
     private struct DocumentValidationStamp: Equatable {
@@ -150,7 +150,7 @@ public actor LibraryRepository {
 
     /// Canonical metadata after host-only caches have been merged. Callers
     /// publishing a saved result must use this returned value, not their draft.
-    func saveCanonicalProject(_ project: BookProject, generatedOutline: GeneratedBookOutline? = nil, originalBookOutline: BookChapterOutline? = nil, readerCollections: ReaderCollectionState? = nil, knowledgeUserEdits: KnowledgeUserEditState? = nil) throws -> BookProject {
+    func saveCanonicalProject(_ project: BookProject, generatedOutline: GeneratedBookOutline? = nil, originalBookOutline: BookChapterOutline? = nil, readerCollections: ReaderCollectionState? = nil, knowledgeUserEdits: KnowledgeUserEditState? = nil, pdfQuoteReviews: [PDFQuoteReviewRecord]? = nil) throws -> BookProject {
         let directory = try bookDirectory(project.id, mustExist: true)
         try recoverDocument(in: directory)
         let existing = try readProject(in: directory)
@@ -165,18 +165,32 @@ public actor LibraryRepository {
         var updated = try KnowledgeUserEditsRuntime.preserving(project, from: existing)
         if let knowledgeUserEdits { updated = project; updated.knowledgeUserEdits = knowledgeUserEdits }
         updated.aiRequestHistory = try AIRequestHistoryMerge.merge(proposed: project.aiRequestHistory, canonical: existing.aiRequestHistory)
+        updated.pdfQuoteReviews = pdfQuoteReviews ?? existing.pdfQuoteReviews
         updated.readerAnnotations = existing.readerAnnotations
         updated.generatedOutline = generatedOutline ?? existing.generatedOutline
         updated.originalBookOutline = originalBookOutline ?? existing.originalBookOutline
         updated.readerCollections = readerCollections ?? existing.readerCollections
+        // A background save based on an older book must not bring back a dismissed or accepted suggestion.
+        let settledEdits = Dictionary(existing.chats.compactMap { message -> (String, KnowledgeChatEdit)? in
+            guard let edit = message.knowledgeEditProposal, edit.status != .pending else { return nil }
+            return (message.id, edit)
+        }, uniquingKeysWith: { first, _ in first })
+        if !settledEdits.isEmpty {
+            for index in updated.chats.indices {
+                if let decision = settledEdits[updated.chats[index].id] { updated.chats[index].knowledgeEditProposal = decision }
+            }
+        }
         updated.coverImage = existing.coverImage
         updated.userTitle = existing.userTitle
         if let title = existing.userTitle { updated.title = title }
         // Only the explicit trash/restore API changes this canonical status. A stale reader
         // or editor window cannot silently revive a document through a routine save.
         let documentIndices = Dictionary(updated.documents.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        try requireRegisteredKnowledgeMounts(updated, existing: existing)
         for saved in existing.documents {
-            if let index = documentIndices[saved.id] { updated.documents[index].trashedAt = saved.trashedAt }
+            guard let index = documentIndices[saved.id] else { continue }
+            updated.documents[index].trashedAt = saved.trashedAt
+            updated.documents[index].sharedKnowledgeID = saved.sharedKnowledgeID
         }
         try ReadingKnowledgeRuntime.captureVersions(before: existing, in: &updated)
         try validate(updated)
@@ -257,7 +271,7 @@ public actor LibraryRepository {
         guard let record = stored.documents.first(where: { $0.id == document.id }), record.relativePath == document.relativePath else {
             throw ReadingError.invalid("此文档不属于当前书籍，或文档引用已改变。")
         }
-        let data = try readLimited(try documentURL(document, in: directory), limit: Self.documentLimit)
+        let data = try readLimited(try documentURL(record, in: directory), limit: Self.documentLimit)
         guard let markdown = String(data: data, encoding: .utf8) else { throw ReadingError.invalid("Markdown 不是有效 UTF-8，未用替换字符覆盖原文。") }
         return DocumentContentSnapshot(markdown: markdown, contentHash: try BookImporter.sha256(data))
     }
@@ -277,6 +291,7 @@ public actor LibraryRepository {
         updated.generatedOutline = existing.generatedOutline
         updated.originalBookOutline = existing.originalBookOutline
         updated.readerCollections = existing.readerCollections
+        updated.pdfQuoteReviews = existing.pdfQuoteReviews
         updated.coverImage = existing.coverImage
         updated.userTitle = existing.userTitle
         if let title = existing.userTitle { updated.title = title }
@@ -284,14 +299,20 @@ public actor LibraryRepository {
         // Index positions only: leave the original array intact so validation
         // still rejects duplicate proposed IDs instead of silently deduplicating.
         var documentIndices = Dictionary(updated.documents.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        try requireRegisteredKnowledgeMounts(updated, existing: existing)
         for saved in existing.documents {
-            if let index = documentIndices[saved.id] { updated.documents[index].trashedAt = saved.trashedAt }
+            if let index = documentIndices[saved.id] {
+                updated.documents[index].trashedAt = saved.trashedAt
+                updated.documents[index].sharedKnowledgeID = saved.sharedKnowledgeID
+            }
             else { documentIndices[saved.id] = updated.documents.count; updated.documents.append(saved) }
         }
         var record = document
         var previousMarkdownHash: String?
         if let previous = existing.documents.first(where: { $0.id == document.id }) {
-            guard previous.relativePath == document.relativePath else { throw ReadingError.invalid("不能通过保存正文改变文档路径。") }
+            guard previous.relativePath == document.relativePath, previous.sharedKnowledgeID == document.sharedKnowledgeID else {
+                throw ReadingError.invalid("笔记保存位置已变化，请保留草稿并重新打开。")
+            }
             guard previous.trashedAt == nil else { throw ReadingError.invalid("文档已在回收站，请先恢复后再编辑；原 Markdown 已保留。") }
             record.createdAt = previous.createdAt
             record.trashedAt = previous.trashedAt
@@ -303,7 +324,7 @@ public actor LibraryRepository {
             }
             previousMarkdownHash = expectedContentHash.lowercased()
         } else {
-            guard !files.fileExists(atPath: try documentURL(document, in: directory).path) else {
+            guard document.sharedKnowledgeID == nil, !files.fileExists(atPath: try documentURL(document, in: directory).path) else {
                 throw ReadingError.invalid("同名 Markdown 已存在但未登记；已保留文件，不会用新文档覆盖恢复资料。")
             }
         }
@@ -330,6 +351,50 @@ public actor LibraryRepository {
                                       markdownHash: try BookImporter.sha256(data), previousMarkdownHash: previousMarkdownHash, project: updated)
         try atomicWrite(encode(journal), to: marker)
         try recoverDocument(in: directory)
+        refreshReadableAfterCommit(id: updated.id)
+        return stampForPublication(updated)
+    }
+
+    private func requireRegisteredKnowledgeMounts(_ project: BookProject, existing: BookProject) throws {
+        let registered = Set(existing.documents.map(\.id))
+        guard project.documents.allSatisfy({ $0.sharedKnowledgeID == nil || registered.contains($0.id) }) else {
+            throw ReadingError.invalid("请使用摘记的保存位置将笔记加入知识库。")
+        }
+    }
+
+    func commitKnowledgeMount(_ document: DocumentRecord, in project: BookProject,
+                              replacing previous: DocumentRecord?, entry: KnowledgeEntry) throws -> BookProject {
+        let directory = try bookDirectory(project.id, mustExist: true)
+        let body = try documentURL(document, in: directory)
+        let existing = try readProject(in: directory)
+        guard document.sharedKnowledgeID == entry.id, entry.originBookID == existing.id,
+              entry.originDocumentID == document.id, project.sourceHash == existing.sourceHash,
+              existing.documents.first(where: { $0.id == document.id }) == previous else {
+            throw ReadingError.invalid("确认入口时书籍或笔记已变化，请重新打开。")
+        }
+        var legacyURL: URL?, legacyHash: String?
+        if let previous {
+            let oldURL = try documentURL(previous, in: directory)
+            let hash = try BookImporter.sha256(readLimited(oldURL, limit: Self.documentLimit))
+            let sharedHash = try BookImporter.sha256(readLimited(body, limit: Self.documentLimit))
+            guard hash == sharedHash || hash == entry.initialBodyHash else {
+                throw ReadingError.invalid("书内和知识库都存在不同的正文，请先另存两份内容，核对后重试。")
+            }
+            legacyURL = oldURL; legacyHash = hash
+        }
+        var updated = project
+        if let index = updated.documents.firstIndex(where: { $0.id == document.id }) {
+            updated.documents[index] = document
+        } else { updated.documents.append(document) }
+        try validate(updated)
+        try validatePackageFiles(updated, in: directory, strictContents: false, verifySourceHash: false)
+        try atomicWrite(encode(updated), to: child(directory, "project.json"))
+        // Retire the old body only after the mount is durable and only if no
+        // external editor has since changed those bytes.
+        if let legacyURL, let legacyHash, legacyURL != body,
+           (try? BookImporter.sha256(readLimited(legacyURL, limit: Self.documentLimit))) == legacyHash {
+            try? files.removeItem(at: legacyURL)
+        }
         refreshReadableAfterCommit(id: updated.id)
         return stampForPublication(updated)
     }
@@ -603,8 +668,11 @@ public actor LibraryRepository {
         try validatePackageFiles(canonical, in: directory, strictContents: false, verifySourceHash: true)
         let staging = try temporaryDirectory(near: url.deletingLastPathComponent(), prefix: ".readingbook-export-")
         defer { removeOwnTemporary(staging) }
-        try writePackage(canonical, source: sourceURL(for: canonical), documentsFrom: directory, to: staging)
-        try validatePackageFiles(canonical, in: staging, strictContents: true, verifySourceHash: true)
+        var portable = canonical
+        for index in portable.documents.indices { portable.documents[index].sharedKnowledgeID = nil }
+        try writePackage(portable, source: sourceURL(for: canonical), documentsFrom: directory, to: staging,
+                         sourceRecords: Dictionary(uniqueKeysWithValues: canonical.documents.map { ($0.id, $0) }))
+        try validatePackageFiles(portable, in: staging, strictContents: true, verifySourceHash: true)
         try files.moveItem(at: staging, to: url)
     }
 
@@ -708,6 +776,12 @@ public actor LibraryRepository {
             throw ReadingError.invalid("请求历史记录无效，原数据保留。")
         }
         try ReaderAnnotationValidator.validateAll(in: project)
+        if let reviews = project.pdfQuoteReviews {
+            guard project.originalName.lowercased().hasSuffix(".pdf"), Set(reviews.map(\.proofID)).count == reviews.count,
+                  reviews.allSatisfy({ $0.sourceHash == project.sourceHash && $0.isWellFormed }) else {
+                throw ReadingError.invalid("扫描引文复核与原书不符。")
+            }
+        }
         guard project.schemaVersion == 1 else { throw ReadingError.invalid("不支持此项目 schemaVersion：\(project.schemaVersion)。") }
         guard UUID(uuidString: project.id) != nil, project.id.count == 36,
               Self.isSafeFilename(project.originalName), !project.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -884,7 +958,8 @@ public actor LibraryRepository {
     }
 
     private func validateDocumentPath(_ document: DocumentRecord) throws {
-        guard Self.isSafeID(document.id), document.relativePath == "docs/\(document.id).md", !document.title.isEmpty else {
+        guard Self.isSafeID(document.id), document.relativePath == "docs/\(document.id).md", !document.title.isEmpty,
+              document.sharedKnowledgeID.map(KnowledgeEntry.isIdentifier) ?? true else {
             throw ReadingError.invalid("Markdown 必须使用 docs/<文档ID>.md，且必须有标题。")
         }
     }
@@ -893,6 +968,9 @@ public actor LibraryRepository {
                                       verifySourceHash: Bool, pendingDocumentID: String? = nil, pendingDocumentBytes: Int = 0,
                                       encodedMetadataSize: Int? = nil, reuseDocumentValidation: Bool = false, pendingDocumentSizes: [String: Int] = [:], pendingCoverData: Data? = nil) throws {
         try requireDirectory(directory)
+        guard !strictContents || project.documents.allSatisfy({ $0.sharedKnowledgeID == nil }) else {
+            throw ReadingError.invalid("单本书文件包必须带有完整笔记正文。")
+        }
         let source = try child(try child(directory, "source"), project.originalName)
         try requireDirectory(try child(directory, "source"))
         try requireDirectory(try child(directory, "docs"))
@@ -1058,6 +1136,14 @@ public actor LibraryRepository {
 
     private func documentURL(_ document: DocumentRecord, in directory: URL) throws -> URL {
         try validateDocumentPath(document)
+        if let reference = document.sharedKnowledgeID {
+            let namespace = directory.deletingLastPathComponent()
+            guard ["books", "trash"].contains(namespace.lastPathComponent),
+                  try KnowledgeEntry.identifier(bookID: directory.lastPathComponent, documentID: document.id) == reference else {
+                throw ReadingError.invalid("此笔记的知识库入口与书籍不匹配。")
+            }
+            return try knowledgeBodyURL(reference, at: namespace.deletingLastPathComponent())
+        }
         return try child(try child(directory, "docs"), "\(document.id).md")
     }
 
@@ -1076,9 +1162,14 @@ public actor LibraryRepository {
         return data
     }
 
-    private func verifyOriginal(at url: URL, expectedHash: String) throws {
+    func verifyOriginal(at url: URL, expectedHash: String) throws {
+        guard try originalMatches(at: url, expectedHash: expectedHash) else { throw ReadingError.invalid("原书 SHA-256 与项目记录不符，请保留文件并重新导入。") }
+    }
+
+    func originalMatches(at url: URL, expectedHash: String) throws -> Bool {
         let data = try readLimited(url, limit: BookImporter.maximumSourceBytes)
-        guard !data.isEmpty, try BookImporter.sha256(data) == expectedHash.lowercased() else { throw ReadingError.invalid("原书 SHA-256 与项目记录不符，请保留文件并重新导入。") }
+        guard !data.isEmpty else { return false }
+        return try BookImporter.sha256(data) == expectedHash.lowercased()
     }
 
     private func encode<T: Encodable>(_ value: T) throws -> Data {
@@ -1124,7 +1215,8 @@ public actor LibraryRepository {
         if files.fileExists(atPath: url.path) { try? files.removeItem(at: url) }
     }
 
-    private func writePackage(_ project: BookProject, source: URL, documentsFrom: URL?, to directory: URL) throws {
+    private func writePackage(_ project: BookProject, source: URL, documentsFrom: URL?, to directory: URL,
+                              sourceRecords: [String: DocumentRecord] = [:]) throws {
         let sourceDirectory = try ensureDirectory(try child(directory, "source"))
         _ = try ensureDirectory(try child(directory, "docs"))
         let destinationSource = try child(sourceDirectory, project.originalName)
@@ -1132,7 +1224,7 @@ public actor LibraryRepository {
         try files.copyItem(at: source, to: destinationSource)
         if let original = documentsFrom {
             for document in project.documents {
-                let data = try readLimited(try documentURL(document, in: original), limit: Self.documentLimit)
+                let data = try readLimited(try documentURL(sourceRecords[document.id] ?? document, in: original), limit: Self.documentLimit)
                 try atomicWrite(data, to: try documentURL(document, in: directory))
             }
             if let cover = project.coverImage {
@@ -1657,8 +1749,9 @@ extension LibraryRepository {
             var hashes: [String: String] = [:]
             for document in project.documents where selection.documents.contains(document.id) {
                 let data = try readLimited(documentURL(document, in: directory), limit: Self.documentLimit)
-                hashes[document.id] = try BookImporter.sha256(data); bytes += Int64(data.count)
-                titles.append("笔记：" + document.title)
+                hashes[document.id] = try BookImporter.sha256(data)
+                if document.sharedKnowledgeID == nil { bytes += Int64(data.count) }
+                titles.append("笔记：" + document.title + (document.sharedKnowledgeID == nil ? "" : "（知识库正文保留）"))
             }
             for item in project.manualTrash?.items ?? [] where manualIDs.contains(item.id) {
                 titles.append((selection.manual.contains(item.id) ? "回收项目：" : "关联恢复快照：") + item.title)
@@ -1690,7 +1783,9 @@ extension LibraryRepository {
                 let updated = try LibraryTrashPurgeRuntime.removing(documents: Set(batch.documentHashes.keys), manualIDs: batch.manualIDs, in: canonical)
                 try validate(updated)
                 let metadata = try encode(updated)
-                let journal = TrashPurgeJournal(beforeHash: batch.metadataHash, afterHash: try BookImporter.sha256(metadata), project: updated, documentHashes: batch.documentHashes)
+                let mounted = Set(canonical.documents.filter { $0.sharedKnowledgeID != nil }.map(\.id))
+                let localBodies = batch.documentHashes.filter { !mounted.contains($0.key) }
+                let journal = TrashPurgeJournal(beforeHash: batch.metadataHash, afterHash: try BookImporter.sha256(metadata), project: updated, documentHashes: localBodies)
                 try atomicWrite(encode(journal), to: child(directory, ".trash-purge-pending.json"))
                 try recoverTrashPurge(in: directory)
                 saved.append(stampForPublication(updated))

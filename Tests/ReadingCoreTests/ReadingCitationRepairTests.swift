@@ -212,7 +212,7 @@ final class ReadingCitationRepairTests: XCTestCase {
         try session.retainAnswerQuote(evidence)
         let marker = try XCTUnwrap(session.answerQuoteMarker(for: evidence))
         let rendered = session.renderAnswerQuotes(marker + "（第14頁 · 行7—8）\n\n下一条记录。")
-        XCTAssertTrue(rendered.contains("[第 14 页 · 行 7–8](readingbook:"))
+        XCTAssertTrue(rendered.contains("[PDF 第 14 页 · 行 7–8](readingbook:"))
         XCTAssertFalse(rendered.contains("第14頁"))
         XCTAssertTrue(rendered.hasSuffix("\n\n下一条记录。"))
         for different in ["（第 14 页 · 行 8）", "（第 15 页 · 行 7–8）", "（第 14 页 · 行 7–8，另一稿有删节）"] {
@@ -524,6 +524,170 @@ final class ReadingCitationRepairTests: XCTestCase {
         XCTAssertNoThrow(try ReadingAnswerEngine.citations(note, session: query))
     }
 
+    func testExactInlineQuoteCanKeepItsGlossAndStillLinkToOriginalWords() throws {
+        let quote = "the lowest bridge was under water"
+        let b = BookProject(id: "report", title: "Journal", originalName: "report.txt", sourceHash: "report",
+            units: [.init(id: "first", order: 0, chapter: "Crossing", text: "They found that \(quote)."),
+                    .init(id: "second", order: 1, chapter: "Crossing", text: "They stopped on the eastern bank.")])
+        var query = ReadingQuerySession(snapshot: try .freeze(scope: .book, in: b), history: [], loader: nil,
+                                        providedDocuments: [:], project: b)
+        query.sourceExcerpts = b.units.map { ($0.id, $0.text) }
+        let phrase = "提到“\(quote)”（最低的那座桥浸在水里）时，他们正在找过河的办法。"
+        for prose in [phrase, "他写道：“\(quote)”，即最低的那座桥已经浸在水里。", "He wrote “\(quote)”, meaning the crossing was blocked.", "他写道：\"\(quote)\""] {
+            for locator in [" [unit:first]", "（[unit:first]）", " (lines 1-2 [unit:first])"] {
+                let cited = prose + locator
+                XCTAssertEqual(try ReadingAnswerEngine.citations(cited, session: query), [Evidence(unitID: "first", quote: quote)])
+                let rendered = query.renderAnswerQuotes(cited)
+                XCTAssertTrue(rendered.hasPrefix(prose))
+                XCTAssertTrue(rendered.contains("/unit/first?quote="))
+            }
+        }
+        let unmatched = phrase + "[unit:second]"
+        XCTAssertEqual(query.renderAnswerQuotes(unmatched), unmatched)
+        XCTAssertNoThrow(try ReadingAnswerEngine.citations(unmatched, session: query))
+        let code = "\u{60}“\(quote)”（翻译）\u{60} 后面的说明。[unit:first]"
+        XCTAssertEqual(query.renderAnswerQuotes(code), code)
+    }
+
+    func testParagraphFooterCitationsFollowEachExactQuoteAcrossPages() throws {
+        let first = "we recorded the water level before dawn"
+        let second = "the current had covered the eastern path"
+        let one = SourceUnit(id: "one", order: 0, chapter: "Survey", page: 14, text: "First, \(first).")
+        let two = SourceUnit(id: "two", order: 1, chapter: "Survey", page: 15, text: "By noon \(second).")
+        let b = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "survey", units: [one, two])
+        var query = ReadingQuerySession(snapshot: try .freeze(scope: .book, in: b), history: [], loader: nil,
+                                        providedDocuments: [:], project: b)
+        query.sourceExcerpts = [(one.id, one.text), (two.id, two.text)]
+        let paragraph = "- 第一次观察写的是“\(first)”（天亮前测量）。\n- 稍后看到“\(second)”，记录了路况。"
+        for separator in [" ", "\n\n"] {
+            let draft = paragraph + separator + "[unit:two]、[unit:one]"
+            XCTAssertEqual(Set(try ReadingAnswerEngine.citations(draft, session: query)), [
+                .init(unitID: "one", quote: first), .init(unitID: "two", quote: second)
+            ])
+            let rendered = query.renderAnswerQuotes(draft)
+            let links = MarkdownReferenceLinks.unitLinks(rendered, bookID: b.id)
+            XCTAssertEqual(links.map(\.unitID), ["one", "two"])
+            XCTAssertEqual(links.compactMap(\.quote), [first, second])
+            XCTAssertTrue(rendered.contains("（天亮前测量）"))
+            XCTAssertEqual(rendered.components(separatedBy: first).count, 2)
+            XCTAssertFalse(rendered.contains("[unit:"))
+        }
+    }
+
+    func testParagraphFooterLeavesAmbiguousAndProtectedQuotationsAlone() throws {
+        let first = "we recorded the water level before dawn"
+        let second = "the current had covered the eastern path"
+        let both = "\(first)\n\(second)"
+        let b = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "survey", units: [
+            .init(id: "one", order: 0, chapter: "Survey", page: 14, text: both),
+            .init(id: "two", order: 1, chapter: "Survey", page: 15, text: both)
+        ])
+        var query = ReadingQuerySession(snapshot: try .freeze(scope: .book, in: b), history: [], loader: nil,
+                                        providedDocuments: [:], project: b)
+        query.sourceExcerpts = b.units.map { ($0.id, $0.text) }
+        let body = "测量写成“\(first)”，路况写成“\(second)”。这里有两项观察。"
+        let ambiguous = body + "\n\n[unit:one][unit:two]"
+        XCTAssertEqual(query.renderAnswerQuotes(ambiguous), ambiguous)
+        let protected = "这是格式示例：\u{60}\(body)\u{60}。\n\n[unit:one]"
+        XCTAssertEqual(query.renderAnswerQuotes(protected), protected)
+        let valid = body + "\n\n[unit:one]"
+        XCTAssertEqual(MarkdownReferenceLinks.unitLinks(query.renderAnswerQuotes(valid), bookID: b.id).compactMap(\.quote), [first, second])
+        let explicitWrong = body + "另有直接引文：\"The water was clear throughout the survey.\" [unit:one]"
+        XCTAssertThrowsError(try ReadingAnswerEngine.citations(explicitWrong, session: query))
+    }
+
+    func testDetachedQuotationsUseTheirOwnPagesUnderASharedFooter() throws {
+        let first = "We turned toward the eastern valley after dawn."
+        let second = "we heard the first cranes above the shore"
+        let book = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "survey", units: [
+            .init(id: "first", order: 0, chapter: "Walk", page: 14, text: first),
+            .init(id: "second", order: 1, chapter: "Walk", page: 15, text: "At noon, \(second).")
+        ])
+        var query = ReadingQuerySession(snapshot: try .freeze(scope: .book, in: book), history: [], loader: nil,
+                                        providedDocuments: [:], project: book)
+        query.sourceExcerpts = book.units.map { ($0.id, $0.text) }
+        let prose = """
+        清晨转向峡谷。
+
+        > “\(first)”
+
+        - 到了正午，作者记下“**\(second)**”（此时已到岸边）。
+
+        两段写的是同一趟行程。
+        """
+        for footer in [" [unit:second][unit:first]", "\n\n出处： [unit:second]、[unit:first]"] {
+            let draft = prose + footer
+            let output = query.renderAnswerQuotes(draft)
+            let links = MarkdownReferenceLinks.unitLinks(output, bookID: book.id)
+            XCTAssertEqual(links.map(\.unitID), ["first", "second"])
+            XCTAssertEqual(links.compactMap(\.quote), [first, second])
+            XCTAssertTrue(output.contains("> “\(first)” "))
+            XCTAssertTrue(output.contains("“**\(second)**” "))
+            XCTAssertTrue(output.contains("两段写的是同一趟行程。"))
+            XCTAssertFalse(output.contains("[unit:"))
+            XCTAssertFalse(output.contains("出处："))
+            XCTAssertEqual(Set(try ReadingAnswerEngine.citations(draft, session: query)), [
+                .init(unitID: "first", quote: first), .init(unitID: "second", quote: second)])
+        }
+        let one = "先记下方向。\n\n> “\(first)”\n\n这里谈的是方向。 [unit:first]"
+        XCTAssertEqual(MarkdownReferenceLinks.unitLinks(query.renderAnswerQuotes(one), bookID: book.id).compactMap(\.quote), [first])
+        let protected = "~~~markdown\n> “\(first)”\n~~~\n\n说明文字。 [unit:first]"
+        XCTAssertEqual(query.renderAnswerQuotes(protected), protected)
+    }
+
+    func testOmittedWordsKeepEachVerifiedSamePageSpanAddressable() throws {
+        let first = "The guide crossed the ford"
+        let second = "the far bank was covered with pines"
+        let page = "\(first) in the early morning; \(second) and moss."
+        let book = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "survey", units: [
+            .init(id: "one", order: 0, chapter: "Walk", page: 14, text: page)])
+        var query = ReadingQuerySession(snapshot: try .freeze(scope: .book, in: book), history: [], loader: nil,
+                                        providedDocuments: [:], project: book)
+        query.sourceExcerpts = [("one", page)]
+        let draft = "原句：“\(first)…\(second)”[unit:one]"
+        let evidence = try ReadingAnswerEngine.citations(draft, session: query)
+        XCTAssertEqual(evidence.map(\.quote), [first, second])
+        let output = query.renderAnswerQuotes(draft)
+        XCTAssertEqual(MarkdownReferenceLinks.unitLinks(output, bookID: book.id).compactMap(\.quote), [first, second])
+        XCTAssertTrue(output.contains("“\(first)…\(second)”"))
+        query.sourceExcerpts = [("one", first), ("one", second)]
+        XCTAssertThrowsError(try ReadingAnswerEngine.citations(draft, session: query))
+    }
+
+    func testCitationRepairExplainsHowToReplaceAnUnavailableQuoteMarker() throws {
+        let query = try session()
+        let content = "原句是：[quote:u2]"
+        let response = try ReadingAnswerEngine.citationRepairGuide(content, session: query)
+        let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any])
+        XCTAssertEqual(metadata["unavailableQuoteIDs"] as? [String], ["u2"])
+        XCTAssertEqual(metadata["issuedQuoteMarkers"] as? [String], [])
+        let remedy = try XCTUnwrap(metadata["replaceUnavailableQuote"] as? String)
+        XCTAssertTrue(remedy.contains("逐字摘录"))
+        XCTAssertTrue(remedy.contains("[unit:原样ID]"))
+    }
+
+    func testCitationRepairKeepsVerifiedPDFLineWrapsWhenItsPageIsAlsoRetained() throws {
+        let proof = "The surveyors entered the nar-\nrow valley before dawn."
+        let book = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "survey", units: [
+            .init(id: "first", order: 0, chapter: "Survey", page: 14, text: "Day one.\n\(proof)\nThe river turned east."),
+            .init(id: "second", order: 1, chapter: "Survey", page: 15, text: "They waited for the water to fall.")
+        ])
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .book, in: book)
+        var query = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: book)
+        query.sourceExcerpts = book.units.map { ($0.id, $0.text) }
+        let draft = "“The surveyors entered the narrow valley before dawn.” [unit:first]\n\n“They hurried down the flooded road.” [unit:second]"
+        XCTAssertEqual(query.checkQuotedCitations(draft, guide: true).issues.flatMap(\.citedIDs), ["second"])
+        let packet = try XCTUnwrap(query.citationRepairEvidence(for: draft, maximumBytes: 9_000))
+        let seal = try XCTUnwrap(query.answerQuoteMarker(for: .init(unitID: "first", quote: proof)))
+        XCTAssertTrue(try query.modelSourceText(packet).contains(seal))
+        XCTAssertEqual(query.sourceExcerpts.filter { $0.0 == "first" }.count, 2)
+        XCTAssertEqual(query.checkQuotedCitations(draft, guide: true).issues.flatMap(\.citedIDs), ["second"])
+        let corrected = "\(seal)\n\n“They waited for the water to fall.” [unit:second]"
+        XCTAssertEqual(Set(try ReadingAnswerEngine.citations(corrected, session: query)), [
+            .init(unitID: "first", quote: proof), .init(unitID: "second", quote: "They waited for the water to fall.")
+        ])
+    }
+
     func testEngineRepairsSwappedPagesInOneBoundedRequest() async throws {
         let value = book()
         var context = ReadingContext(unitID: "u1", page: 1)
@@ -573,6 +737,359 @@ final class ReadingCitationRepairTests: XCTestCase {
         XCTAssertEqual(requests, 2); XCTAssertEqual(result.message.evidence.map(\.unitID), ["u1"])
         XCTAssertFalse(result.message.content.contains("u3"))
     }
+    func testMentorRepairsOnlyOneInlineQuoteAndKeepsTheRestOfTheAnswer() async throws {
+        var context = ReadingContext(unitID: "u1", page: 1)
+        context.queryRange = .init(pageStart: 1, pageEnd: 2)
+        let before = "原先的解释应原样保留。原文写道："
+        let after = "。随后有人指出方向，“張遼指向烏林。”[unit:u2]。"
+        let draft = before + "“火起，曹操乘船退走。”（[unit:u1]）" + after
+        var requests = 0
+        let result = try await ReadingAnswerEngine.run(question: "这一幕的重点是什么？请摘一句原文。", project: book(),
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128000), documents: [:],
+            context: context, scope: .range, history: [], memory: nil, memoryEnabled: false, documentIDs: nil, loader: nil,
+            operationLimit: 128000, remainingRequests: 4) { messages, tools, _, finalOnly in
+                requests += 1
+                if requests == 2 {
+                    XCTAssertTrue(finalOnly)
+                    XCTAssertTrue(tools.isEmpty)
+                    XCTAssertEqual(AITaskRequestPurpose.current, .correction)
+                    let packet = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+                    XCTAssertTrue(packet.contains("火起，曹操退走。"))
+                    XCTAssertTrue(packet.contains("火起，曹操乘船退走。"))
+                    XCTAssertFalse(packet.contains("原先的解释"))
+                    XCTAssertFalse(packet.contains("張遼指向烏林"))
+                    XCTAssertFalse(packet.contains("修正后直接回答读者"))
+                }
+                let repair = #"[{"index":0,"unitID":"u1","quote":"火起，曹操退走。"}]"# + "\n\n另外重写读者答复。"
+                return .init(message: .init(role: "assistant", content: requests == 1 ? draft : repair, refusal: nil,
+                                            tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20)
+            }
+        XCTAssertEqual(requests, 2)
+        XCTAssertTrue(result.message.content.hasPrefix(before + "「火起，曹操退走。」"))
+        XCTAssertTrue(result.message.content.contains("。随后有人指出方向，“張遼指向烏林。”"))
+        XCTAssertFalse(result.message.content.contains("另外重写读者答复"))
+        XCTAssertEqual(Set(result.message.evidence.map(\.quote)), ["火起，曹操退走。", "張遼指向烏林。"])
+    }
+
+    func testMentorKeepsIndependentlyCitedParagraphsWhenQuoteStaysInvalid() async throws {
+        var context = ReadingContext(unitID: "u1", page: 1)
+        context.queryRange = .init(pageStart: 1, pageEnd: 2)
+        let supported = "这一段交代了退路。 [unit:u2]"
+        let failure = "原文写道：“火起，曹操乘船退走。” [unit:u1]"
+        let draft = supported + "\n \n" + failure
+        for limit in [1, 2] {
+            var requests = 0
+            let result = try await ReadingAnswerEngine.run(question: "解释这两页", project: book(),
+                settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128000), documents: [:],
+                context: context, scope: .range, history: [], memory: nil, memoryEnabled: false, documentIDs: nil, loader: nil,
+                operationLimit: 128000, remainingRequests: limit) { _, _, _, _ in
+                    requests += 1
+                    // The quote is real but the repair packet did not include this page.
+                    let repair = #"[{"index":0,"unitID":"u2","quote":"張遼指向烏林。"}]"#
+                    return .init(message: .init(role: "assistant", content: requests == 1 ? draft : repair, refusal: nil,
+                                                tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20)
+                }
+            XCTAssertEqual(requests, limit)
+            XCTAssertEqual(result.message.modelReadableContent, supported + "\n\n*有引文待补。*")
+            XCTAssertEqual(result.message.evidence.map(\.unitID), ["u2"])
+        }
+    }
+
+    func testMentorCanSelectAnExactScanQuotationByNumber() async throws {
+        let literal = "The channel is wide,'but its two banks are steep and rocky, and the long inclines along the banks carry loose gravel and fragments of stone, with a thick layer of fallen shale that makes the descent difficult in wet weather."
+        XCTAssertGreaterThan(literal.count, 180)
+        let fragment = "the channel is wide, but its two banks are steep and rocky,"
+        let lead = String(repeating: "we see a slope, ", count: 12)
+        let tail = String(repeating: "and follow the bank, ", count: 10)
+        let earlier = "When we reach the valley, " + lead + fragment + " " + tail + "then we return.\n\n"
+        let unit = SourceUnit(id: "u1", order: 0, chapter: "Rivers", page: 1, text: earlier + literal)
+        let project = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "survey", units: [
+            unit, .init(id: "later", order: 1, chapter: "Rivers", page: 2, text: "The forbidden second page has different text.")])
+        let draft = "两岸的坡度是这段的重点。原句：“\(literal.replacingOccurrences(of: ",'", with: ", "))”[unit:u1]"
+        var requests = 0
+        let result = try await ReadingAnswerEngine.run(question: "河沟两岸是什么样的？", project: project,
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128000), documents: [:],
+            context: .init(unitID: unit.id, page: 1), scope: .page, history: [], memory: nil, memoryEnabled: false,
+            documentIDs: nil, loader: nil, operationLimit: 128000, remainingRequests: 3) { messages, tools, _, _ in
+                requests += 1
+                let answer: String
+                if requests == 1 {
+                    answer = draft
+                } else {
+                    XCTAssertEqual(AITaskRequestPurpose.current, .correction)
+                    XCTAssertTrue(tools.isEmpty)
+                    let text = messages.compactMap { $0["content"] as? String }
+                    XCTAssertFalse(text.joined().contains("forbidden second page"))
+                    let targets = try XCTUnwrap(text.first { $0.hasPrefix("待替换引文") }?.split(separator: "\n").last)
+                    let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(targets.utf8)) as? [[String: Any]])
+                    let offered = try XCTUnwrap(decoded.first?["choices"] as? [[String: Any]])
+                    XCTAssertEqual(offered.first?["quote"] as? String, literal)
+                    let number = try XCTUnwrap(offered.first { $0["quote"] as? String == literal }?["choice"] as? Int)
+                    answer = "[{\"index\":0,\"choice\":\(number)}]"
+                }
+                return .init(message: .init(role: "assistant", content: answer, refusal: nil, tool_calls: nil, reasoning_content: nil),
+                             finishReason: "stop", tokenCost: 20)
+            }
+        XCTAssertEqual(requests, 2)
+        XCTAssertTrue(result.message.content.hasPrefix("两岸的坡度是这段的重点。"))
+        XCTAssertEqual(result.message.evidence, [.init(unitID: "u1", quote: literal)])
+        XCTAssertEqual(MarkdownReferenceLinks.unitLinks(result.message.content, bookID: project.id).first?.quote, literal)
+    }
+
+    func testMentorReusesSavedScanSpellingAndOriginalLocatorWithoutCorrectionRequest() async throws {
+        let layer = "There is a stnne bridge above the valley."
+        let reviewed = "There is a stone bridge above the valley."
+        let proof = Evidence(unitID: "u1", quote: layer)
+        var project = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "version-one",
+            units: [.init(id: "u1", order: 0, chapter: "Valley", page: 1, text: layer)])
+        var components = URLComponents()
+        components.scheme = "readingbook"; components.host = "book"; components.path = "/survey/unit/u1"
+        components.queryItems = [.init(name: "quote", value: layer)]
+        let link = try XCTUnwrap(components.url)
+        let source = PDFReviewSource.quote(page: 1, link: link, evidence: proof)
+        let record = PDFQuoteReviewRecord(proofID: try source.proofID(), sourceHash: project.sourceHash,
+            model: "fixture", lines: [reviewed], createdAt: Date(timeIntervalSince1970: 4), source: source)
+        project.pdfQuoteReviews = [record]
+        XCTAssertNil(PDFQuoteReview.matchingQuotation(reviewed, in: project, readFragments: { _ in [] }))
+        XCTAssertNil(PDFQuoteReview.matchingQuotation("stone bridge above the valley.", in: project, readFragments: { _ in [layer] }))
+        var replaced = project
+        replaced.sourceHash = "version-two"
+        XCTAssertNil(PDFQuoteReview.matchingQuotation(reviewed, in: replaced, readFragments: { _ in [layer] }))
+
+        var calls = 0
+        let result = try await ReadingAnswerEngine.run(question: "溪谷上方是什么桥？给一段原句。", project: project,
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000), documents: [:],
+            context: .init(unitID: "u1", page: 1), scope: .page, history: [], memory: nil, memoryEnabled: false,
+            documentIDs: nil, loader: nil, operationLimit: 128_000, remainingRequests: 3) { _, _, _, _ in
+                calls += 1
+                XCTAssertEqual(AITaskRequestPurpose.current, .primary)
+                let answer = "这里写的是石桥。原句：“\(reviewed)”[unit:u1]"
+                return .init(message: .init(role: "assistant", content: answer, refusal: nil, tool_calls: nil, reasoning_content: nil),
+                             finishReason: "stop", tokenCost: 20)
+            }
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(result.message.evidence, [proof])
+        XCTAssertTrue(result.message.content.contains(reviewed.replacingOccurrences(of: ".", with: "\\.")))
+        XCTAssertTrue(result.message.content.contains(PDFQuoteReview.reviewedLabel))
+        XCTAssertEqual(MarkdownReferenceLinks.unitLinks(result.message.content, bookID: project.id).first?.url, link)
+        project.chats = [result.message]
+        let target = try XCTUnwrap(PDFQuoteReview.target(forSourceLink: link, in: project))
+        XCTAssertEqual(PDFQuoteReview.record(for: target, in: project), record)
+        XCTAssertTrue(PDFQuoteReview.presentingActions(in: result.message, book: project).contains("查看读图复核"))
+    }
+
+    func testLongScanQuotationLinksWholeLiteralAndKeepsTheOriginalCropSeparate() async throws {
+        let crop = "there stands the stnne bridge just beyond"
+        let visual = "there stands the stone bridge just beyond"
+        let layer = "Above the valley, \(crop) the lower trail."
+        let expected = "Above the valley, \(visual) the lower trail."
+        var project = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "one",
+            units: [.init(id: "u1", order: 0, chapter: "Valley", page: 1, text: layer)])
+        var destination = URLComponents(string: "readingbook://book/survey/unit/u1")
+        destination?.queryItems = [.init(name: "quote", value: crop)]
+        let proof = Evidence(unitID: "u1", quote: crop)
+        let source = PDFReviewSource.quote(page: 1, link: try XCTUnwrap(destination?.url), evidence: proof)
+        let id = try source.proofID()
+        project.pdfQuoteReviews = [.init(proofID: id, sourceHash: project.sourceHash, model: "fixture",
+            lines: [visual], createdAt: Date(timeIntervalSince1970: 4), source: source)]
+        XCTAssertNil(PDFQuoteReview.matchingQuotation(expected, in: project, readFragments: { _ in [crop, "Above the valley,", "the lower trail."] }))
+        XCTAssertNil(PDFQuoteReview.matchingQuotation(expected.replacingOccurrences(of: "lower", with: "upper"), in: project, readFragments: { _ in [layer] }))
+        XCTAssertNil(PDFQuoteReview.matchingQuotation(visual + " " + visual, in: project, readFragments: { _ in [layer] }))
+
+        var calls = 0
+        let result = try await ReadingAnswerEngine.run(question: "请给桥的位置原句。", project: project,
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000), documents: [:],
+            context: .init(unitID: "u1", page: 1), scope: .page, history: [], memory: nil, memoryEnabled: false,
+            documentIDs: nil, loader: nil, operationLimit: 128_000, remainingRequests: 3) { _, _, _, _ in
+                calls += 1
+                return .init(message: .init(role: "assistant", content: "“\(expected)”[unit:u1]", refusal: nil, tool_calls: nil, reasoning_content: nil),
+                    finishReason: "stop", tokenCost: 20)
+            }
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(result.message.content.contains(expected.replacingOccurrences(of: ".", with: "\\.")))
+        XCTAssertTrue(result.message.content.contains(PDFQuoteReview.partialLabel))
+        XCTAssertFalse(result.message.content.contains(PDFQuoteReview.reviewedLabel))
+        XCTAssertTrue(result.message.content.contains("/scan-review/\(id)"))
+        let fullLinks = MarkdownReferenceLinks.unitLinks(result.message.content, bookID: project.id)
+        XCTAssertEqual(fullLinks.map(\.quote), [layer])
+        project.chats = [result.message]
+        XCTAssertEqual(PDFQuoteReview.saved(proofID: id, in: project)?.source, source)
+        XCTAssertNil(PDFQuoteReview.target(forSourceLink: try XCTUnwrap(fullLinks.first?.url), in: project))
+        let saved = try XCTUnwrap(PDFQuoteReview.saved(proofID: id, in: project))
+        XCTAssertEqual(PDFQuoteReview.savedReferences(in: result.message, book: project), [saved])
+        let part = SavedAnswerPart(messageID: result.message.id, sourceContent: result.message.content, text: expected, kind: .renderedText)
+        let note = try SavedAnswerComposition.build(project: project, parts: [part])
+        XCTAssertTrue(note.markdown.contains(expected))
+        XCTAssertEqual(MarkdownReferenceLinks.unitLinks(note.markdown, bookID: project.id).map(\.url), fullLinks.map(\.url))
+        XCTAssertEqual(MarkdownReferenceLinks.bookLinks(note.markdown, bookID: project.id, kind: "scan-review").map(\.url), [saved.url])
+        let whole = try SavedAnswerComposition.build(project: project, parts: [.init(answer: result.message)])
+        XCTAssertEqual(MarkdownReferenceLinks.unitLinks(whole.markdown, bookID: project.id).map(\.url), fullLinks.map(\.url))
+        XCTAssertEqual(MarkdownReferenceLinks.bookLinks(whole.markdown, bookID: project.id, kind: "scan-review").map(\.url), [saved.url])
+        var unattested = result.message
+        unattested.evidence = []
+        XCTAssertTrue(PDFQuoteReview.savedReferences(in: unattested, book: project).isEmpty)
+    }
+
+    func testCopiedScanTextUsesSavedSpellingOnlyInsideTheVerifiedQuotation() async throws {
+        let crop = "the stnne bridge beside the old road"
+        let reviewed = "the stone bridge beside the old road"
+        let layer = "We found \(crop) still open."
+        let corrected = "We found \(reviewed) still open."
+        var project = BookProject(id: "survey", title: "Survey", originalName: "survey.pdf", sourceHash: "one",
+            units: [.init(id: "u1", order: 0, chapter: "Valley", page: 1, text: layer)])
+        var link = URLComponents(string: "readingbook://book/survey/unit/u1")
+        link?.queryItems = [.init(name: "quote", value: crop)]
+        let source = PDFReviewSource.quote(page: 1, link: try XCTUnwrap(link?.url), evidence: .init(unitID: "u1", quote: crop))
+        let proofID = try source.proofID()
+        project.pdfQuoteReviews = [.init(proofID: proofID, sourceHash: project.sourceHash, model: "fixture", lines: [reviewed],
+            createdAt: Date(timeIntervalSince1970: 4), source: source)]
+        let layouts = [
+            ("“\(layer.replacingOccurrences(of: "stnne", with: "**stnne**"))” [unit:u1]", "“\(corrected.replacingOccurrences(of: "stone", with: "**stone**"))”", layer, PDFQuoteReview.partialLabel),
+            ("> \(layer) [unit:u1]", "> \(corrected)", layer, PDFQuoteReview.partialLabel),
+            ("“\(crop)” [unit:u1]", "“\(reviewed)”", crop, PDFQuoteReview.reviewedLabel)
+        ]
+        for (literal, shown, raw, label) in layouts {
+            let outsideQuote = "\n\n检索时仍可输入 stnne。"
+            var calls = 0
+            let result = try await ReadingAnswerEngine.run(question: "原书里桥怎么写？", project: project,
+                settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000), documents: [:],
+                context: .init(unitID: "u1", page: 1), scope: .page, history: [], memory: nil, memoryEnabled: false,
+                documentIDs: nil, loader: nil, operationLimit: 128_000, remainingRequests: 3) { _, _, _, _ in
+                    calls += 1
+                    return .init(message: .init(role: "assistant", content: literal + outsideQuote, refusal: nil,
+                        tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20)
+                }
+            XCTAssertEqual(calls, 1)
+            XCTAssertTrue(result.message.content.hasPrefix(shown), result.message.content)
+            XCTAssertTrue(result.message.content.hasSuffix(outsideQuote))
+            XCTAssertTrue(result.message.content.contains(label))
+            XCTAssertEqual(result.message.content.contains("/scan-review/\(proofID)"), raw == layer)
+            XCTAssertEqual(MarkdownReferenceLinks.unitLinks(result.message.content, bookID: project.id).map(\.quote), [raw])
+            XCTAssertTrue(result.message.evidence.contains(.init(unitID: "u1", quote: raw)))
+        }
+        XCTAssertNil(ReadingQuotedCitation.copiedSpelling(in: #"提到“stnne”之后还有别的话。 "#, quote: layer, reviewed: corrected))
+        XCTAssertNil(PDFQuoteReview.matchingQuotation(layer, in: project, verified: .init(unitID: "u2", quote: layer), readFragments: { _ in [layer] }))
+    }
+
+    func testSelectedAnswerKeepsCurrentSourcePermissionAndStartsAtItsCitation() async throws {
+        let quotes = ["The first copy was carried to the house.", "The clerk sent an oral message the next morning."]
+        var book = BookProject(id: "letter", title: "Letter", originalName: "letter.pdf", sourceHash: "one",
+            units: quotes.enumerated().map { .init(id: "u\($0.offset)", order: $0.offset, chapter: "Dispatch", page: $0.offset + 1, text: $0.element) })
+        let proofs = zip(book.units.map(\.id), quotes).map { Evidence(unitID: $0.0, quote: $0.1) }
+        let links = proofs.map { proof -> String in
+            var url = URLComponents(string: "readingbook://book/letter/unit/\(proof.unitID)")!
+            url.queryItems = [.init(name: "quote", value: proof.quote)]
+            return url.url!.absoluteString
+        }
+        let initial = try ReadingPreparedAnswer.freeze(project: book, scope: .book)
+        var answer = ChatMessage(role: "assistant", content: "先送了抄件。[第一页](\(links[0]))\n\n又寄了一封信。[第二页](\(links[1]))", evidence: proofs)
+        answer.readingContext = initial.chatContext
+        book.chats = [answer]
+        let focus = try XCTUnwrap(ReadingAnswerFocus(text: "又寄了一封信。", citationLinks: [links[1], links[0] + "#changed"], answer: answer, in: book))
+        XCTAssertEqual(focus.evidence, [proofs[1]])
+        XCTAssertTrue(focus.recordedQuestion("是递信还是捎话？").contains("又寄了一封信。"))
+        var footer = answer
+        footer.id = UUID().uuidString
+        footer.content = "先后有两次传话。\n\n> 原文“\(quotes[1])”[第二页](\(links[1]))\n\n> 原文“\(quotes[0])”[unit:u0]"
+        book.chats.append(footer)
+        let both = try XCTUnwrap(ReadingAnswerFocus(text: "先后有两次传话。", citationLinks: [links[1], "readingbook://book/letter/unit/u0"], answer: footer, in: book))
+        XCTAssertEqual(both.evidence, [proofs[1], proofs[0]])
+        let question = "这一次是信还是捎话？"
+        for (page, shouldInclude) in [(1, false), (2, true)] {
+            let context = ReadingContext(unitID: book.units[page - 1].id, page: page)
+            let prepared = try ReadingPreparedAnswer.freeze(project: book, scope: .page, context: context, answerFocus: focus)
+            let result = try await ReadingAnswerEngine.run(question: question, project: book,
+                settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000), documents: [:],
+                context: context, scope: .page, history: [], memory: nil, memoryEnabled: false, documentIDs: nil,
+                loader: nil, operationLimit: 128_000, remainingRequests: 1, prepared: prepared) { messages, _, _, _ in
+                    let payload = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+                    XCTAssertTrue(payload.contains("又寄了一封信。"))
+                    XCTAssertEqual(payload.contains(quotes[1]), shouldInclude)
+                    XCTAssertTrue(payload.contains(question))
+                    XCTAssertEqual(payload.contains("先送了抄件。"), false)
+                    let reply = shouldInclude ? "是捎话。“\(quotes[1])”[unit:u1]" : "这页只说了抄件。"
+                    return .init(message: .init(role: "assistant", content: reply, refusal: nil, tool_calls: nil, reasoning_content: nil),
+                        finishReason: "stop", tokenCost: 20)
+                }
+            XCTAssertEqual(result.message.evidence.contains(proofs[1]), shouldInclude)
+        }
+        book.chats.removeAll()
+        XCTAssertThrowsError(try ReadingPreparedAnswer.freeze(project: book, scope: .book, answerFocus: focus))
+    }
+
+    func testSelectedAnswerSupplementSharesOnePageForThisQuestionWithoutAdvancingHistory() async throws {
+        let lines = ["The clerk received a copy.", "The intervening report is outside the scope.",
+            "The courier returned with a receipt.", "The last note disclosed the result."]
+        var book = BookProject(id: "letter", title: "Letter", originalName: "letter.pdf", sourceHash: "one",
+            units: lines.enumerated().map { .init(id: "u\($0.offset + 1)", order: $0.offset, chapter: "Dispatch", page: $0.offset + 1, text: $0.element) })
+        book.units.insert(.init(id: "u3b", order: 2, chapter: "Dispatch", page: 3, text: "The stamp is legible."), at: 3)
+        let current = ReadingContext(sourceHash: book.sourceHash, unitID: "u1", page: 1)
+        let all = try ReadingPreparedAnswer.freeze(project: book, scope: .book)
+        let next = try ReadingPreparedAnswer.freeze(project: book, scope: .page, context: .init(unitID: "u2", page: 2))
+        let proofs = [1, 3, 4].map { Evidence(unitID: "u\($0)", quote: lines[$0 - 1]) }
+        let locations = proofs.map { proof -> String in
+            var link = URLComponents(string: "readingbook://book/letter/unit/\(proof.unitID)")!
+            link.queryItems = [.init(name: "quote", value: proof.quote)]
+            return link.url!.absoluteString
+        }
+        let phrase = "书记员收到文件，信使后来带回回执。"
+        var question = ChatMessage(role: "user", content: "过渡段里发生什么？")
+        var intermediate = ChatMessage(role: "assistant", content: "这一段只在过去的一次谈话中出现。", evidence: [])
+        var answer = ChatMessage(role: "assistant", content: phrase + "\n\n" + locations.map { "[出处](\($0))" }.joined(separator: "\n\n"), evidence: proofs)
+        question.conversationMode = .reading; question.answerStyle = .mentor; question.readingContext = next.chatContext
+        intermediate.conversationMode = .reading; intermediate.answerStyle = .mentor; intermediate.readingContext = next.chatContext
+        answer.conversationMode = .reading; answer.answerStyle = .mentor; answer.readingContext = all.chatContext
+        book.chats = [question, intermediate, ChatMessage(role: "user", content: "比较两处。"), answer]
+        var focus = try XCTUnwrap(ReadingAnswerFocus(text: phrase, citationLinks: locations, answer: answer, in: book))
+        let base = try ReadingPreparedAnswer.freeze(project: book, scope: .page, context: current, answerFocus: focus)
+        let choices = focus.sourcesOutside(base.snapshot, in: book)
+        XCTAssertEqual(choices.map(\.id), ["page:3", "page:4"])
+        XCTAssertEqual(base.snapshot.unitIDs, ["u1"])
+        let approved = try XCTUnwrap(choices.first)
+        focus.toggleSupplement(approved)
+        var workspace = BookWorkspaceMemory(bookID: book.id, sourceHash: book.sourceHash)
+        workspace.questionDraft = .init(question: "信使带回了什么？", focus: try XCTUnwrap(focus.bookmark), sentQuestionID: question.id)
+        let encoded = try JSONEncoder().encode(workspace)
+        var reopened = try JSONDecoder().decode(BookWorkspaceMemory.self, from: encoded).sanitized(bookID: book.id, sourceHash: book.sourceHash)
+        reopened.resetLayout()
+        XCTAssertEqual(reopened.questionDraft, workspace.questionDraft)
+        XCTAssertNil(reopened.sanitized(bookID: "other", sourceHash: book.sourceHash).questionDraft)
+        XCTAssertNil(reopened.sanitized(bookID: book.id, sourceHash: "replacement").questionDraft)
+        let bookmark = try XCTUnwrap(reopened.questionDraft?.focus)
+        let restoredFocus = try XCTUnwrap(bookmark.restore(in: book))
+        XCTAssertEqual(restoredFocus.text, phrase)
+        XCTAssertTrue(restoredFocus.includesSupplement(approved))
+        XCTAssertFalse(restoredFocus.includesSupplement(try XCTUnwrap(choices.last)))
+        var edited = book
+        edited.chats[3].content += "\n新答复"
+        XCTAssertNil(bookmark.restore(in: edited))
+        var changed = book
+        changed.units[2].text = "A different source passage."
+        XCTAssertFalse(try XCTUnwrap(bookmark.restore(in: changed)).includesSupplement(approved))
+        let prepared = try ReadingPreparedAnswer.freeze(project: book, scope: .page, context: current, answerFocus: restoredFocus)
+        XCTAssertEqual(prepared.baseSnapshot.unitIDs, ["u1"])
+        XCTAssertEqual(prepared.snapshot.unitIDs, ["u1", "u3", "u3b"])
+        XCTAssertEqual(prepared.chatContext.unitIDs, prepared.snapshot.unitIDs)
+        XCTAssertFalse(prepared.history.contains { $0.id == intermediate.id })
+        XCTAssertFalse(prepared.snapshot.admits(.init(unitID: "u2", quote: lines[1])))
+        XCTAssertFalse(prepared.snapshot.admits(proofs[2]))
+        XCTAssertTrue(prepared.snapshot.admits(proofs[1]))
+        let result = try await ReadingAnswerEngine.run(question: "信使带回了什么？", project: book,
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000), documents: [:],
+            context: current, scope: .page, history: prepared.history, memory: nil, memoryEnabled: false, documentIDs: nil,
+            loader: nil, operationLimit: 128_000, remainingRequests: 1, prepared: prepared) { messages, _, _, _ in
+                let wire = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+                XCTAssertTrue(wire.contains(lines[0]) && wire.contains(lines[2]))
+                XCTAssertFalse(wire.contains(lines[1]) || wire.contains(lines[3]) || wire.contains(intermediate.content))
+                return .init(message: .init(role: "assistant", content: "带回的是回执。“\(lines[2])”[unit:u3]", refusal: nil,
+                    tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 20)
+            }
+        XCTAssertEqual(result.message.evidence, [proofs[1]])
+        focus.toggleSupplement(approved)
+        let reset = try ReadingPreparedAnswer.freeze(project: book, scope: .page, context: current, answerFocus: focus)
+        XCTAssertEqual(reset.snapshot.scopeFingerprint, base.snapshot.scopeFingerprint)
+    }
+
     func testValidCompoundMarksNeedNoExtraModelRequest() async throws {
         let value = book(); var context = ReadingContext(unitID: "u1", page: 1); context.queryRange = .init(pageStart: 1, pageEnd: 2)
         var requests = 0

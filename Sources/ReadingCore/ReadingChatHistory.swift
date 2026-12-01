@@ -72,19 +72,20 @@ public enum ReadingChatHistory {
         }
     }
     public static func automaticHistory(in project: BookProject, preferences: ReadingAnswerPreferences,
-                                        snapshot: ReadingQuerySnapshot) -> [ChatMessage] {
+                                        snapshot: ReadingQuerySnapshot, knowledgeChatMaterial: KnowledgeChatMaterial? = nil) -> [ChatMessage] {
         let matching = matchingMessages(in: project, preferences: preferences)
         guard !matching.isEmpty else { return [] }
         guard let current = try? ReadingChatContext(snapshot: snapshot, avoidsSpoilers: preferences.avoidsSpoilers) else { return [] }
         return automaticHistory(in: project, preferences: preferences, matching: matching, current: current,
-            snapshot: snapshot, freshBookContext: nil)
+            snapshot: snapshot, freshBookContext: nil, knowledgeChatMaterial: knowledgeChatMaterial)
     }
 
-    static func automaticHistory(in input: FreshReadingAnswerInput) -> [ChatMessage] {
+    static func automaticHistory(in input: FreshReadingAnswerInput, knowledgeChatMaterial: KnowledgeChatMaterial? = nil) -> [ChatMessage] {
         let matching = matchingMessages(in: input.project, preferences: input.preferences)
         guard !matching.isEmpty else { return [] }
         return automaticHistory(in: input.project, preferences: input.preferences, matching: matching,
-            current: input.chatContext, snapshot: input.snapshot, freshBookContext: input.snapshot.scope == .book ? input.chatContext : nil)
+            current: input.chatContext, snapshot: input.snapshot, freshBookContext: input.snapshot.scope == .book ? input.chatContext : nil,
+            knowledgeChatMaterial: knowledgeChatMaterial)
     }
 
     private static func matchingMessages(in project: BookProject, preferences: ReadingAnswerPreferences) -> [ChatMessage] {
@@ -96,7 +97,7 @@ public enum ReadingChatHistory {
 
     private static func automaticHistory(in project: BookProject, preferences: ReadingAnswerPreferences,
                                          matching: [ChatMessage], current: ReadingChatContext,
-                                         snapshot: ReadingQuerySnapshot, freshBookContext: ReadingChatContext?) -> [ChatMessage] {
+                                         snapshot: ReadingQuerySnapshot, freshBookContext: ReadingChatContext?, knowledgeChatMaterial: KnowledgeChatMaterial?) -> [ChatMessage] {
         let orders = Dictionary(project.units.map { ($0.id, $0.order) }, uniquingKeysWith: { first, _ in first })
         let cursor = current.unitIDs.compactMap { orders[$0] }.max()
         let documents = Set(current.documentIDs)
@@ -168,6 +169,8 @@ public enum ReadingChatHistory {
             return context.unitIDs.allSatisfy { orders[$0].map { $0 <= cursor } == true }
         }
         func admitted(_ message: ChatMessage) -> Bool {
+            // Removing or replacing an attachment also withdraws the earlier turn derived from it.
+            if let prior = message.knowledgeChatMaterial, prior != knowledgeChatMaterial { return false }
             guard let context = message.readingContext else { return false }
             let key = ContextKey(context: context)
             if let value = admissions[key] { return value }

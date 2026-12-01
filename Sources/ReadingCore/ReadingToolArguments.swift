@@ -10,14 +10,27 @@ struct ReadingToolArgumentError: LocalizedError {
 }
 
 enum ReadingToolArguments {
-    static func parseReview(_ raw: String, maximumBytes: Int) throws -> [String: Any] {
+    static func parseReview(_ raw: String, maximumBytes: Int, repairClosingSuffix: Bool = false) throws -> [String: Any] {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data: Data
         if let first = text.firstIndex(where: \.isNewline), let last = text.lastIndex(where: \.isNewline), first < last,
            ["```", "```json"].contains(text[..<first].trimmingCharacters(in: .whitespaces).lowercased()),
            text[text.index(after: last)...] == "```" {
-            return try parse(Data(text[text.index(after: first)..<last].utf8), maximumBytes: maximumBytes)
+            data = Data(text[text.index(after: first)..<last].utf8)
+        } else {
+            data = Data(text.utf8)
         }
-        return try parse(Data(text.utf8), maximumBytes: maximumBytes)
+        do { return try parse(data, maximumBytes: maximumBytes) }
+        catch let issue as ReadingToolArgumentError {
+            // Read-only callers may reuse the proposed suffix edit. Check the
+            // candidate with the same duplicate-key and size checks.
+            guard repairClosingSuffix, let edit = (issue.issues.first?["suggestedTextEdits"] as? [[String: String]])?.first,
+                  let before = edit["before"], let after = edit["after"],
+                  data.suffix(before.utf8.count).elementsEqual(before.utf8) else { throw issue }
+            var candidate = Data(data.dropLast(before.utf8.count))
+            candidate.append(contentsOf: after.utf8)
+            return try parse(candidate, maximumBytes: maximumBytes)
+        }
     }
 
     static func parse(_ data: Data, maximumBytes: Int) throws -> [String: Any] {
@@ -99,7 +112,7 @@ enum ReadingToolArguments {
 
     /// Offer only a closing-delimiter suffix replacement that Foundation can
     /// already parse. No keys, values, names, quotes or source text are added.
-    /// This is a suggestion for an explicit repair call, never execution.
+    /// Tools receive this only as a suggestion for an explicit repair call.
     private static func closingTextEdit(_ data: Data) -> [String: String]? {
         let bytes = Array(data)
         var tail = bytes.count

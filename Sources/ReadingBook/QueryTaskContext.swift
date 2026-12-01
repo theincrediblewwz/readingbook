@@ -76,7 +76,7 @@ import CryptoKit
     }
     func clearQueryTaskAttachments() {
         guard !isQueryBusy else { return }
-        queryAttachedDocumentIDs = []; queryAuthorizedNodeIDs = []; queryReferencedAnswerIDs = []
+        queryAttachedDocumentIDs = []; queryAuthorizedNodeIDs = []; queryReferencedAnswerIDs = []; queryKnowledgeMaterial = nil
     }
 
     var currentQueryMemory: ConversationMemory? {

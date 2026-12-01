@@ -45,6 +45,7 @@ public struct BookChapterOutline: Codable, Hashable, Sendable {
     public var scannedUnitCount: Int
     public var totalUnitCount: Int
     public var entries: [BookOutlineEntry]
+    public internal(set) var reviewedStarts: [ReviewedPDFChapterStart]? = nil
     public var complete: Bool { scannedUnitCount == totalUnitCount }
     public init(sourceHash: String, sourceFingerprint: String, scannedUnitCount: Int, totalUnitCount: Int, entries: [BookOutlineEntry]) {
         self.sourceHash = sourceHash; self.sourceFingerprint = sourceFingerprint
@@ -106,24 +107,59 @@ public enum BookChapterRuntime {
                   (entry.destinationX == nil) == (entry.destinationY == nil) else {
                 throw ReadingError.invalid("原书章节目录含无效条目。")
             }
-            if let anchor = entry.anchor {
-                guard anchor.sourceHash == outline.sourceHash, !anchor.unitID.isEmpty, anchor.unitID.utf8.count <= 128,
-                      !anchor.quote.isEmpty, anchor.quote.count <= 4096,
-                      anchor.prefix.utf8.count <= 1024, anchor.suffix.utf8.count <= 1024,
-                      anchor.unitTextHash.count == 64, (anchor.utf16Location ?? -1) >= 0, (anchor.utf16Length ?? 0) > 0 else {
-                    throw ReadingError.invalid("原书章节目录缺少可靠原文位置。")
-                }
+            if let anchor = entry.anchor { try validateStoredAnchor(anchor, sourceHash: outline.sourceHash) }
+        }
+        if let reviews = outline.reviewedStarts {
+            let bookmarks = Set(outline.entries.compactMap(PDFChapterReviewTarget.init))
+            guard reviews.count <= bookmarks.count, Set(reviews.map(\.target)).count == reviews.count,
+                  reviews.allSatisfy({ bookmarks.contains($0.target) && $0.region.page == $0.target.page && $0.region.isValid }) else {
+                throw ReadingError.invalid("已确认的章首与当前书签不一致。")
             }
+            for review in reviews { try validateStoredAnchor(review.anchor, sourceHash: outline.sourceHash) }
         }
     }
 
+    private static func validateStoredAnchor(_ anchor: SourceAnchor, sourceHash: String) throws {
+        guard anchor.sourceHash == sourceHash, !anchor.unitID.isEmpty, anchor.unitID.utf8.count <= 128,
+              !anchor.quote.isEmpty, anchor.quote.count <= 4096,
+              anchor.prefix.utf8.count <= 1024, anchor.suffix.utf8.count <= 1024,
+              anchor.unitTextHash.count == 64, (anchor.utf16Location ?? -1) >= 0, (anchor.utf16Length ?? 0) > 0 else {
+            throw ReadingError.invalid("原书章节目录缺少可靠原文位置。")
+        }
+    }
+
+    static func validateChapterStarts(_ outline: BookChapterOutline, in project: BookProject) throws {
+        _ = try build(entries: outline.effectiveEntries.filter { $0.anchor != nil },
+            scanned: outline.scannedUnitCount, complete: outline.complete, fingerprint: outline.sourceFingerprint, in: project)
+    }
+
     public static func index(in project: BookProject) throws -> BookChapterIndex? {
+        try index(in: project, currentUnitID: nil)
+    }
+
+    public static func currentChapter(in project: BookProject, unitID: String, offsetUTF16: Int? = nil) throws -> BookChapterRange? {
+        if let index = try index(in: project, currentUnitID: unitID) {
+            return try index.chapter(unitID: unitID, offsetUTF16: offsetUTF16)
+        }
+        return try legacyChapter(in: project, unitID: unitID)
+    }
+
+    private static func originalOutline(in project: BookProject, fingerprint: String) throws -> BookChapterOutline? {
+        guard let outline = project.originalBookOutline, outline.sourceHash == project.sourceHash,
+              outline.sourceFingerprint == fingerprint, outline.totalUnitCount == project.units.count else { return nil }
+        try validateStored(outline)
+        var resolved = outline
+        resolved.entries = outline.effectiveEntries
+        return resolved
+    }
+
+    private static func index(in project: BookProject, currentUnitID: String?, fingerprint checkedFingerprint: String? = nil) throws -> BookChapterIndex? {
         guard project.originalBookOutline != nil || project.generatedOutline != nil else { return nil }
-        let fingerprint = try BookOutlineRuntime.fingerprint(in: project)
-        if let native = project.originalBookOutline,
-           native.sourceHash == project.sourceHash, native.sourceFingerprint == fingerprint,
-           native.totalUnitCount == project.units.count {
-            try validateStored(native)
+        let fingerprint = try checkedFingerprint ?? BookOutlineRuntime.fingerprint(in: project)
+        if let native = try originalOutline(in: project, fingerprint: fingerprint) {
+            if let currentUnitID, native.entries.contains(where: { $0.page != nil && $0.anchor == nil }) {
+                return try currentNativeIndex(native, unitID: currentUnitID, in: project)
+            }
             if let index = try build(entries: native.entries, scanned: native.scannedUnitCount, complete: native.complete,
                                      fingerprint: fingerprint, in: project) { return index }
         }
@@ -134,6 +170,48 @@ public enum BookChapterRuntime {
                              fingerprint: fingerprint, in: project, generated: true)
         }
         return nil
+    }
+
+    public static func queryChapterCatalog(in project: BookProject) throws -> ReadingQueryChapterCatalog {
+        guard project.originalBookOutline != nil || project.generatedOutline != nil else {
+            return ReadingQueryChapterCatalog(index: nil, in: project)
+        }
+        let fingerprint = try BookOutlineRuntime.fingerprint(in: project)
+        if let original = try originalOutline(in: project, fingerprint: fingerprint),
+           original.entries.contains(where: { $0.page != nil && $0.anchor == nil }) {
+            let positioned = original.entries.filter { $0.page != nil }
+            guard zip(positioned, positioned.dropFirst()).allSatisfy({ ($0.0.page ?? 0) <= ($0.1.page ?? 0) }) else {
+                throw ReadingError.invalid("书签顺序与原书页码不一致。可以改用页码选择。")
+            }
+            // Resolve existing anchors once. The catalog rules below prevent any
+            // range that would extend to or through an unresolved bookmark.
+            let anchored = try build(entries: positioned.filter { $0.anchor != nil },
+                scanned: original.scannedUnitCount, complete: original.complete, fingerprint: fingerprint, in: project)
+            return ReadingQueryChapterCatalog(index: anchored, nativeEntries: positioned, in: project)
+        }
+        return ReadingQueryChapterCatalog(index: try index(in: project, currentUnitID: nil, fingerprint: fingerprint), in: project)
+    }
+
+    private static func currentNativeIndex(_ outline: BookChapterOutline, unitID: String, in project: BookProject) throws -> BookChapterIndex {
+        let positioned = outline.entries.compactMap { entry in entry.page.map { (page: $0, entry: entry) } }
+        let uncertain = positioned.indices.filter { positioned[$0].entry.anchor == nil }
+        let unresolved = ReadingError.invalid("这部分目录的章首或章尾未与原文对应。可以选择当前页。")
+        guard let page = project.units.first(where: { $0.id == unitID })?.page,
+              zip(positioned, positioned.dropFirst()).allSatisfy({ $0.0.page <= $0.1.page }) else { throw unresolved }
+        if let blocked = uncertain.first(where: { positioned[$0].page == page }),
+           let target = PDFChapterReviewTarget(positioned[blocked].entry) {
+            throw PDFChapterBoundaryIssue(target: target, message: "「\(target.title)」的章首未与原文对应。可以改用当前页。")
+        }
+        let lower = uncertain.last(where: { positioned[$0].page < page }).map { $0 + 1 } ?? positioned.startIndex
+        let upper = uncertain.first(where: { positioned[$0].page > page }) ?? positioned.endIndex
+        guard lower < upper, var index = try build(entries: positioned[lower..<upper].map(\.entry),
+            scanned: outline.scannedUnitCount, complete: outline.complete && upper == positioned.endIndex,
+            fingerprint: outline.sourceFingerprint, in: project) else { throw unresolved }
+        // A run after an unverified bookmark starts at its own first heading.
+        // Its synthetic preface would otherwise extend across earlier chapters.
+        if lower > positioned.startIndex { index.segments.removeAll { $0.id.hasPrefix("chapter-preface-") } }
+        guard index.segments.contains(where: { $0.ranges.contains { $0.unitID == unitID } }) else { throw unresolved }
+        return index
     }
 
     /// Old text/EPUB chapters remain contiguous ranges, including repeated names.
@@ -333,7 +411,119 @@ public enum BookChapterRuntime {
 }
 
 #if os(macOS)
+/// Point coordinates in PDFKit are used only once the normalized page matches
+/// the canonical extraction byte for byte. Both chapter entry points use this.
+struct PDFImportedPageText {
+    let units: [SourceUnit]
+    let text: String
+    private let nativeOffsets: [Int]?
+    private let unitOffsets: [Int]
+
+    init?(native: String, units: [SourceUnit]) throws {
+        guard !units.isEmpty, native.utf8.count <= 2 * 1_024 * 1_024 else { return nil }
+        var text = native
+        var offsets: [Int]?
+        if native.contains("\r") {
+            let ns = native as NSString
+            var normalized = "", mapping: [Int] = [], cursor = 0
+            while cursor < ns.length {
+                if cursor.isMultiple(of: 1024) { try Task.checkCancellation() }
+                if ns.character(at: cursor) == 13 {
+                    normalized.append("\n"); mapping.append(cursor)
+                    cursor += cursor + 1 < ns.length && ns.character(at: cursor + 1) == 10 ? 2 : 1
+                } else {
+                    let range = ns.rangeOfComposedCharacterSequence(at: cursor)
+                    normalized.append(ns.substring(with: range))
+                    mapping += Array(range.location..<NSMaxRange(range))
+                    cursor = NSMaxRange(range)
+                }
+            }
+            text = normalized
+            offsets = mapping
+        }
+        guard units.map(\.text).joined().utf8.elementsEqual(text.utf8) else { return nil }
+        self.units = units
+        self.text = text
+        nativeOffsets = offsets
+        var starts = [0]
+        for unit in units { starts.append(starts.last! + unit.text.utf16.count) }
+        unitOffsets = starts
+    }
+
+    func nativeIndex(_ offset: Int) -> Int? {
+        guard offset >= 0, offset < (text as NSString).length else { return nil }
+        return nativeOffsets.map { $0[offset] } ?? offset
+    }
+
+    func anchor(at start: Int, in project: BookProject) -> SourceAnchor? {
+        guard let index = units.indices.first(where: { unitOffsets[$0] <= start && start < unitOffsets[$0 + 1] }) else { return nil }
+        let unit = units[index], localOffset = start - unitOffsets[index], ns = unit.text as NSString
+        let line = ns.lineRange(for: NSRange(location: localOffset, length: 0))
+        let wanted = ns.rangeOfComposedCharacterSequences(for: NSRange(location: localOffset, length: min(160, NSMaxRange(line) - localOffset)))
+        guard wanted.location == localOffset else { return nil }
+        return anchor(for: wanted, in: unit, project: project)
+    }
+
+    func anchor(forNativeRange range: NSRange, in project: BookProject) -> SourceAnchor? {
+        guard range.location >= 0, range.length > 0, range.location <= Int.max - range.length else { return nil }
+        let first = range.location, last = NSMaxRange(range) - 1
+        let start: Int, end: Int
+        if let nativeOffsets {
+            guard let a = nativeOffsets.firstIndex(of: first), let b = nativeOffsets.firstIndex(of: last) else { return nil }
+            start = a; end = b + 1
+        } else {
+            start = first; end = last + 1
+        }
+        guard let index = units.indices.first(where: { unitOffsets[$0] <= start && end <= unitOffsets[$0 + 1] }) else { return nil }
+        return anchor(for: NSRange(location: start - unitOffsets[index], length: end - start), in: units[index], project: project)
+    }
+
+    private func anchor(for wanted: NSRange, in unit: SourceUnit, project: BookProject) -> SourceAnchor? {
+        guard let range = Range(wanted, in: unit.text) else { return nil }
+        let quote = String(unit.text[range]), before = String(unit.text[..<range.lowerBound].suffix(64)), after = String(unit.text[range.upperBound...].prefix(64))
+        let local = BookProject(id: project.id, title: project.title, originalName: project.originalName, sourceHash: project.sourceHash, units: [unit])
+        guard let anchor = try? ReadingExperienceRuntime.createAnchor(sourceHash: project.sourceHash, unitID: unit.id,
+            quote: quote, prefix: before, suffix: after, in: local), anchor.utf16Location == wanted.location else { return nil }
+        return anchor
+    }
+}
+
 extension BookChapterRuntime {
+    private static let numberedHeading = try! NSRegularExpression(
+        pattern: #"(?i)^\s*(chapter|part|book|section)\s+([0-9]+|[IVXLCDM]+)[\s.。,:：]*$"#)
+    private static let canonicalRoman = try! NSRegularExpression(
+        pattern: #"^M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$"#)
+
+    private struct HeadingNumber: Equatable {
+        let kind: String
+        let ordinal: Int
+
+        init?(_ line: String) {
+            guard let match = BookChapterRuntime.numberedHeading.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                  let kind = Range(match.range(at: 1), in: line), let number = Range(match.range(at: 2), in: line) else { return nil }
+            let text = String(line[number]).uppercased()
+            if let decimal = Int(text), decimal > 0 {
+                ordinal = decimal
+            } else {
+                guard BookChapterRuntime.canonicalRoman.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { return nil }
+                let symbols: [Character: Int] = ["I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000]
+                var total = 0, previous = 0
+                for symbol in text.reversed() {
+                    guard let value = symbols[symbol] else { return nil }
+                    total += value < previous ? -value : value
+                    previous = value
+                }
+                ordinal = total
+            }
+            self.kind = line[kind].lowercased()
+        }
+    }
+
+    static func sameNumberedHeadingFamily(_ row: String, bookmark: String) -> Bool {
+        guard let title = HeadingNumber(bookmark), let line = HeadingNumber(row) else { return false }
+        return title.kind == line.kind
+    }
+
     /// Uses one worker-owned PDFDocument. Native point geometry is consulted only
     /// after the entire extracted page has been proved byte-identical to the
     /// canonical units; OCR or a different extraction is never guessed into place.
@@ -349,15 +539,8 @@ extension BookChapterRuntime {
             var bounds: CGRect
         }
         struct PageProof {
-            var units: [SourceUnit]
-            var text: String
-            var nativeOffsets: [Int]?
-            var unitOffsets: [Int]
+            var source: PDFImportedPageText
             var lines: [PageLine] = []
-            func nativeIndex(_ offset: Int) -> Int? {
-                guard offset >= 0, offset < (text as NSString).length else { return nil }
-                return nativeOffsets.map { $0[offset] } ?? offset
-            }
         }
         // Directory entries normally advance through the book. Retain one page,
         // not one Int-per-UTF16 mapping for every chapter page in a large PDF.
@@ -368,37 +551,19 @@ extension BookChapterRuntime {
             guard let page = document.page(at: number - 1), let native = page.string, let units = byPage[number], !units.isEmpty else {
                 unavailable.insert(number); return nil
             }
-            guard native.utf8.count <= 2 * 1_024 * 1_024 else { unavailable.insert(number); return nil }
-            let ns = native as NSString
-            var text = native, nativeOffsets: [Int]?
-            if native.contains("\r") {
-                var normalized = "", mapping: [Int] = [], cursor = 0
-                while cursor < ns.length {
-                    if cursor.isMultiple(of: 1024) { try Task.checkCancellation() }
-                    let code = ns.character(at: cursor)
-                    if code == 13 {
-                        normalized.append("\n"); mapping.append(cursor)
-                        cursor += cursor + 1 < ns.length && ns.character(at: cursor + 1) == 10 ? 2 : 1
-                    } else {
-                        let scalarRange = ns.rangeOfComposedCharacterSequence(at: cursor)
-                        normalized.append(ns.substring(with: scalarRange))
-                        mapping += Array(scalarRange.location..<NSMaxRange(scalarRange)); cursor = NSMaxRange(scalarRange)
-                    }
-                }
-                text = normalized; nativeOffsets = mapping
+            guard let source = try PDFImportedPageText(native: native, units: units) else {
+                unavailable.insert(number)
+                return nil
             }
-            guard units.map(\.text).joined().utf8.elementsEqual(text.utf8) else { unavailable.insert(number); return nil }
-            var starts = [0]
-            for unit in units { starts.append(starts.last! + unit.text.utf16.count) }
-            var proof = PageProof(units: units, text: text, nativeOffsets: nativeOffsets, unitOffsets: starts)
-            let rows = text.components(separatedBy: "\n")
+            var proof = PageProof(source: source)
+            let rows = source.text.components(separatedBy: "\n")
             guard rows.count <= 20_000 else { unavailable.insert(number); return nil }
             var rowOffset = 0
             for row in rows {
                 try Task.checkCancellation()
                 let lead = row.prefix(while: \.isWhitespace), first = rowOffset + String(lead).utf16.count
                 defer { rowOffset += row.utf16.count + 1 }
-                guard let nativeOffset = proof.nativeIndex(first), !row.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+                guard let nativeOffset = proof.source.nativeIndex(first), !row.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
                 guard let native = page.string as NSString?, nativeOffset < native.length,
                       let bounds = PDFNativeTextGeometry.midpoint(in: native.rangeOfComposedCharacterSequence(at: nativeOffset), on: page) else { continue }
                 if !bounds.isEmpty, bounds.minX.isFinite, bounds.minY.isFinite {
@@ -418,7 +583,7 @@ extension BookChapterRuntime {
             return (result, positions)
         }
         func rawStart(entry: BookOutlineEntry, proof: PageProof, page: PDFPage) throws -> Int? {
-            let ns = proof.text as NSString
+            let ns = proof.source.text as NSString
             var geometryStart: Int?
             if let x = entry.destinationX, let y = entry.destinationY {
                 let crop = page.bounds(for: .cropBox), point = CGPoint(x: x, y: y)
@@ -438,9 +603,24 @@ extension BookChapterRuntime {
             // Use the source line at the native GoTo viewport boundary. Labels
             // may be custom; an unrelated same-named word cannot redirect it.
             if let geometryStart { return geometryStart }
+            // A page-only bookmark can spell a number differently from its
+            // printed heading. Require a whole canonical line with the same
+            // heading type and ordinal. Never treat a nearby OCR digit as proof.
+            if let heading = HeadingNumber(entry.title) {
+                var match: Int?, offset = 0
+                for row in proof.source.text.components(separatedBy: "\n") {
+                    try Task.checkCancellation()
+                    defer { offset += row.utf16.count + 1 }
+                    if HeadingNumber(row) == heading {
+                        guard match == nil else { return nil }
+                        match = offset
+                    }
+                }
+                return match
+            }
             let title = normalized(entry.title).0
             if !title.isEmpty {
-                let (search, map) = normalized(proof.text)
+                let (search, map) = normalized(proof.source.text)
                 var matches: [Int] = [], cursor = search.startIndex
                 while cursor < search.endIndex, let match = search.range(of: title, options: .literal, range: cursor..<search.endIndex) {
                     let offset = search[..<match.lowerBound].utf16.count
@@ -455,19 +635,7 @@ extension BookChapterRuntime {
             try Task.checkCancellation()
             guard let number = entries[index].page, let page = document.page(at: number - 1),
                   let proof = try pageProof(number), let start = try rawStart(entry: entries[index], proof: proof, page: page) else { continue }
-            guard let unitIndex = proof.units.indices.first(where: { proof.unitOffsets[$0] <= start && start < proof.unitOffsets[$0 + 1] }) else { continue }
-            let unit = proof.units[unitIndex], localOffset = start - proof.unitOffsets[unitIndex], ns = unit.text as NSString
-            guard localOffset < ns.length else { continue }
-            let line = ns.lineRange(for: NSRange(location: localOffset, length: 0))
-            let length = min(160, NSMaxRange(line) - localOffset)
-            let wanted = ns.rangeOfComposedCharacterSequences(for: NSRange(location: localOffset, length: length))
-            guard wanted.location == localOffset, let swiftRange = Range(wanted, in: unit.text) else { continue }
-            let quote = String(unit.text[swiftRange]), before = String(unit.text[..<swiftRange.lowerBound].suffix(64)), after = String(unit.text[swiftRange.upperBound...].prefix(64))
-            let local = BookProject(id: project.id, title: project.title, originalName: project.originalName, sourceHash: project.sourceHash, units: [unit])
-            if let anchor = try? ReadingExperienceRuntime.createAnchor(sourceHash: project.sourceHash, unitID: unit.id,
-                quote: quote, prefix: before, suffix: after, in: local), anchor.utf16Location == localOffset {
-                entries[index].anchor = anchor
-            }
+            entries[index].anchor = proof.source.anchor(at: start, in: project)
         }
         let outline = BookChapterOutline(sourceHash: project.sourceHash, sourceFingerprint: try BookOutlineRuntime.fingerprint(in: project),
             scannedUnitCount: project.units.count, totalUnitCount: project.units.count, entries: entries)

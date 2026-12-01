@@ -683,6 +683,7 @@ private struct CompanionScopePreparation: Sendable {
               (try? ReadingExperienceRuntime.resolve(anchor, in: book)) != nil else {
             readingExperienceError = "这句话的原文位置已变化，请重新悬停后再聊。"; return false
         }
+        endKnowledgeReaderQuestion()
         sourceReadingSelection = nil; readingContextDocumentID = nil
         if let position = readingExperienceIndex.anchors.firstIndex(where: { $0.id == anchor.id }) {
             readingExperienceIndex.anchors[position] = anchor
@@ -692,8 +693,10 @@ private struct CompanionScopePreparation: Sendable {
             book.entities.contains(where: { $0.id == id }) || book.events.contains(where: { $0.id == id }) ? id : nil
         }
         focusedReadingAnchorID = anchor.id
+        queryKnowledgeSourceSelection = nil
         queryScope = .selection
-        queryComposerDraft.text = question
+        if queryKnowledgeMaterial != nil { queryKnowledgeSourceSelection = readingQueryContext(for: .selection) }
+        if !question.isEmpty || queryKnowledgeMaterial == nil { queryComposerDraft.text = question }
         revealReadingCompanion(tab: "chat")
         return true
     }
@@ -726,9 +729,47 @@ private struct CompanionScopePreparation: Sendable {
         if let document = book?.activeDocuments.first(where: { $0.id == id }) { Task { await openDocument(document) }; return }
         selectedObjectID = id; readingCompanionSection = "mentions"; readingCompanionVisible = true; readingCompanionTab = "companion"
     }
+    var availableKnowledgeReaderQuestion: KnowledgeReaderQuestion? {
+        guard canReturnToKnowledge, readingSourceMode == "original", let book,
+              let question = knowledgeEvidenceVisit?.question, question.focus.matches(book),
+              question.context.unitID == selectedUnitID else { return nil }
+        if let anchorID = question.context.selectedSourceAnchor?.id, focusedReadingAnchorID != anchorID { return nil }
+        return question
+    }
+
+    func startKnowledgeReaderQuestion() {
+        guard canStartQuery, let question = availableKnowledgeReaderQuestion else { return }
+        if knowledgeReaderQuestion == nil {
+            knowledgeReaderDraft.replace()
+            knowledgeReaderQuestion = question
+        }
+        revealReadingCompanion(tab: "chat")
+    }
+
+    func recordKnowledgeReaderMessage(_ messageID: String, for question: KnowledgeReaderQuestion?,
+                                      continuation: KnowledgeReadingFocus? = nil) {
+        guard let question, var open = knowledgeReaderQuestion, open.id == question.id else { return }
+        open.messageIDs.insert(messageID)
+        if let continuation, continuation.turnID == open.focus.turnID, continuation.sourceURL == open.focus.sourceURL {
+            open.focus = continuation
+        }
+        knowledgeReaderQuestion = open
+    }
+
+    func endKnowledgeReaderQuestion() {
+        guard knowledgeReaderQuestion != nil else { return }
+        knowledgeReaderQuestion = nil
+        knowledgeReaderDraft.replace()
+    }
+
     func askAboutReadingContext() {
+        endKnowledgeReaderQuestion()
+        queryKnowledgeSourceSelection = nil; knowledgePickerSelection = nil
         if let documentID = readingContextDocumentID { queryScope = .notes; queryDocumentIDs = [documentID] }
-        else if sourceReadingSelection != nil || selectedSourceAnchor != nil { queryScope = .selection }
+        else if sourceReadingSelection != nil || selectedSourceAnchor != nil || focusedReadingSourceAnchor != nil {
+            queryScope = .selection
+            if queryKnowledgeMaterial != nil { queryKnowledgeSourceSelection = readingQueryContext(for: .selection) }
+        }
         else { queryScope = .page }
         if route == "reader" { revealReadingCompanion(tab: "chat") }
         else { requestedWorkspaceRoute = "query" }

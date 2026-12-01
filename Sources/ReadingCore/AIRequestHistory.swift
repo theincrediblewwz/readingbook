@@ -15,10 +15,12 @@ public struct AIRequestHistoryRecord: Codable, Identifiable, Hashable, Sendable 
     public var requestTiming: AIRequestTimingReport?
     public var reusedDates: [AICalendarDateReuse]?
     public var calendarReviewItems: [AICalendarReviewItem]?
+    public var readerMemory: ReaderMemoryRequestReceipt?
     public init(id: String, title: String, number: Int, startedAt: Date, finishedAt: Date, status: String,
                 reasoningCharacters: Int, answerCharacters: Int, purpose: AITaskRequestPurpose? = nil,
                 taskTiming: AITaskTimingReport? = nil, requestTiming: AIRequestTimingReport? = nil,
-                reusedDates: [AICalendarDateReuse]? = nil, calendarReviewItems: [AICalendarReviewItem]? = nil) {
+                reusedDates: [AICalendarDateReuse]? = nil, calendarReviewItems: [AICalendarReviewItem]? = nil,
+                readerMemory: ReaderMemoryRequestReceipt? = nil) {
         self.id = id; self.title = String(title.prefix(160)); self.number = number
         self.startedAt = startedAt; self.finishedAt = finishedAt; self.status = status
         self.reasoningCharacters = reasoningCharacters; self.answerCharacters = answerCharacters
@@ -26,6 +28,7 @@ public struct AIRequestHistoryRecord: Codable, Identifiable, Hashable, Sendable 
         self.requestTiming = requestTiming
         self.reusedDates = reusedDates
         self.calendarReviewItems = calendarReviewItems
+        self.readerMemory = readerMemory
     }
 }
 

@@ -155,7 +155,6 @@ extension SmartReadingRuntime {
         }
         let ordered = project.units.sorted { $0.order == $1.order ? $0.id < $1.id : $0.order < $1.order }
         let positions = Dictionary(ordered.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
-        let units = Dictionary(ordered.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         guard positions.count == ordered.count, let first = index.chapters.first(where: { $0.id == startID }),
               let last = index.chapters.first(where: { $0.id == endID }), first.level == last.level else {
             throw ReadingError.invalid("起止章节必须存在且属于同一层级，不能隐式扩大到父卷。")
@@ -172,8 +171,14 @@ extension SmartReadingRuntime {
               start <= end, peers[start...end].allSatisfy({ $0.isComplete && !$0.ranges.isEmpty }) else {
             throw ReadingError.invalid("章节顺序无效或章尾尚未确定，请选择完整的同层章节。")
         }
-        let ranges = peers[start...end].flatMap(\.ranges)
+        return try normalizedChapterRanges(peers[start...end].flatMap(\.ranges), orderedUnits: ordered)
+    }
+
+    static func normalizedChapterRanges(_ ranges: [ReadingSourceRange], orderedUnits: [SourceUnit]) throws -> [ReadingSourceRange] {
         guard !ranges.isEmpty, ranges.count <= 200_000 else { throw ReadingError.invalid("章节范围为空或过大。") }
+        let units = Dictionary(orderedUnits.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let positions = Dictionary(orderedUnits.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+        guard positions.count == orderedUnits.count else { throw ReadingError.invalid("章节原文单元身份重复。") }
         for r in ranges {
             guard let unit = units[r.unitID] else { throw ReadingError.invalid("章节引用了不存在的原文。") }
             try r.validate(in: unit)

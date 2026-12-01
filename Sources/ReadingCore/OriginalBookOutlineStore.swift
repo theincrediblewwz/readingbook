@@ -23,6 +23,31 @@ extension LibraryRepository {
             let local = BookProject(id: current.id, title: current.title, originalName: current.originalName, sourceHash: current.sourceHash, units: [unit])
             guard try ReadingExperienceRuntime.resolve(anchor, in: local).page == entry.page else { throw ReadingError.invalid("章节原文页码不一致。") }
         }
+        let merged = outline.retainingReviewedStarts(from: current.originalBookOutline)
+        if merged.reviewedStarts != nil { try BookChapterRuntime.validateChapterStarts(merged, in: current) }
+        return try saveCanonicalProject(current, originalBookOutline: merged)
+    }
+
+#if os(macOS)
+    public func confirmPDFChapterStart(_ candidate: PDFChapterReviewCandidate, password: String?) throws -> BookProject {
+        let current = try loadPDFReviewBook(candidate.bookID)
+        guard var outline = current.originalBookOutline, outline.sourceHash == current.sourceHash,
+              outline.sourceFingerprint == candidate.sourceFingerprint,
+              outline.sourceFingerprint == (try BookOutlineRuntime.fingerprint(in: current)),
+              candidate.start.anchor.sourceHash == current.sourceHash,
+              candidate.crop.matches(candidate.region, sourceHash: current.sourceHash) else {
+            throw ReadingError.invalid("原书或目录已变化，请重新打开章首。")
+        }
+        _ = try BookOutlineRuntime.originalPDFDocument(at: sourceURL(for: current), expectedSourceHash: current.sourceHash, password: password)
+        if outline.reviewedStarts?.contains(candidate.start) == true { return stampForPublication(current) }
+        guard outline.needsReview(candidate.start.target) else {
+            throw ReadingError.invalid("这个章首已经确定，请重新打开章节范围。")
+        }
+        outline.reviewedStarts = (outline.reviewedStarts ?? []) + [candidate.start]
+        try BookChapterRuntime.validateStored(outline)
+        try BookChapterRuntime.validateChapterStarts(outline, in: current)
+        try Task.checkCancellation()
         return try saveCanonicalProject(current, originalBookOutline: outline)
     }
+#endif
 }

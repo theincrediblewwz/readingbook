@@ -14,17 +14,23 @@ struct ReadingContinuationDisplayProgress: Sendable {
 
 @MainActor extension AppStore {
     func readingContinuationChapters() async throws -> [BookChapterRange] {
-        guard let original = book else { return [] }
+        try await chapterDirectory { try BookChapterRuntime.index(in: $0)?.chapters ?? [] } ?? []
+    }
+
+    func readingQueryChapterCatalog() async throws -> ReadingQueryChapterCatalog? {
+        try await chapterDirectory { try BookChapterRuntime.queryChapterCatalog(in: $0) }
+    }
+
+    private func chapterDirectory<Value: Sendable>(_ build: @Sendable @escaping (BookProject) throws -> Value) async throws -> Value? {
+        guard let original = book else { return nil }
         let root = libraryRootURL, owner = repository.publicationOwner, revision = projectRevision
         let snapshot = try await readingContinuationSourceSnapshot(project: original)
-        let worker = Task.detached(priority: .userInitiated) {
-            try BookChapterRuntime.index(in: snapshot)?.chapters ?? []
-        }
-        let chapters = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+        let worker = Task.detached(priority: .userInitiated) { try build(snapshot) }
+        let result = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
         try Task.checkCancellation()
         guard libraryRootURL == root, repository.publicationOwner == owner, bookID == original.id,
               book?.sourceHash == original.sourceHash, projectRevision == revision else { throw CancellationError() }
-        return chapters
+        return result
     }
 
     /// One background projection per canonical publication. A SwiftUI body

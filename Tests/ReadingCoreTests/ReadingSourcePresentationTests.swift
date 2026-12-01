@@ -30,6 +30,216 @@ final class ReadingSourcePresentationTests: XCTestCase {
         XCTAssertLessThan(clean.utf8.count, canonical.utf8.count)
         XCTAssertEqual(value.units[0].text, text)
     }
+
+    func testMentorGuidesInterpretationWithoutRepeatingThePassageOrReadingBeyondTheSelection() async throws {
+        let first = "The signal tower stands half a league below the bridge;"
+        let next = "the survey traces the bank downstream from the bridge pier."
+        let passage = first + "\n" + next
+        let padding = String(repeating: "A familiar description of the valley precedes the survey. ", count: 7)
+        let text = padding + passage + "\nHundreds of private records were prepared outside the selection."
+        let value = book(text)
+        var requests = 0
+        let result = try await ReadingAnswerEngine.run(question: "信号塔在桥的什么方位？", project: value,
+            settings: .init(model: "offline", maxOutputTokens: 512, contextWindowTokens: 128_000),
+            documents: [:], context: .init(unitID: value.units[0].id, selectedText: padding + passage, page: 104),
+            scope: .selection, history: [], memory: nil, memoryEnabled: false,
+            documentIDs: nil, loader: nil, operationLimit: 128_000, remainingRequests: 3) { messages, _, _, _ in
+                requests += 1
+                let contents = messages.compactMap { $0["content"] as? String }
+                XCTAssertEqual(contents.filter { $0.contains(passage) }.count, 1)
+                XCTAssertTrue(contents.first?.contains(ReadingModelInstructions.interpretingSource) == true)
+                XCTAssertFalse(contents.joined().contains("private records"))
+                XCTAssertFalse(contents.joined().contains("后文秘密"))
+                let answer = "信号塔在桥的下游半里格。原句：“\(first)”[unit:unit-000001]"
+                return .init(message: .init(role: "assistant", content: answer, refusal: nil, tool_calls: nil, reasoning_content: nil),
+                             finishReason: "stop", tokenCost: 20)
+            }
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(result.message.evidence, [.init(unitID: value.units[0].id, quote: first)])
+    }
+
+    func testPDFCitationShowsObservedPrintNumberAndKeepsPhysicalNavigation() async throws {
+        let text = "The second page describes a narrow valley."
+        let units = [
+            SourceUnit(id: "first", order: 0, chapter: "Notes", page: 23, lineEnd: 2, text: "6 JOURNAL OF THE EXPEDITION\nThe party entered the foothills."),
+            SourceUnit(id: "second", order: 1, chapter: "Notes", page: 24, lineEnd: 2, text: "NARROW VALLEY. 7\n" + text),
+            SourceUnit(id: "third", order: 2, chapter: "Notes", page: 25, lineEnd: 2, text: "8 JOURNAL OF THE EXPEDITION\nPrivate neighboring passage."),
+            SourceUnit(id: "plate", order: 3, chapter: "Notes", page: 26, text: "Figure 12. Sketch of a bridge."),
+            SourceUnit(id: "restart", order: 4, chapter: "Appendix", page: 27, lineEnd: 2, text: "Data source\n1"),
+            SourceUnit(id: "restart-next", order: 5, chapter: "Appendix", page: 28, lineEnd: 2, text: "Data source\n2"),
+            SourceUnit(id: "restart-last", order: 6, chapter: "Appendix", page: 29, lineEnd: 2, text: "Data source\n3")
+        ]
+        let project = BookProject(id: "pdf-locators", title: "Notes", originalName: "notes.pdf", sourceHash: "original", units: units)
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .page, in: project, context: .init(unitID: "second", page: 24))
+        let label = "PDF 第 24 页（印刷第 7 页）"
+        var session = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: project)
+        XCTAssertEqual(snapshot.sourceSlice(id: "second")?.pdfPageLabel, label)
+        let payload = try XCTUnwrap(session.initialSource(maximumBytes: 3_000))
+        let wire = try session.modelSourceText(payload)
+        XCTAssertTrue(wire.contains("[unit:second]｜" + label)); XCTAssertFalse(wire.contains("Private neighboring passage"))
+        let located = try await session.execute(name: "source_locate", arguments: ["ids": ["second"]], maximumBytes: 700)
+        XCTAssertTrue(located.contains(label))
+        let read = try await session.execute(name: "source_read", arguments: ["id": "PDF 第 24 页"], maximumBytes: 900)
+        XCTAssertTrue(try session.modelSourceReadText(read).contains(label))
+        do {
+            _ = try await session.execute(name: "source_read", arguments: ["id": "印刷第 7 页"], maximumBytes: 900)
+            XCTFail("A printed folio is not a source identity")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("冻结范围")) }
+
+        let rendered = MarkdownReferenceLinks.render("[unit:second] [unit:plate] [unit:restart]", bookID: project.id, project: project)
+        XCTAssertEqual(rendered, "[\(label)](readingbook://book/pdf-locators/unit/second) [PDF 第 26 页](readingbook://book/pdf-locators/unit/plate) [PDF 第 27 页（印刷第 1 页）](readingbook://book/pdf-locators/unit/restart)")
+        let quote = Evidence(unitID: "second", quote: text)
+        try session.retainAnswerQuote(quote)
+        let mark = try XCTUnwrap(session.answerQuoteMarker(for: quote))
+        let exact = session.renderAnswerQuotes(mark)
+        XCTAssertTrue(exact.contains(label + " · 行 2"))
+        XCTAssertTrue(exact.contains("readingbook://book/pdf-locators/unit/second?quote="))
+        XCTAssertEqual(session.renderAnswerQuotes(mark + "（" + label + " · 行 2）"), exact)
+        XCTAssertTrue(session.renderAnswerQuotes(mark + "（印刷第7页）").hasSuffix("（印刷第7页）"))
+        let legacy = "[第 24 页 · 行 2](readingbook://book/pdf-locators/unit/second?quote=narrow)"
+        let custom = "[摘引见纸本](readingbook://book/pdf-locators/unit/second?quote=narrow)"
+        let otherBook = "[第 24 页](readingbook://book/unknown/unit/second)"
+        XCTAssertEqual(MarkdownReferenceLinks.render(legacy + " " + custom + " " + otherBook, bookID: project.id, project: project),
+            "[\(label) · 行 2](readingbook://book/pdf-locators/unit/second?quote=narrow) " + custom + " " + otherBook)
+        XCTAssertEqual(MarkdownReferenceLinks.render("\u{60}" + legacy + "\u{60}", bookID: project.id, project: project),
+            "\u{60}" + legacy + "\u{60}")
+    }
+
+    func testPDFAnswerCoalescesMatchingPageHeadingsWithTheSameLinesSourceLink() throws {
+        let project = BookProject(id: "scan", title: "Journal", originalName: "journal.pdf", sourceHash: "scan", units:
+            (29...31).map { page in
+                .init(id: "page-\(page)", order: page, chapter: "Journey", page: page, lineEnd: 2,
+                      text: "\(page - 16) JOURNAL OF THE EXPEDITION\nThe boat reached the next narrow passage.")
+            })
+        var context = ReadingContext(unitID: "page-30", page: 30)
+        context.queryRange = .init(pageStart: 29, pageEnd: 31)
+        let snapshot = try ReadingQuerySnapshot.freeze(scope: .range, in: project, context: context)
+        var session = ReadingQuerySession(snapshot: snapshot, history: [], loader: nil, providedDocuments: [:], project: project)
+        _ = try session.initialSource(maximumBytes: 4_000)
+        let proof = Evidence(unitID: "page-30", quote: "The boat reached the next narrow passage.")
+        try session.retainAnswerQuote(proof)
+        let mark = try XCTUnwrap(session.answerQuoteMarker(for: proof))
+        let prefix = "- **第 30 页（PDF 第 30 页 / 印刷第 14 页）**："
+        let answer = session.renderAnswerQuotes(prefix + "船抵达下一处窄道 " + mark)
+        XCTAssertTrue(answer.hasPrefix("- 船抵达下一处窄道 "))
+        XCTAssertTrue(answer.contains("[PDF 第 30 页（印刷第 14 页） · 行 2]("))
+        XCTAssertTrue(answer.contains("/unit/page-30?quote="))
+        XCTAssertTrue(session.renderAnswerQuotes("1. PDF第30頁：路线见 [unit:page-30]").hasPrefix("1. 路线见 "))
+        XCTAssertTrue(session.renderAnswerQuotes(prefix + "比较两页 [unit:page-30] [unit:page-31]").hasPrefix(prefix))
+        XCTAssertTrue(session.renderAnswerQuotes("- **第30页（印刷第25页）**：路线见 [unit:page-30]").contains("印刷第25页"))
+        XCTAssertTrue(session.renderAnswerQuotes(prefix + " [unit:page-30]").hasPrefix(prefix))
+        let code = "```md\n" + prefix + "路线见 [unit:page-30]\n```"
+        XCTAssertEqual(session.renderAnswerQuotes(code), code)
+        let separate = "PDF 第 30 页对应印刷第 14 页。\n\n第 29 页：仍在第一处 [unit:page-30]"
+        XCTAssertEqual(session.renderAnswerQuotes(separate), separate)
+    }
+
+    #if os(macOS)
+    func testPDFVisualWordComparisonNeedsContextAndAnEntireQuotedWord() throws {
+        let text = "We saw a narow passage through hills."
+        let read = "We saw a narrow passage through hills."
+        func match(_ fragment: String, visual: String = read) -> [String]? {
+            PDFQuoteVisualReview.alignedWords(from: visual, with: text, quoted: (text as NSString).range(of: fragment))
+        }
+        XCTAssertEqual(match("a narow passage"), ["a", "narrow", "passage"])
+        XCTAssertNil(match("row passage"))
+        XCTAssertNil(match("narow passage", visual: "We passed a winding gully through hills."))
+        XCTAssertNil(match("narow passage", visual: "We saw a narrow passage through the hills."))
+        let han = "寻其故道而东行"
+        let segment = (han as NSString).range(of: "故道而东")
+        XCTAssertEqual(PDFQuoteVisualReview.alignedWords(from: "寻其古道而东行", with: han, quoted: segment),
+                       ["古", "道", "而", "东"])
+        XCTAssertEqual(PDFQuoteVisualReview.alignedWords(from: text, with: text, quoted: (text as NSString).range(of: "narow")), ["narow"])
+    }
+    #endif
+
+    func testPDFPrintLabelWithholdsConflictingMarginsAndNonFolioNumbers() {
+        let ambiguous = (21...23).map { page in
+            SourceUnit(id: "a-\(page)", order: page, chapter: "Reports", page: page, lineEnd: 3,
+                       text: "\(page - 10)\nCollected by the team.\n\(page + 5)")
+        }
+        let body = (24...26).map { page in
+            SourceUnit(id: "b-\(page)", order: page, chapter: "Reports", page: page, lineEnd: 3,
+                       text: "Figure \(page - 10)\n\(page + 3)\nThe measurement is provisional.")
+        }
+        let isolated = SourceUnit(id: "c", order: 27, chapter: "Reports", page: 27, lineEnd: 2, text: "9\nAnother chapter.")
+        var pages = PDFCitationPages(units: ambiguous + body + [isolated])
+        for page in 21...27 { XCTAssertEqual(pages.label(for: page), "PDF 第 \(page) 页") }
+    }
+
+    func testPDFReadImageActionRequiresAPendingExactCitationInAnExistingAnswer() throws {
+        let quote = "The source reads here."
+        let proof = Evidence(unitID: "p", quote: quote)
+        let link = "readingbook://book/scan/unit/p?quote=The%20source%20reads%20here."
+        let citation = "[PDF 第 1 页 · 扫描转录待核](\(link))"
+        let answer = ChatMessage(id: "saved", role: "assistant", content: citation + "\n\n```md\n" + citation + "\n```", evidence: [proof])
+        var book = BookProject(id: "scan", title: "Scan", originalName: "notes.pdf", sourceHash: "source",
+                               units: [.init(id: "p", order: 0, chapter: "Notes", page: 1, text: quote)])
+        book.chats = [answer]
+        let displayed = PDFQuoteReview.presentingActions(in: answer, book: book)
+        XCTAssertEqual(displayed.components(separatedBy: "[读图复核]").count, 2)
+        let raw = try XCTUnwrap(displayed.range(of: "readingbook://book/scan/quote-review/saved?proof="))
+        let action = try XCTUnwrap(URL(string: String(displayed[raw.lowerBound...].prefix { $0 != ")" })))
+        let target = try XCTUnwrap(PDFQuoteReview.resolve(action, in: book))
+        XCTAssertEqual(target.evidence, proof)
+        XCTAssertEqual(target.sourceLink.absoluteString, link)
+        XCTAssertEqual(PDFQuoteReview.target(forSourceLink: target.sourceLink, in: book), target)
+        XCTAssertNil(PDFQuoteReview.target(forSourceLink: try XCTUnwrap(URL(string: "readingbook://book/scan/unit/p")), in: book))
+        var user = answer; user.role = "user"
+        XCTAssertEqual(PDFQuoteReview.presentingActions(in: user, book: book), user.content)
+        var uncited = answer; uncited.evidence = []
+        XCTAssertEqual(PDFQuoteReview.presentingActions(in: uncited, book: book), uncited.content)
+        book.pdfQuoteReviews = [.init(proofID: target.proofID, sourceHash: target.sourceHash, model: "vision", lines: ["The source reads here."], createdAt: .now)]
+        XCTAssertTrue(PDFQuoteReview.presentingActions(in: answer, book: book).contains("[查看读图复核]"))
+        XCTAssertEqual(book.chats[0].content, answer.content)
+        book.chats = []
+        XCTAssertNil(PDFQuoteReview.resolve(action, in: book))
+        XCTAssertNil(PDFQuoteReview.target(forSourceLink: target.sourceLink, in: book))
+    }
+
+    func testPDFQuoteReviewRejectsExtraLinesAndKeepsUnreadableText() throws {
+        let sourceLink = try XCTUnwrap(URL(string: "readingbook://book/scan/unit/p"))
+        let target = PDFQuoteReviewTarget(messageID: "q", bookID: "scan", sourceHash: "source", page: 2,
+            proofID: try BookImporter.sha256(Data(sourceLink.absoluteString.utf8)), evidence: .init(unitID: "p", quote: "The original OCR text."),
+            sourceLink: sourceLink)
+        let crop = PDFQuoteReviewCrop(png: Data([1]), target: target, lineCount: 2)
+        func provider(_ content: String, finish: String = "stop") -> ProviderClient.Result {
+            .init(message: .init(role: "assistant", content: content, refusal: nil, tool_calls: nil, reasoning_content: nil),
+                  finishReason: finish, tokenCost: 20)
+        }
+        let result = try PDFQuoteReview.decode(provider(#"{"lines":["文字","[看不清]"]}"#), crop: crop, model: "vision")
+        XCTAssertTrue(result.hasUnreadableText)
+        XCTAssertEqual(result.proofID, target.proofID)
+        XCTAssertEqual(result.lines, ["文字", "[看不清]"])
+        XCTAssertThrowsError(try PDFQuoteReview.decode(provider(#"{"lines":["多出来的一整行"]}"#), crop: crop, model: "vision"))
+        XCTAssertThrowsError(try PDFQuoteReview.decode(provider(#"{"lines":["A","B"]}"#, finish: "length"), crop: crop, model: "vision"))
+        let encoded = String(decoding: try JSONSerialization.data(withJSONObject: crop.messages()), as: UTF8.self)
+        XCTAssertTrue(encoded.contains("image_url"))
+        XCTAssertFalse(encoded.contains(target.evidence.quote))
+    }
+
+    func testSavedQuoteCanOpenAfterItsConversationIsRemovedAndAfterImport() throws {
+        let quote = "One unchanged line."
+        var project = BookProject(title: "Scan", originalName: "source.pdf", sourceHash: "source",
+            units: [.init(id: "p", order: 0, chapter: "Scan", page: 8, text: quote)])
+        let url = try XCTUnwrap(URL(string: "readingbook://book/\(project.id)/unit/p?quote=One%20unchanged%20line."))
+        let evidence = Evidence(unitID: "p", quote: quote)
+        let source = PDFReviewSource.quote(page: 8, link: url, evidence: evidence)
+        let proofID = try source.proofID()
+        let answer = ChatMessage(id: "receipt", role: "assistant",
+            content: "[PDF 第 8 页 · 扫描转录待核](\(url))", evidence: [evidence])
+        project.chats = [answer]
+        project.pdfQuoteReviews = [.init(proofID: proofID, sourceHash: project.sourceHash,
+            model: "vision", lines: [quote], createdAt: .now, source: source)]
+        let archive = try SavedAnswerComposition.build(project: project, parts: [.init(answer: answer)])
+        XCTAssertTrue(archive.markdown.contains("/scan-review/\(proofID)"))
+        project.chats = []
+        project.id = UUID().uuidString
+        let archiveReview = try XCTUnwrap(PDFQuoteReview.saved(proofID: proofID, in: project))
+        guard case .quote(_, let rebased, _) = archiveReview.source else { return XCTFail("Missing the reply-independent quote location.") }
+        XCTAssertEqual(rebased.pathComponents[1], project.id)
+        XCTAssertEqual(rebased.query, url.query)
+    }
     func testShortReferenceResolvesOnlyExactSelectionAndKeepsLegacyReference() throws {
         let value = book("前面的原文，选中的原句，后面的原文。"), selected = "选中的原句"
         var session = try pageSession(value, selection: selected)

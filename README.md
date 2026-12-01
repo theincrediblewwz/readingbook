@@ -2,7 +2,7 @@
 
 一本书，一个安静的阅读空间。ReadingBook 把原文、笔记和 AI 帮助放在一起，让你边读边问，也能随时回到原书核对。
 
-[下载 Mac 版](https://github.com/theincrediblewwz/readingbook/releases/latest) · [更新历史](CHANGELOG.md) · [数据存储说明](数据存储说明.md)
+本分支提供 **0.23.278（构建 319）** 的源码，加入跨书知识库与阅读记忆。要在 Mac 上构建这一版，在本分支运行 `python3 scripts/build-local-macos.py`，生成的应用位于 `dist/local-candidate/ReadingBook.app`。经典阅读版保存在 [main 分支](https://github.com/theincrediblewwz/readingbook/tree/main)。[历史发行包](https://github.com/theincrediblewwz/readingbook/releases) · [更新历史](CHANGELOG.md) · [数据存储说明](数据存储说明.md)
 
 ## 可以做什么
 
@@ -23,6 +23,12 @@
 可以在对话中要求 AI 整理地图、时间轴和行动方向。已有依据的事件与箭头共用同一批资料，日期或路线的推断会另作说明。修改已有资料需要审阅时，本轮先停在审阅处；复杂战役的一次完整整理仍在完善中。
 
 已搭好的组合工作台可以从左上角的菜单导出为读法。在另一册书的「插件与组件」中预览并导入，使用目标书已有的资料和出处。也可以从示例复制一份声明包，再自行修改布局。[制作阅读声明包](Examples/README.md)
+
+## 把旧理解带回眼前这本书
+
+在伴读回答下点保存，可以新建跨书摘记，也可以选一篇已有摘记，预览后追加。下次读书时，在知识库搜当时的问题，打开对应回答，选一两句带回当前对话。原来的对话可以接着问。要把新的理解写回已有摘记时，先查看目标和具体改动，再决定是否保存。
+
+阅读记忆用来保存读法和偏好。你可以查看候选、调整分类和适用场景，决定哪些正式采用，以及哪些常态激活、按需调用或停用。
 
 ## 第一次打开
 

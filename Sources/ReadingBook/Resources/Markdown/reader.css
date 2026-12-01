@@ -19,6 +19,9 @@
 * { box-sizing: border-box; }
 :root[data-reading-style="companion"] { font-family: "Songti SC", "STSong", Georgia, serif; font-size: 18px; line-height: 1.95; }
 html, body { padding: 0; margin: 0; width: 100%; overflow-x: hidden; overflow-y: hidden; background: transparent; color: var(--ink); }
+[data-located-answer] { color: var(--accent); }
+[data-answer-focus] { background: color-mix(in srgb, var(--accent) 9%, transparent); border-radius: 6px; box-shadow: -3px 0 var(--accent); }
+::highlight(reader-answer-match) { color: var(--ink); background-color: color-mix(in srgb, var(--accent) 28%, var(--soft)); }
 .markdown-body { display: flow-root; width: 100%; padding: 0; border: 0; background: transparent; overflow-wrap: anywhere; }
 .markdown-body { -webkit-user-select: text; user-select: text; }
 .markdown-body > :first-child { margin-top: 0; }
@@ -35,6 +38,8 @@ a:hover { text-decoration-thickness: 1.5px; background: color-mix(in srgb, var(-
 a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 2px; }
 a.reference-citation { display: inline-flex; align-items: center; justify-content: center; min-width: 1.65em; padding: .12em .35em; margin: 0 .12em; border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent); border-radius: .55em; background: color-mix(in srgb, var(--accent) 5%, transparent); font: 550 .75em/1.35 -apple-system, sans-serif; font-variant-numeric: tabular-nums; text-decoration: none; vertical-align: .12em; white-space: nowrap; transition: background-color .16s ease, border-color .16s ease; }
 a.reference-citation:hover, a.reference-citation:focus-visible { background: color-mix(in srgb, var(--accent) 15%, transparent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); text-decoration: none; }
+a[href^="readingbook://book/"][href*="/quote-review/"] { display: inline-block; padding: .12em .46em; margin-inline-start: .2em; color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); border-radius: .55em; font: 550 .78em/1.45 -apple-system, sans-serif; text-decoration: none; user-select: none; }
+a[href^="readingbook://book/"][href*="/quote-review/"]:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 @media (prefers-reduced-motion: reduce) { a.reference-citation { transition: none; } }
 ul, ol { padding-left: 1.6em; margin: .35em 0 1.15em; }
 li { padding-left: .15em; margin: .2em 0; }

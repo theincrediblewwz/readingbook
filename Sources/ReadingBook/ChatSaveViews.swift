@@ -5,19 +5,49 @@ import ReadingCore
 private struct AnswerSaveRequest: Identifiable {
     let id = UUID()
     let bookID: String
+    let owner: WorkspacePickerOwner
     let sourceAnswer: ChatMessage?
     let parts: [SavedAnswerPart]
 }
 
 /// Explicit collection only: rendering or selecting an answer never creates a document.
 @MainActor final class QueryComposerDraft: ObservableObject {
-    @Published var text = ""
+    @Published var text = "" { didSet { if text != oldValue { edited() } } }
+    @Published var answerFocus: ReadingAnswerFocus? { didSet { edited() } }
+    @Published var interruption: String?
+    private(set) var revision: UInt64 = 0
+    private(set) var sentQuestionID: String?
+    var onEdit: (() -> Void)?
+
+    private func edited() {
+        revision &+= 1; interruption = nil
+        onEdit?()
+    }
+
+    func replace(text: String = "", focus: ReadingAnswerFocus? = nil, sentQuestionID: String? = nil) {
+        self.text = text; answerFocus = focus; self.sentQuestionID = sentQuestionID
+    }
+
+    func rememberSend(_ id: String, for revision: UInt64?) -> Bool {
+        guard self.revision == revision else { return false }
+        sentQuestionID = id
+        return true
+    }
+
+    var bookmark: ReadingQuestionDraftBookmark? {
+        let focus = answerFocus?.bookmark
+        guard (!text.isEmpty || focus != nil), text.utf8.count <= 65_536 else { return nil }
+        return .init(question: text, focus: focus, sentQuestionID: focus == nil ? nil : sentQuestionID)
+    }
 }
 
 struct EnhancedBookChatView: View {
     @EnvironmentObject var store: AppStore
     var embedded = false
-    var body: some View { BookChatContent(composerDraft: store.queryComposerDraft, embedded: embedded) }
+    var body: some View {
+        let focused = embedded && store.knowledgeReaderQuestion != nil
+        BookChatContent(composerDraft: focused ? store.knowledgeReaderDraft : store.queryComposerDraft, embedded: embedded)
+    }
 }
 
 /// One immutable presentation per body evaluation. It contains no retained
@@ -27,8 +57,13 @@ struct EnhancedBookChatView: View {
     let folded: [ChatMessage]
     let visible: [ChatMessage]
     var hasVisibleAnswers: Bool { visible.contains { $0.role == "assistant" } }
-    init(store: AppStore) {
+    init(store: AppStore, sourceMessageIDs: Set<String>? = nil) {
         guard let project = store.book else { all = []; folded = []; visible = []; return }
+        if let sourceMessageIDs {
+            let messages = project.chats.filter { sourceMessageIDs.contains($0.id) }
+            self.all = messages; self.folded = []; self.visible = messages
+            return
+        }
         let history = store.queryHistory(in: project, preferences: store.currentQueryPreferences)
         let collapsed = Set(ReaderCollectionRuntime.state(in: project).collapsedReferenceIDs)
         let folded = history.filter { $0.role == "assistant" && collapsed.contains("chat:" + $0.id) }
@@ -56,6 +91,8 @@ private struct BookChatContent: View {
     @State private var saveRequest: AnswerSaveRequest?
     @State private var saveMenuMessageID: String?
     @State private var saveMenuOwner: WorkspacePickerOwner?
+    @State private var savebackRequest: ReaderSavebackRequest?
+    @State private var savedToOriginal = false
     @State private var openTrashAfterSheet = false
     @State private var reviewingChanges = false
     @State private var showingMemory = false
@@ -65,9 +102,17 @@ private struct BookChatContent: View {
     @State private var foldedExpanded = false
     @FocusState private var composerFocused: Bool
     private var composerIsActive: Bool { !workspaceBlocked && (embedded ? panelActive && store.readingCompanionVisible && store.readingCompanionTab == "chat" : store.route == "query") }
+    private var requestedHistoryID: String? {
+        guard !store.hasWorkspaceAuxiliary else { return nil }
+        let ownsHistory = embedded
+            ? store.route == "reader" && store.readingCompanionVisible && store.readingCompanionTab == "chat"
+            : store.route == "query"
+        return ownsHistory ? store.queryHistoryMessageID : nil
+    }
 
     var body: some View {
-        let history = ChatHistoryPresentation(store: store)
+        let sourceQuestion = composerDraft === store.knowledgeReaderDraft ? store.knowledgeReaderQuestion : nil
+        let history = ChatHistoryPresentation(store: store, sourceMessageIDs: sourceQuestion?.messageIDs)
         let latestTurn = history.visible.lastIndex { $0.role == "user" } ?? history.visible.indices.last ?? 0
         VStack(spacing: 0) {
             if selectionMode { selectionBar.readingPanelHeight("chat.selection") }
@@ -76,7 +121,13 @@ private struct BookChatContent: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         if history.visible.isEmpty {
-                            questionEmptyState
+                            if let focus = sourceQuestion?.focus {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("对照中的解读").font(.caption).foregroundStyle(.secondary)
+                                    Text(focus.explanation).font(typography.font(for: .conversation))
+                                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            } else { questionEmptyState }
                         }
                         if foldedExpanded { foldedAnswerRows(history) }
                         if latestTurn > 0 {
@@ -93,7 +144,7 @@ private struct BookChatContent: View {
                     // just-mounted, variable-height WebKit answer to its bottom
                     // can recursively remeasure LazyVStack during presentation.
                     // Keep the answer's beginning in place as its height settles.
-                    if composerIsActive, let last = history.visible.last, last.role == "user" {
+                    if composerIsActive, let last = history.visible.last, last.role == "user" || sourceQuestion != nil {
                         proxy.scrollTo(last.id, anchor: .top)
                     }
                 }
@@ -105,10 +156,10 @@ private struct BookChatContent: View {
         }.padding(.top, embedded ? 0 : 76).background(embedded ? Color.clear : Palette.canvas)
         .readingTextContext(.conversation)
         .onChange(of: store.bookID) { _, _ in selectionMode = false; selectedAnswers.removeAll(); renderedSelections.removeAll(); saveRequest = nil; saveMenuMessageID = nil; saveMenuOwner = nil; historyBook = nil; historyMessageID = nil }
-        .onAppear { revealRequestedHistory(); revealRequestedMemory() }
+        .onAppear { revealRequestedMemory() }
         .onChange(of: store.queryMemoryRequested) { _, _ in revealRequestedMemory() }
-        .onChange(of: store.queryHistoryMessageID) { _, _ in revealRequestedHistory() }
-        .onChange(of: composerIsActive) { _, active in if !active { composerFocused = false; saveMenuMessageID = nil; saveMenuOwner = nil } else { revealRequestedHistory(); revealRequestedMemory() } }
+        .onChange(of: requestedHistoryID, initial: true) { _, id in revealRequestedHistory(id) }
+        .onChange(of: composerIsActive) { _, active in if !active { composerFocused = false; saveMenuMessageID = nil; saveMenuOwner = nil } else { revealRequestedMemory() } }
         .onChange(of: store.queryInteractionMode) { _, _ in store.queryAllowsOrganizing = false; resetModePresentation() }
         .onChange(of: store.queryAnswerStyle) { _, _ in resetModePresentation() }
         .background {
@@ -120,11 +171,12 @@ private struct BookChatContent: View {
         .sheet(item: $saveRequest, onDismiss: {
             if openTrashAfterSheet { openTrashAfterSheet = false; store.showingTrash = true }
         }) { request in
-            AnswerSaveSheet(bookID: request.bookID, sourceAnswer: request.sourceAnswer, parts: request.parts,
+            AnswerSaveSheet(bookID: request.bookID, owner: request.owner, sourceAnswer: request.sourceAnswer, parts: request.parts,
                             showTrash: { openTrashAfterSheet = true; saveRequest = nil },
                             onSaved: { selectionMode = false; selectedAnswers.removeAll() })
                 .environmentObject(store).frame(minWidth: 520, idealWidth: 680, minHeight: 440, idealHeight: 600)
         }
+        .knowledgeReaderSaveback(request: $savebackRequest, saved: $savedToOriginal, store: store)
         .sheet(isPresented: $reviewingChanges) { AIChangeReview(close: { reviewingChanges = false }).environmentObject(store) }
         .sheet(isPresented: $showingMemory) {
             QueryMemoryInspector(onClose: { showingMemory = false }, onSource: { id in
@@ -140,8 +192,8 @@ private struct BookChatContent: View {
         }
     }
 
-    private func revealRequestedHistory() {
-        guard composerIsActive, let id = store.queryHistoryMessageID, let project = store.book,
+    private func revealRequestedHistory(_ id: String?) {
+        guard let id, store.queryHistoryMessageID == id, let project = store.book,
               project.chats.contains(where: { $0.id == id }) else { return }
         historyMessageID = id; historyBook = project; store.queryHistoryMessageID = nil
     }
@@ -175,9 +227,11 @@ private struct BookChatContent: View {
                 bookID: store.bookID, libraryRoot: store.libraryRootURL,
                 cancel: store.cancelCompanion, cancelQuery: store.cancelQuery, inline: true)
                 .frame(maxWidth: 260)
-            Button { Task { await store.collapseCurrentQueryAnswers() } } label: { Image(systemName: "rectangle.compress.vertical").frame(width: 32, height: 32) }
+            if composerDraft !== store.knowledgeReaderDraft {
+                Button { Task { await store.collapseCurrentQueryAnswers() } } label: { Image(systemName: "rectangle.compress.vertical").frame(width: 32, height: 32) }
                 .buttonStyle(ReadingQuietButtonStyle()).help("一键收起所有回答；仍保留在当前上下文中。").accessibilityLabel("收起全部回答")
-                .disabled(store.isOrganizingCollections || !history.visible.contains { $0.role == "assistant" })
+                    .disabled(store.isOrganizingCollections || !history.visible.contains { $0.role == "assistant" })
+            }
             if !history.folded.isEmpty {
                 Button { Task { await store.archiveFoldedQueryAnswers(); foldedExpanded = false } } label: { Label("移入历史", systemImage: "archivebox").font(.system(size: 12)).frame(minHeight: 32) }
                     .buttonStyle(ReadingQuietButtonStyle()).help("把已收起的完整问答收纳到一个历史文件夹；从下一次提问起不再自动带入上下文，仍可恢复或主动引用。")
@@ -213,7 +267,7 @@ private struct BookChatContent: View {
             Button {
                 guard let book = store.book else { return }
                 let parts = book.chats.filter { $0.role == "assistant" && selectedAnswers.contains($0.id) }.map { SavedAnswerPart(answer: $0) }
-                saveRequest = AnswerSaveRequest(bookID: book.id, sourceAnswer: nil, parts: parts)
+                request(parts: parts, bookID: book.id)
             } label: { Label("合并保存…", systemImage: "doc.on.doc") }.buttonStyle(.borderedProminent).disabled(store.isBusy || selectedAnswers.isEmpty)
         }.controlSize(.large).frame(minHeight: 44).padding(.horizontal, 16).padding(.vertical, 8)
             .background(Palette.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 16)).frame(maxWidth: 900).padding(.horizontal, 24)
@@ -222,23 +276,24 @@ private struct BookChatContent: View {
     private func answerCard(_ message: ChatMessage) -> some View {
         let assistant = message.role == "assistant"
         let bookID = store.bookID ?? ""
-        let prepared = ChatMarkdownBody.prepare(message.content, bookID: bookID, project: store.book)
+        let prepared = ChatMarkdownBody.prepare(message, bookID: bookID, project: store.book)
         return VStack(alignment: .leading, spacing: 12) {
             if assistant {
                 HStack(spacing: 12) {
                     Label("一起理解", systemImage: "sparkles")
                         .font(.system(size: 14, weight: .semibold)).foregroundStyle(Palette.accent)
                     Spacer()
-                    Button { Task { await store.organizeReaderCollections(.collapse(["chat:" + message.id], true)) } } label: {
-                        Image(systemName: "minus").frame(width: 30, height: 32)
-                    }.buttonStyle(ReadingQuietButtonStyle())
-                        .help("收起这条回答，仍保留在当前对话上下文。").accessibilityLabel("收起回答").disabled(store.isOrganizingCollections)
+                    if composerDraft !== store.knowledgeReaderDraft || message.knowledgeReaderOrigin == nil {
+                        Button { Task { await store.organizeReaderCollections(.collapse(["chat:" + message.id], true)) } } label: {
+                            Image(systemName: "minus").frame(width: 30, height: 32)
+                        }.buttonStyle(ReadingQuietButtonStyle())
+                            .help("收起这条回答，仍保留在当前对话上下文。").accessibilityLabel("收起回答").disabled(store.isOrganizingCollections)
+                    }
                     if selectionMode {
                         Toggle("选择", isOn: Binding(get: { selectedAnswers.contains(message.id) }, set: { selected in
                             if selected { selectedAnswers.insert(message.id) } else { selectedAnswers.remove(message.id) }
                         })).toggleStyle(.checkbox).font(.system(size: 13)).help("将这条回答加入合并选择").disabled(store.isBusy)
                     }
-                    answerSaveControl(message, bookID: bookID, prepared: prepared)
                 }.controlSize(.regular)
             } else { ChatQuestionHeading() }
             ChatMarkdownBody(markdown: prepared, onSelectionChange: assistant ? { selection in
@@ -257,11 +312,11 @@ private struct BookChatContent: View {
                     HStack(spacing: 10) {
                         selectionSummary(selection)
                         Spacer(minLength: 0)
-                        selectionActions(message, bookID: bookID, selection: selection)
+                        selectionActions(message, bookID: bookID, selection: selection, compact: false)
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         selectionSummary(selection)
-                        selectionActions(message, bookID: bookID, selection: selection)
+                        selectionActions(message, bookID: bookID, selection: selection, compact: true)
                     }
                 }.padding(12)
                     .background(Palette.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
@@ -269,8 +324,15 @@ private struct BookChatContent: View {
             if assistant, !message.evidence.isEmpty {
                 EvidenceDisclosure(evidence: message.evidence)
             }
+            if assistant, let material = message.knowledgeChatMaterial, let edit = message.knowledgeEditProposal {
+                KnowledgeChatEditView(bookID: bookID, message: message, material: material, edit: edit)
+            }
             if message.pendingWorkbenchReview != nil { PendingWorkbenchReviewControls(message: message) }
             if message.pendingLayoutContinuation != nil { PendingWorkbenchLayoutControl(answerID: message.id) }
+            if assistant {
+                answerSaveControl(message, bookID: bookID, prepared: prepared)
+                    .controlSize(.regular).frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
             .contextMenu {
                 if assistant { answerActions(message, bookID: bookID, prepared: prepared) }
@@ -285,12 +347,12 @@ private struct BookChatContent: View {
             saveMenuOwner = WorkspacePickerOwner(store: store); saveMenuMessageID = message.id
         } label: {
             HStack(spacing: 5) {
-                Label("保存", systemImage: "square.and.arrow.down")
+                Label("保存回答", systemImage: "square.and.arrow.down")
                 Image(systemName: "chevron.down").font(.system(size: 9))
             }.font(.system(size: 14)).frame(minHeight: 44)
         }.buttonStyle(ReadingQuietButtonStyle()).fixedSize().disabled(store.isBusy)
             .help("保存完整回答、精确 Markdown 片段，或进入多选合并；也可右键回答")
-            .accessibilityLabel("保存回答")
+            .accessibilityLabel("保存回答").accessibilityIdentifier("chat-save-answer-" + message.id)
             .popover(isPresented: Binding(get: { saveMenuMessageID == message.id }, set: { shown in
                 if !shown { saveMenuMessageID = nil; saveMenuOwner = nil }
             })) {
@@ -309,6 +371,7 @@ private struct BookChatContent: View {
                                     saveRenderedSelection(message, bookID: bookID, selection: selection)
                                 }
                             case "full": request(parts: [SavedAnswerPart(answer: message)], bookID: bookID)
+                            case "original": openSaveback(message)
                             case "source": requestSource(message, bookID: bookID)
                             case "merge": selectedAnswers.insert(message.id); selectionMode = true
                             default: break
@@ -319,18 +382,30 @@ private struct BookChatContent: View {
     }
     private func answerSaveOptions(_ message: ChatMessage, prepared: String) -> [ManagementActionOption] {
         var options: [ManagementActionOption] = []
+        if message.knowledgeReaderOrigin != nil {
+            options.append(.init(id: "original", title: "记回原摘记…", detail: "预览问题、回答和出处，再追加到原摘记。",
+                                 icon: "tray.and.arrow.down", enabled: !store.storageState.working))
+        }
         if renderedSelections[message.id]?.sourceMarkdown == prepared {
             options.append(.init(id: "selection", title: "保存选中文字…", detail: "将当前文字选区存为笔记，原回答保留。", icon: "text.badge.plus", enabled: !store.isBusy))
         }
         options += [
-            .init(id: "full", title: "保存完整回答…", detail: "把这一条回答存为笔记草稿。", icon: "square.and.arrow.down", enabled: !store.isBusy),
+            .init(id: "full", title: "保存完整回答…", detail: "新建摘记，或追加到已有摘记。", icon: "square.and.arrow.down", enabled: !store.isBusy),
             .init(id: "source", title: "选择 Markdown 片段…", detail: "从源文选择段落、公式或表格后保存。", icon: "text.cursor", enabled: !store.isBusy),
             .init(id: "merge", title: selectionMode ? "加入合并选择" : "多选合并…", detail: "挑选多条回答，再合并为一篇笔记。", icon: "checklist", enabled: !store.isBusy)
         ]
         return options
     }
 
+    private func openSaveback(_ message: ChatMessage) {
+        savedToOriginal = false
+        savebackRequest = ReaderSavebackRequest(store: store, messageID: message.id)
+    }
+
     @ViewBuilder private func answerActions(_ message: ChatMessage, bookID: String, prepared: String) -> some View {
+        if message.knowledgeReaderOrigin != nil {
+            Button("记回原摘记…") { openSaveback(message) }.disabled(store.storageState.working || store.isBusy)
+        }
         if let selection = renderedSelections[message.id], selection.sourceMarkdown == prepared {
             Button { saveRenderedSelection(message, bookID: bookID, selection: selection) } label: { Label("保存选中文字…", systemImage: "text.badge.plus") }.disabled(store.isBusy)
             Divider()
@@ -351,8 +426,19 @@ private struct BookChatContent: View {
         }.help("渲染区只保存语义文本，不包含精确 Markdown / TeX。需要保留公式时请选择源文片段。")
     }
 
-    private func selectionActions(_ message: ChatMessage, bookID: String, selection: RenderedMarkdownSelection) -> some View {
+    private func selectionActions(_ message: ChatMessage, bookID: String, selection: RenderedMarkdownSelection, compact: Bool) -> some View {
         HStack(spacing: 12) {
+            if selection.text.count <= ReadingAnswerFocus.maximumCharacters {
+                Button { focusAnswer(message, bookID: bookID, selection: selection) } label: {
+                    if compact {
+                        Image(systemName: "text.magnifyingglass")
+                    } else {
+                        Label("核对这句", systemImage: "text.magnifyingglass")
+                    }
+                }.buttonStyle(ReadingQuietButtonStyle()).foregroundStyle(Palette.accent)
+                    .help("带着这句和附近的出处，在当前对话里继续问")
+                    .accessibilityLabel("核对这句").accessibilityIdentifier("chat-check-selected-answer")
+            }
             Button { requestSource(message, bookID: bookID) } label: { Label("选源文", systemImage: "text.cursor") }
                 .buttonStyle(ReadingQuietButtonStyle()).help("从只读 Markdown 中选择连续原文，精确保留公式")
             Button {
@@ -361,33 +447,51 @@ private struct BookChatContent: View {
         }.font(.system(size: 14)).controlSize(.large).fixedSize().disabled(store.isBusy)
     }
 
+    private func focusAnswer(_ message: ChatMessage, bookID: String, selection: RenderedMarkdownSelection) {
+        guard composerIsActive, !store.isBusy, let book = store.book, book.id == bookID,
+              selection.sourceMarkdown == ChatMarkdownBody.prepare(message, bookID: bookID, project: book),
+              let focus = ReadingAnswerFocus(text: selection.text, citationLinks: selection.citationLinks, answer: message, in: book) else { return }
+        if composerDraft === store.knowledgeReaderDraft {
+            // The reader explicitly chose these words. Keep the source grant on
+            // the opened passage even when the selected answer has other links.
+            composerDraft.text = "关于「" + focus.text + "」，" + composerDraft.text
+        } else {
+            composerDraft.answerFocus = focus
+        }
+        composerFocused = true
+    }
+
     private func request(parts: [SavedAnswerPart], bookID expectedBookID: String? = nil) {
         guard !store.isBusy, let bookID = store.bookID, expectedBookID == nil || expectedBookID == bookID else { return }
-        saveRequest = AnswerSaveRequest(bookID: bookID, sourceAnswer: nil, parts: parts)
+        saveRequest = AnswerSaveRequest(bookID: bookID, owner: WorkspacePickerOwner(store: store), sourceAnswer: nil, parts: parts)
     }
     private func requestSource(_ message: ChatMessage, bookID: String) {
         guard !store.isBusy, store.bookID == bookID,
               store.book?.chats.first(where: { $0.id == message.id })?.content == message.content else { return }
-        saveRequest = AnswerSaveRequest(bookID: bookID, sourceAnswer: message, parts: [])
+        saveRequest = AnswerSaveRequest(bookID: bookID, owner: WorkspacePickerOwner(store: store), sourceAnswer: message, parts: [])
     }
     private func saveRenderedSelection(_ message: ChatMessage, bookID: String, selection: RenderedMarkdownSelection) {
         guard !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              selection.sourceMarkdown == ChatMarkdownBody.prepare(message.content, bookID: bookID, project: store.book),
+              selection.sourceMarkdown == ChatMarkdownBody.prepare(message, bookID: bookID, project: store.book),
               store.bookID == bookID, store.book?.chats.first(where: { $0.id == message.id })?.content == message.content else { return }
         request(parts: [SavedAnswerPart(messageID: message.id, sourceContent: message.content,
                                       text: selection.text, kind: .renderedText)], bookID: bookID)
     }
     private func send() {
         guard composerIsActive else { return }
-        guard store.canStartQuery, !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let isSourceQuestion = composerDraft === store.knowledgeReaderDraft
+        guard store.canStartQuery, (isSourceQuestion ? store.knowledgeReaderQuestion != nil : store.canUseCurrentQuerySource),
+              !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let input = question
+        let revision = isSourceQuestion || composerDraft.answerFocus != nil ? composerDraft.revision : nil
         store.ask(input, allowsOrganizing: store.queryInteractionMode == .functional && store.queryAllowsOrganizing,
-            inBackground: !store.queryOpensWorkbenchImmediately)
-        if store.isQueryBusy { question = "" }
+            inBackground: !store.queryOpensWorkbenchImmediately, answerFocus: composerDraft.answerFocus, composerDraftRevision: revision,
+            knowledgeQuestion: isSourceQuestion ? store.knowledgeReaderQuestion : nil)
+        if store.isQueryBusy, revision == nil { composerDraft.replace(); store.flushWorkspaceMemory() }
     }
     private func resetModePresentation() {
         selectionMode = false; selectedAnswers = []; renderedSelections = [:]
-        store.queryDisclosure = ""; store.queryRetryQuestion = nil
+        store.queryDisclosure = ""
     }
 }
 
@@ -400,7 +504,7 @@ private struct ChatQuestionSuggestionRefresh: View {
     let active: Bool
     let hasVisibleAnswers: Bool
     var body: some View {
-        let maySuggest = active && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let maySuggest = active && draft !== store.knowledgeReaderDraft && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let key = store.collectionOwnerKey + "|" + store.querySuggestionSourceKey + "|" + store.currentQueryPreferences.contextIdentity + "|" + store.settings.baseURL + "|" + store.settings.model + "|" + String(maySuggest) + "|" + String(store.isQueryBusy) + "|" + String(hasVisibleAnswers)
         Color.clear.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
             .task(id: key) {
@@ -415,7 +519,7 @@ private struct ModelQuestionSuggestions: View {
     @ObservedObject var draft: QueryComposerDraft
     let select: (String) -> Void
     var body: some View {
-        if !state.questions.isEmpty && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isQueryBusy {
+        if draft !== store.knowledgeReaderDraft && !state.questions.isEmpty && draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.isQueryBusy {
             VStack(spacing: 8) {
                 ForEach(state.questions, id: \.self) { question in
                     Button { select(question) } label: {
@@ -441,32 +545,119 @@ private struct BookChatComposer: View {
     var onShowHistory: () -> Void
     var onShowMemory: () -> Void
     @State private var composerPopover: ComposerPopover?
+    @State private var focusSources: (key: QueryAnswerFocusKey, choices: [ReadingAnswerFocus.SourceChoice])?
     private enum ComposerPopover: String, Identifiable { case help, disclosure, actions, mode; var id: String { rawValue } }
     private var question: String {
         get { composerDraft.text }
         nonmutating set { composerDraft.text = newValue }
     }
 
+    private var knowledgeQuestion: KnowledgeReaderQuestion? {
+        composerDraft === store.knowledgeReaderDraft ? store.knowledgeReaderQuestion : nil
+    }
+
     var body: some View {
+        let focusKey = store.queryAnswerFocusKey(composerDraft.answerFocus)
         VStack(alignment: .leading, spacing: 8) {
-            TextField("围绕所选内容，问一个问题…", text: Binding(get: { question }, set: { question = $0 }), axis: .vertical)
+            if knowledgeQuestion == nil, let material = store.queryKnowledgeMaterial {
+                KnowledgeChatMaterialView(material: material)
+            }
+            if let knowledgeQuestion {
+                let focus = knowledgeQuestion.focus
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: focus.isScan ? "viewfinder" : "text.quote").foregroundStyle(Palette.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(focus.locator).font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: focus.quote).font(.callout).lineLimit(2)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Button { store.endKnowledgeReaderQuestion() } label: { Image(systemName: "xmark").frame(width: 24, height: 24) }
+                        .buttonStyle(ReadingQuietButtonStyle()).accessibilityLabel("结束这处原文提问").disabled(store.isQueryBusy)
+                }.padding(8).background(Palette.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityIdentifier("knowledge-reader-question-source")
+            }
+            if let focus = composerDraft.answerFocus {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "text.magnifyingglass").foregroundStyle(Palette.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: focus.text).font(.callout).lineLimit(2)
+                        Text(focus.citationCount == 0 ? "按本轮阅读范围核对" : "答复中有 \(focus.citationCount) 处出处 · 按本轮范围核对")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let sources = focusSources, sources.key == focusKey {
+                            ForEach(sources.choices) { choice in
+                                HStack(spacing: 6) {
+                                    let added = focus.includesSupplement(choice)
+                                    Button {
+                                        guard store.queryAnswerFocusKey(composerDraft.answerFocus) == sources.key,
+                                              var draft = composerDraft.answerFocus else { return }
+                                        draft.toggleSupplement(choice)
+                                        composerDraft.answerFocus = draft
+                                    } label: {
+                                        Label(added ? "本次补读 \(choice.locator)" : "补读 \(choice.locator)", systemImage: added ? "checkmark.circle.fill" : "plus.circle")
+                                    }.help(added ? "点按可移除本次补读" : "这处出处在当前范围外。点按后仅为本次追问加入这一页或这一段。")
+                                        .accessibilityIdentifier("chat-focus-supplement-" + choice.id)
+                                    Button {
+                                        Task { await store.openInternalURL(choice.url) }
+                                    } label: { Image(systemName: "book") }
+                                        .help("在原书查看 \(choice.locator)").accessibilityLabel("在原书查看 \(choice.locator)")
+                                }.buttonStyle(ReadingQuietButtonStyle())
+                                    .font(.caption).foregroundStyle(Palette.accent).disabled(store.isBusy || !store.canStartQuery)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Button { composerDraft.answerFocus = nil } label: { Image(systemName: "xmark").frame(width: 24, height: 24) }
+                        .buttonStyle(ReadingQuietButtonStyle()).accessibilityLabel("移除待核摘录")
+                }.padding(8).background(Palette.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityElement(children: .contain).accessibilityIdentifier("chat-selected-answer-draft")
+            }
+            TextField(composerDraft.answerFocus == nil ? "围绕所选内容，问一个问题…" : "对这句话，你想核对什么？", text: Binding(get: { question }, set: { question = $0 }), axis: .vertical)
                 .font(typography.font(for: .conversation)).lineLimit(1...6).textFieldStyle(.plain).focused(composerFocus).onSubmit(onSend)
-                .frame(minHeight: 48)
+                .frame(minHeight: 48).accessibilityIdentifier("chat-question-input")
+            if let interruption = composerDraft.interruption, !store.isQueryBusy {
+                Label(interruption, systemImage: "arrow.clockwise").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("chat-question-interruption")
+            }
             // One stable native menu hierarchy. Do not create an alternative
             // composer containing the same menus during an adaptive size probe.
             HStack(spacing: 5) {
-                scopeControls
-                modeStyleControl
-                Spacer(minLength: 0)
-                QueryAttachmentsControl().labelStyle(.iconOnly).frame(width: 44, height: 44)
-                    .overlay(alignment: .topTrailing) {
-                        if attachmentCount > 0 {
-                            Text("\(attachmentCount)").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.accent)
-                                .padding(.horizontal, 3).background(Palette.surface, in: Capsule()).offset(x: 4, y: 2).allowsHitTesting(false)
-                        }
-                    }.accessibilityLabel("附加内容").accessibilityValue("已附加 \(attachmentCount) 项")
-                questionOptions
+                if knowledgeQuestion != nil {
+                    Text("就这处原文提问").font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                } else {
+                    scopeControls
+                    modeStyleControl
+                    Spacer(minLength: 0)
+                    QueryAttachmentsControl().labelStyle(.iconOnly).frame(width: 44, height: 44)
+                        .overlay(alignment: .topTrailing) {
+                            if attachmentCount > 0 {
+                                Text("\(attachmentCount)").font(.system(size: 9, weight: .semibold)).foregroundStyle(Palette.accent)
+                                    .padding(.horizontal, 3).background(Palette.surface, in: Capsule()).offset(x: 4, y: 2).allowsHitTesting(false)
+                            }
+                        }.accessibilityLabel("附加内容").accessibilityValue("已附加 \(attachmentCount) 项")
+                    questionOptions
+                }
                 sendButton
+            }
+            if knowledgeQuestion == nil, store.queryScope == .chapter, !store.usesWorkbenchQuerySource {
+                HStack(spacing: 8) {
+                    Text(store.isQueryBusy ? store.lastQuestionContext : store.queryScopePreview)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                        .accessibilityIdentifier("query-chapter-scope-preview")
+                    if store.currentQueryChapterPreview?.available == false, !store.isQueryBusy {
+                        Button("改用当前页") { store.queryScope = .page }
+                            .buttonStyle(ReadingQuietButtonStyle()).font(.caption).fixedSize()
+                        if let target = store.currentQueryChapterPreview?.reviewTarget {
+                            Button("查看章首") {
+                                let owner = WorkspacePickerOwner(store: store)
+                                Task { await store.openPDFChapterReview(target, owner: owner) }
+                            }
+                            .buttonStyle(ReadingQuietButtonStyle()).font(.caption).fixedSize()
+                            .accessibilityIdentifier("query-chapter-review-boundary")
+                        }
+                    }
+                }
+            }
+            if knowledgeQuestion == nil, let sceneID = store.readerMemorySceneID, !store.readerMemorySkipNextQuestion {
+                ChatReaderMemoryConflictNotice(memory: store.readingMemory, sceneID: sceneID, open: showMemorySettings)
             }
             if !store.pendingCurrentBookChanges.isEmpty {
                 Button(action: onReviewChanges) {
@@ -482,6 +673,12 @@ private struct BookChatComposer: View {
                     .help("从暂停处接着整理，保留已经看过的原文和工具结果，不重发原问题。")
             }
         }.padding(embedded ? 10 : 16).modifier(ChatComposerSurface(embedded: embedded)).frame(maxWidth: 900).padding(.horizontal, embedded ? 12 : 24).padding(.bottom, embedded ? 10 : 22)
+            .task(id: focusKey) {
+                guard let focus = composerDraft.answerFocus, let focusKey else { focusSources = nil; return }
+                let choices = await store.queryAnswerFocusChoices(focus, key: focusKey)
+                guard !Task.isCancelled, store.queryAnswerFocusKey(composerDraft.answerFocus) == focusKey else { return }
+                focusSources = (focusKey, choices)
+            }
             .popover(item: $composerPopover) { page in
                 if page == .actions {
                     optionsPanel
@@ -506,17 +703,18 @@ private struct BookChatComposer: View {
         QueryScopeControl(compact: embedded).help(store.isQueryBusy ? store.lastQuestionContext : store.queryScopePreview)
     }
     private var permissionSummary: String {
-        store.queryInteractionMode.title + " · " + store.queryAnswerStyle.title +
+        if knowledgeQuestion != nil { return "就这处原文和对照中对它的解读提问" }
+        return store.queryInteractionMode.title + " · " + store.queryAnswerStyle.title +
             (store.queryInteractionMode == .functional ? (store.queryAllowsOrganizing ? " · 允许本次整理，修改仍需审阅" : " · 只读提问") : " · 仅阅读所选内容")
     }
     private var attachmentCount: Int {
-        (store.queryReadingScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count +
+        (store.queryKnowledgeMaterial.map { $0.selectedSources?.count ?? 1 } ?? 0) + (store.queryReadingScope == .notes ? 0 : store.queryAttachedDocuments.count) + store.queryReferencedAnswerIDs.count +
             (store.queryInteractionMode == .functional ? store.queryAuthorizedNodes.count : 0)
     }
     private var sendButton: some View {
         Button(action: onSend) { Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold)).frame(width: 28, height: 30) }
             .controlSize(.large).buttonStyle(.borderedProminent)
-            .disabled(!store.canStartQuery || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.canUseCurrentQuerySource)
+            .disabled(!store.canStartQuery || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (knowledgeQuestion == nil && !store.canUseCurrentQuerySource))
             .help("发送问题\n" + permissionSummary).accessibilityLabel("发送问题").accessibilityHint(permissionSummary)
     }
     private var compactModeStyleTitle: String {
@@ -559,8 +757,9 @@ private struct BookChatComposer: View {
     private var questionOptions: some View {
         Button { composerPopover = .actions } label: {
             Image(systemName: "ellipsis").font(.system(size: 14, weight: .medium)).frame(width: 44, height: 44)
-        }.buttonStyle(ReadingQuietButtonStyle()).help("历史对话、自动摘要、查阅记录与字号")
-            .accessibilityLabel("对话更多设置").accessibilityHint("查看历史对话、自动摘要、查阅记录与字号")
+                .foregroundStyle(store.readerMemorySkipNextQuestion ? Palette.accent : Color.primary)
+        }.buttonStyle(ReadingQuietButtonStyle()).help("阅读记忆、历史对话、摘要和字号")
+            .accessibilityLabel("对话更多设置").accessibilityHint(store.readerMemorySkipNextQuestion ? "下一次提问停用正式记忆" : "查看阅读记忆、历史对话、摘要和字号")
     }
     private var optionsPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -569,6 +768,9 @@ private struct BookChatComposer: View {
                 Button { composerPopover = nil } label: { Image(systemName: "xmark") }.buttonStyle(ReadingToolbarButtonStyle()).help("关闭对话工具")
             }
             optionRow("历史对话", detail: "按文件夹查找、收纳和引用完整回答", icon: "archivebox") { composerPopover = nil; onShowHistory() }
+            optionRow("阅读记忆", detail: store.readerMemorySkipNextQuestion ? "下一次提问停用" : "选择场景，控制本次是否使用正式记忆", icon: "brain") {
+                showMemorySettings()
+            }
             optionRow("对话摘要", detail: "查看长对话要点及其原始问答", icon: "brain.head.profile") { composerPopover = nil; onShowMemory() }
             HStack(spacing: 12) {
                 Image(systemName: "text.badge.star").font(.system(size: 19)).foregroundStyle(Palette.accent).frame(width: 24)
@@ -587,8 +789,12 @@ private struct BookChatComposer: View {
             if !store.queryDisclosure.isEmpty {
                 optionRow("这次查阅记录", detail: "查看本次读取的范围与来源", icon: "list.bullet.rectangle") { composerPopover = .disclosure }
             }
-            if let previous = store.queryRetryQuestion {
-                optionRow("继续上次问题", detail: "把未完成的问题放回输入框", icon: "arrow.clockwise") { question = previous; store.queryRetryQuestion = nil; composerPopover = nil }
+            if let previous = store.queryRetryQuestion, question.isEmpty, composerDraft.answerFocus == nil {
+                optionRow("继续上次问题", detail: "把未完成的问题放回输入框", icon: "arrow.clockwise") {
+                    store.restoreReaderMemorySelectionForRetry()
+                    composerDraft.replace(text: previous, focus: store.queryRetryAnswerFocus)
+                    store.queryRetryQuestion = nil; composerPopover = nil; composerFocus.wrappedValue = true
+                }
             }
             if store.latestAIChange != nil {
                 optionRow("撤销最近一次AI整理", detail: "恢复该次整理前的内容", icon: "arrow.uturn.backward") { composerPopover = nil; Task { await store.undoLatestAIChange() } }
@@ -599,6 +805,16 @@ private struct BookChatComposer: View {
             optionRow("使用说明", detail: "阅读范围、引用、保存与公式", icon: "info.circle") { composerPopover = .help }
         }.padding(18).frame(width: 390)
     }
+    private func showMemorySettings() {
+        let owner = WorkspacePickerOwner(store: store)
+        composerPopover = nil
+        Task { @MainActor in
+            await Task.yield()
+            guard owner.matches(store), !store.hasWorkspaceAuxiliary else { return }
+            store.presentWorkspaceAuxiliary(.readerMemoryOptions)
+        }
+    }
+
     private func optionRow(_ title: String, detail: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
@@ -616,6 +832,41 @@ private struct BookChatComposer: View {
         Button { typography.setPointSize(typography.style(for: .conversation).pointSize - 1, for: .conversation) } label: { Image(systemName: "textformat.size.smaller").frame(width: 36, height: 36) }.buttonStyle(ReadingQuietButtonStyle()).help("缩小对话文字").accessibilityLabel("缩小文字")
             .disabled(typography.style(for: .conversation).pointSize <= ReadingTextStyle.pointSizeRange.lowerBound)
         Button("默认") { typography.reset(.conversation) }.buttonStyle(ReadingToolbarButtonStyle()).help("恢复默认对话字号")
+    }
+}
+
+struct ChatReaderMemoryOptions: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var memory: ReaderMemorySession
+    let listHeightLimit: CGFloat
+    var onClose: () -> Void
+    var openOrigin: (ReaderMemorySource) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Label("阅读记忆", systemImage: "brain").font(.system(size: 17, weight: .semibold))
+                Spacer()
+                Button("完成", action: onClose).keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("chat-reader-memory-close")
+            }
+            Toggle("这次使用正式记忆", isOn: Binding(get: { !store.readerMemorySkipNextQuestion },
+                                                        set: { store.readerMemorySkipNextQuestion = !$0 }))
+                .toggleStyle(.switch).accessibilityIdentifier("chat-reader-memory-enabled")
+            Picker("场景", selection: $store.readerMemorySceneID) {
+                Text("仅全局").tag(nil as UUID?)
+                ForEach(memory.state.scenes) { scene in Text(scene.title).tag(Optional(scene.id)) }
+            }.disabled(store.readerMemorySkipNextQuestion).accessibilityIdentifier("chat-reader-memory-scene")
+            if store.readerMemorySkipNextQuestion {
+                Text("发送一次后恢复使用。")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if let scene = memory.state.scenes.first(where: { $0.id == store.readerMemorySceneID }) {
+                Text((["也使用全局偏好。", scene.recommendation].filter { !$0.isEmpty }).joined(separator: " "))
+                    .font(.callout).foregroundStyle(.secondary)
+                ChatReaderMemoryConflictControls(memory: memory, scene: scene, listHeightLimit: listHeightLimit, openOrigin: openOrigin)
+            }
+        }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+            .onExitCommand(perform: onClose)
     }
 }
 
@@ -757,7 +1008,13 @@ struct SavedConversationHistory: View {
                 let archived = current.readerCollections?.archivedChatIDs.contains(message.id) == true
                 ReaderRecordFoldCard(record: record, expanded: expanded, status: archived ? "已归档" : "当前对话",
                     actions: AnyView(message.role == "assistant" ? AnyView(referenceActions(record.id, archived: archived)) : AnyView(EmptyView()))) {
-                    ChatMarkdownBody(markdown: MarkdownReferenceLinks.render(message.content, bookID: current.id, project: current, compact: true), presentationActiveOverride: true)
+                    ChatMarkdownBody(markdown: ChatMarkdownBody.prepare(message, bookID: current.id, project: current), presentationActiveOverride: true)
+                    if message.knowledgeReaderOrigin != nil {
+                        KnowledgeReaderSavebackButton(bookID: current.id, messageID: message.id, leaveHistory: onClose)
+                    }
+                    if let material = message.knowledgeChatMaterial, let edit = message.knowledgeEditProposal {
+                        KnowledgeChatEditView(bookID: current.id, message: message, material: material, edit: edit)
+                    }
                     if message.pendingWorkbenchReview != nil { PendingWorkbenchReviewControls(message: message) }
                     if !archived, message.pendingLayoutContinuation != nil { PendingWorkbenchLayoutControl(answerID: message.id) }
                 }.background(message.id == focusedMessageID ? Palette.accent.opacity(0.055) : Color.clear)
@@ -794,6 +1051,7 @@ private struct AnswerSaveSheet: View {
     @EnvironmentObject private var typography: ReadingTypographySettings
     @Environment(\.dismiss) private var dismiss
     let bookID: String
+    let owner: WorkspacePickerOwner
     let sourceAnswer: ChatMessage?
     let parts: [SavedAnswerPart]
     let showTrash: () -> Void
@@ -806,6 +1064,9 @@ private struct AnswerSaveSheet: View {
     @State private var saving = false
     @State private var previewExpanded = true
     @State private var initialized = false
+    @State private var inBook = true
+    @State private var inKnowledge = false
+    @State private var appending = false
 
     private var readyComposition: SavedAnswerComposition? {
         guard sourceAnswer == nil || preparedSource == selectedSource else { return nil }
@@ -816,17 +1077,40 @@ private struct AnswerSaveSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
-                Text("保存摘记").font(.system(size: 18, weight: .semibold))
+                Picker("保存方式", selection: $appending) {
+                    Text("新建摘记").tag(false)
+                    Text("追加到已有摘记").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .disabled(saving || (sourceAnswer != nil && readyComposition == nil))
                 Spacer()
                 Text(sourceAnswer != nil ? "Markdown 片段" : isSemanticExcerpt ? "选中文字" : "\(parts.count) 条回答")
                     .font(.system(size: 13)).foregroundStyle(.secondary)
             }.padding(.horizontal, ReadingLayout.panelPadding).padding(.vertical, 16)
             Divider().opacity(0.5)
+            if appending, let composition = readyComposition {
+                AnswerAppendDestination(composition: composition, owner: owner, saving: $saving, onSaved: onSaved)
+            } else {
+                newNoteContents
+            }
+        }
+        .task { initialize() }
+        .task(id: selectedSource) { await updateSourceSelection() }
+        .onChange(of: owner.matches(store)) { _, matches in if !matches { dismiss() } }
+        .interactiveDismissDisabled(saving)
+    }
+
+    private var newNoteContents: some View {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     Text("标题").font(.system(size: 14)).foregroundStyle(.secondary).fixedSize()
                     TextField("文档标题", text: $title).font(.system(size: 16)).textFieldStyle(.roundedBorder).disabled(saving)
                 }.controlSize(.large)
+                HStack(spacing: 18) {
+                    Text("保存到").font(.system(size: 14)).foregroundStyle(.secondary)
+                    Toggle("本书笔记", isOn: $inBook).accessibilityIdentifier("answer-save-in-book")
+                    Toggle("知识库", isOn: $inKnowledge).accessibilityIdentifier("answer-save-in-knowledge")
+                }.toggleStyle(.checkbox).disabled(saving)
                 sourceNotice
                 if let answer = sourceAnswer {
                     GeometryReader { geometry in sourceWorkspace(answer, height: geometry.size.height) }
@@ -846,21 +1130,19 @@ private struct AnswerSaveSheet: View {
             Divider().opacity(0.5)
             saveBar
         }
-        .task { initialize() }
-        .task(id: selectedSource) {
-            guard let answer = sourceAnswer else { return }
-            let selection = selectedSource
-            if selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                composition = nil; preparedSource = selection; return
-            }
-            // Coalesce drag-selection notifications without moving the native
-            // source view or enabling save for an earlier selection.
-            do { try await Task.sleep(nanoseconds: 75_000_000) } catch { return }
-            guard !Task.isCancelled, selectedSource == selection else { return }
-            prepare([SavedAnswerPart(messageID: answer.id, sourceContent: answer.content, text: selection, kind: .markdownExcerpt)], source: selection)
+    }
+
+    private func updateSourceSelection() async {
+        guard let answer = sourceAnswer else { return }
+        let selection = selectedSource
+        if selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            composition = nil; preparedSource = selection; return
         }
-        .onChange(of: store.bookID) { _, id in if id != bookID { localError = "书籍已切换，请关闭并重新选择。"; composition = nil } }
-        .interactiveDismissDisabled(saving)
+        // Coalesce drag-selection notifications without moving the native
+        // source view or enabling save for an earlier selection.
+        do { try await Task.sleep(nanoseconds: 75_000_000) } catch { return }
+        guard !Task.isCancelled, selectedSource == selection else { return }
+        prepare([SavedAnswerPart(messageID: answer.id, sourceContent: answer.content, text: selection, kind: .markdownExcerpt)], source: selection)
     }
 
     @ViewBuilder private var sourceNotice: some View {
@@ -871,7 +1153,7 @@ private struct AnswerSaveSheet: View {
             Text("这里只保存选中的文字。需要保留公式、图片和排版时，请选择 Markdown 源文片段。")
                 .font(.system(size: 13)).foregroundStyle(Palette.copper).fixedSize(horizontal: false, vertical: true)
         } else {
-            Text("保留对应的问题与出处，保存到笔记并添加导图节点。")
+            Text(inBook && inKnowledge ? "两处都能打开这份摘记，正文和出处共用。" : "摘记会保留对应的问题与出处。")
                 .font(.system(size: 13)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -913,13 +1195,14 @@ private struct AnswerSaveSheet: View {
         HStack(spacing: 12) {
             Button { dismiss() } label: { Label("取消", systemImage: "xmark") }.keyboardShortcut(.cancelAction).disabled(saving)
             Spacer(minLength: 0)
-            if let composition = readyComposition,
+            if inBook, let composition = readyComposition,
                store.book?.documents.first(where: { $0.id == composition.documentID })?.trashedAt != nil {
                 Button { showTrash() } label: { Label("回收站恢复", systemImage: "arrow.uturn.backward") }.help("恢复已保存的原摘记，不另建副本").disabled(saving)
             }
             Button { save() } label: { Label(saving ? "保存中…" : "保存摘记", systemImage: "square.and.arrow.down") }
                 .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                .disabled(readyComposition == nil || saving || store.isBusy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.bookID != bookID)
+                .accessibilityIdentifier("answer-save-confirm")
+                .disabled(!(inBook || inKnowledge) || readyComposition == nil || saving || store.isBusy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.bookID != bookID)
         }.controlSize(.large).frame(minHeight: ReadingLayout.controlHeight)
             .padding(.horizontal, ReadingLayout.panelPadding).padding(.vertical, 12)
     }
@@ -942,10 +1225,10 @@ private struct AnswerSaveSheet: View {
     }
 
     private func save() {
-        guard let composition = readyComposition, !saving, !store.isBusy, store.bookID == bookID else { return }
+        guard inBook || inKnowledge, let composition = readyComposition, !saving, !store.isBusy, store.bookID == bookID else { return }
         saving = true; localError = nil
         Task {
-            let saved = await store.saveAnswerComposition(composition, title: title, onError: { localError = $0 })
+            let saved = await store.saveAnswerComposition(composition, title: title, inBook: inBook, inKnowledge: inKnowledge, onError: { localError = $0 })
             saving = false
             if saved { onSaved(); dismiss() } else if localError == nil { localError = "未能保存，标题与选区已保留，请重试。" }
         }
@@ -1067,11 +1350,12 @@ struct ChatMarkdownBody: View {
     var onSelectionChange: ((RenderedMarkdownSelection?) -> Void)? = nil
     var onSelectionSave: ((RenderedMarkdownSelection) -> Void)? = nil
     var presentationActiveOverride: Bool? = nil
+    var readerAnswerFocus: ReaderAnswerFocus? = nil
     var body: some View {
         RichMarkdownView(markdown: markdown,
                          baseDirectory: store.sourceFileURL?.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs", isDirectory: true),
                          onSelectionChange: onSelectionChange, onSelectionSave: onSelectionSave,
-                         presentationActiveOverride: presentationActiveOverride)
+                         presentationActiveOverride: presentationActiveOverride, readerAnswerFocus: readerAnswerFocus)
             .frame(maxWidth: .infinity, alignment: .leading)
             .readingTextContext(context)
             .environment(\.openURL, OpenURLAction { url in
@@ -1079,13 +1363,17 @@ struct ChatMarkdownBody: View {
                 return ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
             })
     }
+    static func prepare(_ message: ChatMessage, bookID: String, project: BookProject?) -> String {
+        let input = project.map { PDFQuoteReview.presentingActions(in: message, book: $0) } ?? message.content
+        return prepare(input, bookID: bookID, project: project)
+    }
     static func prepare(_ markdown: String, bookID: String, project: BookProject? = nil) -> String {
         MarkdownReferenceLinks.render(markdown, bookID: bookID, project: project, compact: true)
     }
 }
 
 /// Read-only AppKit selection preserves exact UTF-16 source ranges, including TeX.
-private struct MarkdownSourceSelector: NSViewRepresentable {
+struct MarkdownSourceSelector: NSViewRepresentable {
     let source: String
     let font: NSFont
     let onSelection: (String, String) -> Void

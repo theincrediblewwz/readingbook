@@ -53,8 +53,19 @@ enum ReadingSemanticReview {
             wanted.insert("quote:" + mark.id)
             exact.append((mark.id, evidence))
         }
-        guard !wanted.isEmpty, wanted.count <= 32, draft.utf8.count <= 12_000 else { return nil }
         var fragments: [String: [String]] = [:], sections: [String] = []
+        if let material = session.knowledgeChatMaterial, let selected = material.selectedSources {
+            for reference in try material.passageReferences(in: citations) {
+                guard let index = selected.firstIndex(where: { $0.id == reference.source.id }) else { return nil }
+                let key = "passage:" + String(index + 1)
+                guard wanted.insert(key).inserted else { continue }
+                let source = reference.source.source
+                fragments[key] = [source.text]
+                sections.append("【" + (source.isScan ? "裁图转录" : "所选原文") + " [" + key + "]｜" +
+                    source.bookTitle + " · " + source.locator + "】\n" + source.text)
+            }
+        }
+        guard !wanted.isEmpty, wanted.count <= 32, draft.utf8.count <= 12_000 else { return nil }
         for (kind, label, excerpts) in [("unit", "原文片段", session.sourceExcerpts),
             ("doc", "已分享笔记片段，不能当成原书事实", session.documentExcerpts),
             ("message", "旧问答片段，不能当成原书事实", session.conversationExcerpts)] {

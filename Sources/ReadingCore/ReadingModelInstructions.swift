@@ -4,9 +4,9 @@ import Foundation
 /// their schema fields. Neither layout examples nor history choose a workflow.
 enum ReadingModelInstructions {
     static let continuousSourceReply = "软件核对的原文衔接用于判断软件分段、相邻原页和节选。按这个说明读原文。节选结尾、工具标题、PDF 换页和预算省略都不能据以判定原书缺损。工作台回执的rangeReading若有coversSharedRange=true，连读正文已由对应面板提供。用实际面板名称指路，聊天写读者关心的解释和少量可点的短引文。有多项结论且读者要求逐项核对时，分别作答，每一项紧跟能支持它的原句和出处。同一页里的不同结论也按各自原句定位。读者明确要求把指定原文直接抄进对话时，按该要求摘录。"
-    static let sourceAttribution = "分析、保存资料和回答时，按原句区分作者当时亲见、作者概述的规律或背景、作者的解释或推测、以及经作者转引的说法。第一人称段落可能同时有这几类。只有原文明示亲历或现场看到时才归为亲见，概述沿用‘作者记述’并指出适用范围。脚注、引号和转述说明能帮助判断是谁的说法。根据原文进一步推断时写明是自己的理解。"
+    static let sourceAttribution = "分析、保存资料和回答时，按原句区分作者当时亲见、作者概述的规律或背景、作者的解释或推测、以及经作者转引的说法。第一人称段落可能同时有这几类。只有原文明示亲历或现场看到时才归为亲见，概述沿用‘作者记述’并指出适用范围。脚注、引号和转述说明能帮助判断是谁的说法。根据原文进一步推断时写明是自己的理解。转述和翻译时保留限定语：原文表达希望就写成希望，表示可能就保留可能，主次、程度和适用范围也要对应原话。压缩篇幅时优先删背景，仍保留这些分寸。"
     static let responseLength = """
-    回答的篇幅由用户这次的问题决定。只问出处页时直接给可点的出处；只要求开关面板时根据实际回执简短确认，无需附引用。只要一句时把相关定位结果和出处合在一句，不附步骤、旧问题总结或链接用法。解释因果、对读或整段分析时，按问题展开。对读多页时，每处原句紧跟同一页的完整引用标记；页码由出处显示，正文避免重复手写，尤其不要把另一段的页码套在原句上。只定位时间轴时，说明选到的事件；地图状态仅在本次需要时说明。
+    按读者指定的体裁、字数和段数交付。只要短文与出处时，正文后紧跟可点的出处即可，省去标题和单独的引文段。读者要求原句时再列逐字引文。只问出处页时直接给可点的出处；只要求开关面板时根据实际回执简短确认，无需附引用。只要一句时把相关定位结果和出处合在一句，不附步骤、旧问题总结或链接用法。解释因果、对读或整段分析时，按问题展开。对读多页时，每处原句紧跟同一页的完整引用标记；页码由出处显示，正文避免重复手写，尤其不要把另一段的页码套在原句上。只定位时间轴时，说明选到的事件；地图状态仅在本次需要时说明。
     """ + "\n" + continuousSourceReply + "\n" + sourceAttribution
     static let functional = functionalReading + "\n" + functionalWriting
     static let functionalReading = """
@@ -31,6 +31,7 @@ enum ReadingModelInstructions {
     /// A note-only source grant is narrower than a teacher's general voice.
     /// Preserve the author's uncertainty without forbidding useful reasoning
     /// or an explicitly requested, separately labelled background explanation.
+    static let interpretingSource = "先连读有关的前后句，再自然地解释。讲位移时顺着原文的动作看从哪到哪，以原来的参照点写清沿程的方向，例如河流的上游或下游。讲高度时写清垂直位置。正文、引文和释义的数值、单位及量级须一致，例如原文说数百，格式无论是直述还是翻译都保持在数百这个量级。遇到比喻和代词，先认清各自所指，再讲谁做了什么。需要逐字引证时，选能支撑解释的连续短句，紧跟它的出处。"
     static let readingNotes = """
     本轮只分享笔记，未分享原书。概括或改写时忠实于笔记，沿用其中的称呼，不用书名或背景补人名、指代和经历；假设、问号和待核对项保留未定。可以解释或提出有依据的推断，明确说是理解。读者另问书外背景时，单列“背景补充”，不冒充笔记出处；要求核对原书时，请其选择相应原文范围。讲解方式不扩大资料范围。
     """

@@ -15,6 +15,14 @@ struct RenderedMarkdownSelection: Equatable {
     let sourceMarkdown: String
     let revision: Int
     let containsMath: Bool
+    let citationLinks: [String]
+}
+
+struct ReaderAnswerFocus: Equatable {
+    let requestID: UUID
+    let key: String
+    let field: String
+    let match: String
 }
 
 /// Transient presentation data. Offsets address the exact sourceText UTF-16,
@@ -97,6 +105,7 @@ struct RichMarkdownView: View {
     }
     var plainText: Bool
     var sourceDecorations: [SourceReadingDecoration]
+    var readerAnswerFocus: ReaderAnswerFocus?
     var focusedDecorationID: String?
     var onSourceDecorationTap: ((String) -> Void)?
     var onSourceSelection: ((SourceReadingSelection?) -> Void)?
@@ -115,11 +124,12 @@ struct RichMarkdownView: View {
          onSourceDecorationTap: ((String) -> Void)? = nil,
           onSourceSelection: ((SourceReadingSelection?) -> Void)? = nil,
           onSourceDecorationHover: ((SourceReadingHover?) -> Void)? = nil,
-          presentationActiveOverride: Bool? = nil) {
+          presentationActiveOverride: Bool? = nil, readerAnswerFocus: ReaderAnswerFocus? = nil) {
         self.markdown = markdown
         self.documentBytes = MarkdownDocumentBytes(markdown: markdown, sourceText: sourceText ?? markdown)
         self.baseDirectory = baseDirectory
         self.presentationActiveOverride = presentationActiveOverride
+        self.readerAnswerFocus = readerAnswerFocus
         self.onSelectionChange = onSelectionChange
         self.onSelectionSave = onSelectionSave
         self.sourceText = sourceText; self.plainText = plainText
@@ -141,7 +151,7 @@ struct RichMarkdownView: View {
                                 height: $contentHeight, onOpenURL: { openURL($0) },
                                 onSelectionChange: onSelectionChange, onSelectionSave: onSelectionSave,
                                 sourceText: sourceText ?? markdown, plainText: plainText,
-                                sourceDecorations: sourceDecorations, focusedDecorationID: focusedDecorationID,
+                                sourceDecorations: sourceDecorations, readerAnswerFocus: readerAnswerFocus, focusedDecorationID: focusedDecorationID,
                                 onSourceDecorationTap: onSourceDecorationTap, onSourceSelection: onSourceSelection,
                                 onSourceDecorationHover: { value in
                                     guard let onSourceDecorationHover else { return }
@@ -190,6 +200,7 @@ private struct MarkdownWebView: NSViewRepresentable {
     let sourceText: String
     let plainText: Bool
     let sourceDecorations: [SourceReadingDecoration]
+    let readerAnswerFocus: ReaderAnswerFocus?
     let focusedDecorationID: String?
     var onSourceDecorationTap: ((String) -> Void)?
     var onSourceSelection: ((SourceReadingSelection?) -> Void)?
@@ -239,7 +250,7 @@ private struct MarkdownWebView: NSViewRepresentable {
         context.coordinator.update(markdown: markdown, baseDirectory: baseDirectory, theme: theme, readingStyle: readingStyle, readingContext: readingContext,
                                    fontFamily: fontFamily, fontSize: fontSize, presentationActive: presentationActive,
                                    sourceText: sourceText, plainText: plainText, decorations: sourceDecorations,
-                                   focusedID: focusedDecorationID)
+                                   focusedID: focusedDecorationID, readerAnswerFocus: readerAnswerFocus)
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -292,6 +303,8 @@ private struct MarkdownWebView: NSViewRepresentable {
         private var lastSelection: RenderedMarkdownSelection?
         private var focusedID: String?
         private var displayedFocusID: String?
+        private var answerFocus: ReaderAnswerFocus?
+        private var displayedAnswerFocus: ReaderAnswerFocus?
         private var focusRequestGeneration = 0
         private var rendering = false
         private var presentationActive = true
@@ -310,8 +323,9 @@ private struct MarkdownWebView: NSViewRepresentable {
 
         func update(markdown: String, baseDirectory: URL?, theme: String, readingStyle: String, readingContext: String,
                     fontFamily: String, fontSize: Double, presentationActive: Bool = true, sourceText: String,
-                    plainText: Bool, decorations: [SourceReadingDecoration], focusedID: String?) {
+                    plainText: Bool, decorations: [SourceReadingDecoration], focusedID: String?, readerAnswerFocus: ReaderAnswerFocus? = nil) {
             self.presentationActive = presentationActive
+            answerFocus = readerAnswerFocus
             pending = State(markdown: markdown, directory: baseDirectory, theme: theme, readingStyle: readingStyle, readingContext: readingContext,
                             fontFamily: fontFamily, fontSize: fontSize.isFinite ? min(36, max(12, fontSize)) : 18,
                             selectionEnabled: onSelectionChange != nil || onSourceSelection != nil,
@@ -407,7 +421,7 @@ private struct MarkdownWebView: NSViewRepresentable {
             cancelPresentationWindow()
             displayed = state; rendering = true
             if replacesDocument { revision += 1; confirmedDocumentRevision = nil }
-            if replacesDocument { displayedFocusID = nil; lastSelection = nil }
+            if replacesDocument { displayedFocusID = nil; displayedAnswerFocus = nil; lastSelection = nil }
             else if let focusedID,
                     state.decorations.contains(where: { $0.id == focusedID }) != (previous?.decorations.contains(where: { $0.id == focusedID }) ?? false) {
                 displayedFocusID = nil
@@ -469,6 +483,7 @@ private struct MarkdownWebView: NSViewRepresentable {
         }
 
         private func focusPending() {
+            locatePendingAnswer()
             guard ready, !rendering, displayed == pending, displayedFocusID != focusedID, let webView else { return }
             if let focusedID, displayed?.decorations.contains(where: { $0.id == focusedID }) != true { return }
             let requestedID = focusedID, requestedRevision = revision
@@ -483,6 +498,42 @@ private struct MarkdownWebView: NSViewRepresentable {
                 if case .success(let accepted) = result, accepted as? Bool == true { return }
                 self.displayedFocusID = nil
             }
+        }
+
+        private func locatePendingAnswer() {
+            guard ready, !rendering, confirmedDocumentRevision == revision, displayed == pending,
+                  answerFocus != displayedAnswerFocus, let webView else { return }
+            let focus = answerFocus, version = revision
+            displayedAnswerFocus = focus
+            webView.callAsyncJavaScript("return window.ReadingBookMarkdown.locateReaderAnswer(key, field, match, revision)",
+                arguments: ["key": focus?.key ?? "", "field": focus?.field ?? "", "match": focus?.match ?? "", "revision": version],
+                in: nil, in: .page) { [weak self] result in
+                    guard let self, let focus, self.answerFocus == focus, self.revision == version,
+                          case .success(let value) = result, let rect = value as? [String: NSNumber],
+                          let top = rect["y"]?.doubleValue, top.isFinite, top >= 0 else { return }
+                    self.revealAnswer(top: top, focus: focus, revision: version)
+                }
+        }
+
+        private func revealAnswer(top: CGFloat, focus: ReaderAnswerFocus, revision: Int, attempt: Int = 0) {
+            guard self.revision == revision, answerFocus == focus, displayed == pending, let webView else { return }
+            guard let scroll = webView.enclosingScrollView, webView.window != nil, webView.bounds.height >= top + 1,
+                  scroll.documentView != nil, scroll.contentView.bounds.height > 1 else {
+                // The first render can return before SwiftUI has fitted the WKWebView.
+                if attempt < 40 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                        self?.revealAnswer(top: top, focus: focus, revision: revision, attempt: attempt + 1)
+                    }
+                }
+                return
+            }
+            let clip = scroll.contentView
+            let point = clip.convert(NSPoint(x: 0, y: webView.isFlipped ? top : webView.bounds.height - top), from: webView)
+            var visible = clip.bounds
+            let inset = min(56, visible.height * 0.17)
+            visible.origin.y = clip.isFlipped ? point.y - inset : point.y + inset - visible.height
+            clip.scroll(to: clip.constrainBoundsRect(visible).origin)
+            scroll.reflectScrolledClipView(clip)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -557,8 +608,9 @@ private struct MarkdownWebView: NSViewRepresentable {
                     let containsMath = body["containsMath"] as? Bool {
                 if selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lastSelection = nil; onSelectionChange?(nil); onSourceSelection?(nil) }
                 else {
+                    let links = (body["citationLinks"] as? [String] ?? []).prefix(8).filter { $0.utf8.count <= 6_144 }
                     let selection = RenderedMarkdownSelection(text: selected, sourceMarkdown: state.markdown,
-                                                              revision: revision, containsMath: containsMath)
+                                                              revision: revision, containsMath: containsMath, citationLinks: links)
                     lastSelection = selection; onSelectionChange?(selection)
                     var sourceSelection = SourceReadingSelection(text: selected)
                     if let location = body["sourceLocation"] as? NSNumber, let length = body["sourceLength"] as? NSNumber,

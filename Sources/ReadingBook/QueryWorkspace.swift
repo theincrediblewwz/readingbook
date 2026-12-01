@@ -2,6 +2,30 @@ import SwiftUI
 import CryptoKit
 import ReadingCore
 
+struct QueryChapterPreview {
+    struct Key: Hashable, Sendable {
+        let root: URL
+        let bookID: String
+        let revision: Int
+        let file: URL?
+        let context: ReadingContext
+    }
+
+    let key: Key
+    let summary: String
+    let available: Bool
+    var reviewTarget: PDFChapterReviewTarget? = nil
+}
+
+struct QueryAnswerFocusKey: Hashable {
+    let focusID: UUID
+    let root: URL
+    let bookID: String
+    let revision: Int
+    let scope: ReadingQueryScope
+    let context: ReadingContext
+}
+
 @MainActor extension AppStore {
     var workbenchQuerySource: (scope: ReadingQueryScope, context: ReadingContext, title: String, fingerprint: String)? {
         guard !hasWorkspaceAuxiliary, let view = activeComponentView, view.issue == nil,
@@ -17,12 +41,82 @@ import ReadingCore
         if queryUsesWorkbenchSource, let source = workbenchQuerySource { return source.context }
         return readingQueryContext(for: queryScope)
     }
-    var canUseCurrentQuerySource: Bool { usesWorkbenchQuerySource || canUseQueryScope(queryScope) }
+    var canUseCurrentQuerySource: Bool {
+        usesWorkbenchQuerySource || canUseQueryScope(queryScope) ||
+            (queryScope == .notes && queryKnowledgeMaterial?.selectedSources?.isEmpty == false)
+    }
+
+    func queryAnswerFocusKey(_ focus: ReadingAnswerFocus?) -> QueryAnswerFocusKey? {
+        guard let focus, focus.citationCount > 0, let bookID, queryReadingScope != .book else { return nil }
+        return .init(focusID: focus.id, root: libraryRootURL, bookID: bookID, revision: projectRevision,
+            scope: queryReadingScope, context: queryReadingContext)
+    }
+
+    func queryAnswerFocusChoices(_ focus: ReadingAnswerFocus, key: QueryAnswerFocusKey) async -> [ReadingAnswerFocus.SourceChoice] {
+        guard key == queryAnswerFocusKey(focus), let book else { return [] }
+        let project: BookProject
+        do {
+            project = key.scope == .chapter || (key.scope == .range && key.context.queryRange?.kind == .chapters)
+                ? try await ensureBookChapterOutline(project: book) : book
+        } catch { return [] }
+        guard !Task.isCancelled, key == queryAnswerFocusKey(focus) else { return [] }
+        let worker = Task.detached(priority: .userInitiated) {
+            let base = try ReadingQuerySnapshot.freeze(scope: key.scope, in: project, context: key.context, documentIDs: [])
+            return focus.sourcesOutside(base, in: project)
+        }
+        return (try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })) ?? []
+    }
+    var pendingChapterRangeSelection: ReadingQueryRange? {
+        guard let draft = queryChapterRangeDraft, draft.owner.matches(self) else { return nil }
+        return draft.range
+    }
+    var queryChapterPreviewKey: QueryChapterPreview.Key? {
+        guard let book, selectedUnit != nil else { return nil }
+        if book.originalName.lowercased().hasSuffix(".pdf"), sourceFileURL == nil { return nil }
+        return .init(root: libraryRootURL, bookID: book.id, revision: projectRevision, file: sourceFileURL,
+                     context: readingQueryContext(for: .chapter))
+    }
+    var currentQueryChapterPreview: QueryChapterPreview? {
+        guard let queryChapterPreview, queryChapterPreview.key == queryChapterPreviewKey else { return nil }
+        return queryChapterPreview
+    }
+
+    func prepareQueryChapterPreview(_ key: QueryChapterPreview.Key) async {
+        guard let original = book, key == queryChapterPreviewKey, currentQueryChapterPreview == nil else { return }
+        let result: QueryChapterPreview
+        do {
+            let project = try await readingContinuationSourceSnapshot(project: original)
+            let worker = Task.detached(priority: .userInitiated) {
+                let snapshot = try ReadingQuerySnapshot.freeze(scope: .chapter, in: project, context: key.context)
+                let prefix = ReadingQueryScope.chapter.title + " · "
+                var summary = snapshot.displayTitle.hasPrefix(prefix) ? String(snapshot.displayTitle.dropFirst(prefix.count)) : snapshot.displayTitle
+                if project.originalName.lowercased().hasSuffix(".pdf") {
+                    let ids = Set(snapshot.unitIDs)
+                    let pages = project.units.compactMap { ids.contains($0.id) ? $0.page : nil }
+                    if let first = pages.min(), let last = pages.max() {
+                        summary += first == last ? " · PDF 第 \(first) 页" : " · PDF 第 \(first)–\(last) 页"
+                    }
+                }
+                return summary
+            }
+            let summary = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+            result = .init(key: key, summary: summary, available: true)
+        } catch is CancellationError {
+            return
+        } catch {
+            result = .init(key: key, summary: error.localizedDescription, available: false,
+                           reviewTarget: (error as? PDFChapterBoundaryIssue)?.target)
+        }
+        if !Task.isCancelled, key == queryChapterPreviewKey { queryChapterPreview = result }
+    }
+
     var querySuggestionSourceKey: String {
         if queryUsesWorkbenchSource, let source = workbenchQuerySource { return source.fingerprint }
         return queryScope.rawValue + "|" + (selectedUnitID ?? "")
     }
-    private func readingQueryContext(for scope: ReadingQueryScope) -> ReadingContext {
+    func readingQueryContext(for scope: ReadingQueryScope) -> ReadingContext {
+        if scope == .selection, let pinned = queryKnowledgeSourceSelection,
+           pinned.sourceHash == book?.sourceHash { return pinned }
         var context = currentReadingContext
         context.queryRange = scope == .range ? querySourceRange : nil
         if scope != .selection {
@@ -70,7 +164,7 @@ import ReadingCore
         case .selection: return querySelectionText.map { "所选文字 · \($0.count) 字" } ?? "请先在原文选择文字"
         case .page: return selectedUnit?.page.map { "当前页 · 第 \($0) 页" } ?? "当前阅读位置"
         case .readSoFar: return selectedUnit?.page.map { "从开头至第 \($0) 页（含本页）" } ?? "从开头至当前原文"
-        case .chapter: return "当前章节"
+        case .chapter: return currentQueryChapterPreview?.summary ?? "正在确认章节范围…"
         case .range:
             if let range = querySourceRange, range.kind == .pages, let start = range.pageStart, let end = range.pageEnd { return "第 \(start)–\(end) 页" }
             return "指定章节范围"
@@ -82,7 +176,8 @@ import ReadingCore
         switch scope {
         case .selection: return querySelectionText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         case .notes: return book?.activeDocuments.isEmpty == false && queryDocumentIDs?.isEmpty != true
-        case .page, .readSoFar, .chapter: return selectedUnit != nil
+        case .page, .readSoFar: return selectedUnit != nil
+        case .chapter: return currentQueryChapterPreview?.available == true
         case .range: return book?.units.isEmpty == false
         case .book: return book?.units.isEmpty == false
         }
@@ -215,8 +310,15 @@ struct QueryScopeControl: View {
     @State private var presented = false
     @State private var owner: WorkspacePickerOwner?
     @State private var choosingRange = false
+    private var chapterPreviewKey: QueryChapterPreview.Key? {
+        store.queryReadingScope == .chapter || presented && !choosingRange ? store.queryChapterPreviewKey : nil
+    }
     var body: some View {
-        Button { owner = WorkspacePickerOwner(store: store); presented = true } label: {
+        Button {
+            owner = WorkspacePickerOwner(store: store)
+            choosingRange = store.pendingChapterRangeSelection != nil
+            presented = true
+        } label: {
             HStack(spacing: 5) {
                 Label(store.usesWorkbenchQuerySource ? "工作台原文" : store.queryScope.title,
                       systemImage: store.usesWorkbenchQuerySource ? "square.grid.2x2" : icon(store.queryScope))
@@ -224,6 +326,7 @@ struct QueryScopeControl: View {
             }
                 .font(.system(size: compact ? 14 : 15, weight: .medium)).frame(minHeight: 44)
         }.buttonStyle(ReadingQuietButtonStyle()).fixedSize().disabled(store.isQueryBusy).help("选择这次提问允许读取的内容")
+            .accessibilityIdentifier("query-scope-control")
             .popover(isPresented: $presented) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack { Text("本次阅读范围").font(.system(size: 16, weight: .semibold)); Spacer()
@@ -232,8 +335,17 @@ struct QueryScopeControl: View {
                     if choosingRange {
                         QuerySourceRangePicker { choice in
                             guard owner?.matches(store) == true else { return }
+                            store.queryChapterRangeDraft = nil
                             store.querySourceRange = choice; store.queryScope = .range; presented = false
-                        } cancel: { choosingRange = false }
+                        } cancel: {
+                            store.queryChapterRangeDraft = nil
+                            choosingRange = false
+                        } review: { target, range in
+                            guard let owner, owner.matches(store) else { return }
+                            store.queryChapterRangeDraft = .init(owner: owner, range: range)
+                            presented = false
+                            Task { await store.openPDFChapterReview(target, owner: owner) }
+                        }
                     } else { ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
                             if let source = store.workbenchQuerySource {
@@ -265,7 +377,9 @@ struct QueryScopeControl: View {
                                         VStack(alignment: .leading, spacing: 4) { Text(scope.title).font(.system(size: 14, weight: .medium)); Text(detail(scope)).font(.system(size: 12)).foregroundStyle(.secondary) }
                                         Spacer(); if !store.usesWorkbenchQuerySource && store.queryScope == scope { Image(systemName: "checkmark").foregroundStyle(Palette.accent) }
                                     }.padding(12).frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                                }.buttonStyle(ReadingQuietButtonStyle()).disabled(!store.canUseQueryScope(scope)).help(detail(scope))
+                                }.buttonStyle(ReadingQuietButtonStyle())
+                                    .disabled(scope == .chapter ? store.selectedUnit == nil : !store.canUseQueryScope(scope)).help(detail(scope))
+                                    .accessibilityIdentifier("query-scope-option-" + scope.rawValue)
                             }
                             if store.queryReadingScope == .notes {
                                 Divider().padding(.vertical, 6)
@@ -282,13 +396,16 @@ struct QueryScopeControl: View {
                 }.padding(10).frame(width: choosingRange ? 410 : 370)
             }.onChange(of: presented) { _, value in if !value { choosingRange = false } }
             .onChange(of: store.collectionOwnerKey) { _, _ in presented = false }
+            .task(id: chapterPreviewKey) {
+                if let key = chapterPreviewKey { await store.prepareQueryChapterPreview(key) }
+            }
     }
     private func detail(_ scope: ReadingQueryScope) -> String {
         switch scope {
         case .selection: return "只读你选中的原文片段"
         case .page: return "围绕当前页，不自动扩大到后文"
         case .readSoFar: return "允许从开头检索至当前页，包含当前整页"
-        case .chapter: return "读取当前章节的完整范围"
+        case .chapter: return store.currentQueryChapterPreview?.summary ?? "正在确认章节范围…"
         case .range: return "自己选择起止页码或章节"
         case .book: return "允许检索本书的全部原文"
         case .notes: return "选择本次允许读取的已保存笔记"

@@ -16,7 +16,7 @@ import ReadingCore
         rememberedReadingComponentSources = [:]; lastReadingComponentSource = nil
         guard let book else { workspaceMemory = BookWorkspaceMemory(); return }
         let saved = workspaceMemoryURL.flatMap { url -> BookWorkspaceMemory? in
-            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 1_048_576,
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16 * 1_048_576,
                   let data = try? Data(contentsOf: url) else { return nil }
             return try? JSONDecoder().decode(BookWorkspaceMemory.self, from: data)
         }
@@ -34,6 +34,11 @@ import ReadingCore
         next = next.sanitized(bookID: book.id, sourceHash: book.sourceHash)
         guard next != workspaceMemory else { return }
         workspaceMemory = next
+        scheduleWorkspaceMemorySave()
+    }
+    func scheduleWorkspaceMemorySave() {
+        guard !restoringWorkspaceMemory, !storageState.working, let book, workspaceMemory.bookID == book.id,
+              workspaceMemory.sourceHash == book.sourceHash else { return }
         workspaceMemorySaveTask?.cancel()
         workspaceMemorySaveTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
@@ -47,10 +52,37 @@ import ReadingCore
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-            try encoder.encode(workspaceMemory).write(to: url, options: .atomic)
+            var saved = workspaceMemory
+            saved.questionDraft = queryComposerDraft.bookmark
+            if saved.questionDraft?.question.isEmpty == false, let material = queryKnowledgeMaterial {
+                saved.questionDraft?.knowledgeMaterial = material
+                saved.questionDraft?.selectedSource = queryReadingScope == .selection ? queryReadingContext : nil
+            }
+            try encoder.encode(saved).write(to: url, options: .atomic)
         } catch { activity = "工作区位置未能保存；原书与笔记不受影响。" }
     }
+    func restoreQueryComposerDraft() {
+        guard let book, let saved = workspaceMemory.questionDraft else { return }
+        let focus = saved.focus?.restore(in: book)
+        let sentID = focus == nil ? nil : saved.sentQuestionID
+        if let sentID, let focus,
+           let question = book.chats.firstIndex(where: { $0.id == sentID && $0.role == "user" && $0.content == focus.recordedQuestion(saved.question) }),
+           book.chats.dropFirst(question + 1).prefix(while: { $0.role != "user" }).contains(where: { $0.role == "assistant" }) {
+            queryComposerDraft.replace()
+            return
+        }
+        queryComposerDraft.replace(text: saved.question, focus: focus, sentQuestionID: sentID)
+        if let material = saved.knowledgeMaterial {
+            queryKnowledgeMaterial = material
+            if let selection = saved.selectedSource, selection.sourceHash == book.sourceHash,
+               selection.selectedText?.isEmpty == false {
+                queryScope = .selection
+                queryKnowledgeSourceSelection = selection
+            }
+        }
+    }
     func rememberWorkspaceNavigation() {
+        guard route != "knowledgeLibrary" else { return }
         updateWorkspaceMemory { memory in memory.route = route; memory.documentID = selectedDocumentID }
     }
     func restoreWorkspaceNavigation(expectedBookID: String, generation: Int) async {

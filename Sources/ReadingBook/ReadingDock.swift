@@ -8,7 +8,7 @@ struct ReadingDockSurface<Content: View>: View {
     @ViewBuilder var content: () -> Content
     var body: some View {
         HStack(spacing: spacing, content: content)
-            .buttonStyle(ReadingToolbarButtonStyle()).menuStyle(.borderlessButton).modifier(ReadingHoverSurface())
+            .buttonStyle(ReadingToolbarButtonStyle()).menuStyle(.borderlessButton)
             .padding(.horizontal, 6).padding(.vertical, 4)
             .readingGlass(radius: 26).fixedSize(horizontal: true, vertical: true)
             .accessibilityElement(children: .contain)

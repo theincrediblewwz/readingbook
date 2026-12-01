@@ -36,6 +36,56 @@ final class ChapterQueryScopeTests: XCTestCase {
         XCTAssertEqual(try snapshot.scopedSourceUnits(in: book).map(\.text), snapshot.sources.map(\.text))
     }
 
+    func testFirstChapterQuestionSendsOnlyTheAuthorizedPartOfTheCurrentPage() async throws {
+        let book = try book()
+        let prepared = try ReadingPreparedAnswer.freeze(project: book, scope: .chapter, context: context(book, title: "第一章"))
+        let reader = AIReader(transport: { prepared in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(prepared.request.httpBody)) as? [String: Any])
+            let messages = try XCTUnwrap(payload["messages"] as? [[String: Any]])
+            let prompt = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+            XCTAssertTrue(prompt.contains("可读原文首末位置为PDF 文件第 1 页"))
+            XCTAssertTrue(prompt.contains("原文ID为shared"))
+            XCTAssertTrue(prompt.contains("甲章原文。"))
+            XCTAssertFalse(prompt.contains("乙章原文。"))
+            return ProviderClient.Result(message: .init(role: "assistant", content: "「甲章原文。」[unit:shared]", refusal: nil,
+                tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 12)
+        })
+        let result = try await reader.answerDetailed(question: "请摘引当前章节的一句原文。", prepared: prepared,
+            settings: ProviderSettings(model: "offline-fixture", maxRequestsPerRun: 1, maxOutputTokens: 1_000), apiKey: "")
+        XCTAssertEqual(result.diagnostics.sourceReadIDs, ["shared"])
+    }
+
+    func testFirstChapterRangeReportsActualBoundsAndDoesNotSendAnOutsideCurrentPage() async throws {
+        var book = BookProject(title: "记录", originalName: "record.pdf",
+            sourceHash: try BookImporter.sha256(Data("range-source".utf8)), units: (1...8).map { page in
+                SourceUnit(id: "range-\(page)", order: page, chapter: "记录", page: page, text: "题目\(page)\n只在这一页的原文\(page)。")
+            })
+        let entries = try [2, 5, 7].map { page in
+            let title = "题目\(page)"
+            let anchor = try ReadingExperienceRuntime.createAnchor(sourceHash: book.sourceHash, unitID: "range-\(page)", quote: title, in: book)
+            return BookOutlineEntry(id: anchor.id, title: title, page: page, anchor: anchor)
+        }
+        book.originalBookOutline = BookChapterOutline(sourceHash: book.sourceHash,
+            sourceFingerprint: try BookOutlineRuntime.fingerprint(in: book), scannedUnitCount: 8, totalUnitCount: 8, entries: entries)
+        var context = ReadingContext(unitID: "range-8", page: 8)
+        context.queryRange = .init(chapterStartID: entries[0].id, chapterEndID: entries[1].id)
+        let reader = AIReader(transport: { prepared in
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(prepared.request.httpBody)) as? [String: Any])
+            let messages = try XCTUnwrap(payload["messages"] as? [[String: Any]])
+            let prompt = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+            XCTAssertTrue(prompt.contains("PDF 文件第 2–6 页"))
+            XCTAssertTrue(prompt.contains("当前阅读位置没有本轮获准的原文单元"))
+            XCTAssertFalse(prompt.contains("range-8"))
+            XCTAssertFalse(prompt.contains("只在这一页的原文"))
+            return ProviderClient.Result(message: .init(role: "assistant", content: "本轮选择的是文件第 2–6 页。", refusal: nil,
+                tool_calls: nil, reasoning_content: nil), finishReason: "stop", tokenCost: 12)
+        })
+        _ = try await reader.answer(question: "这个提问授权到哪些页？", project: book,
+            settings: ProviderSettings(model: "offline-fixture", maxRequestsPerRun: 1, maxOutputTokens: 1_000), apiKey: "",
+            readingContext: context, queryScope: .range,
+            workspace: .init(bookID: book.id, sourceHash: book.sourceHash, rendererID: "query", context: context))
+    }
+
     func testFrozenSliceRejectsUnicodeEquivalentSourceChangeAndBlankBookProjectionSurvives() throws {
         let book = try book(), snapshot = try ReadingQuerySnapshot.freeze(scope: .chapter, in: book, context: context(book, title: "第一章"))
         var changed = book; changed.units[0].text = changed.units[0].text.replacingOccurrences(of: "é", with: "e\u{301}")

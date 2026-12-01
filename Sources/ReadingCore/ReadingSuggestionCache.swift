@@ -10,9 +10,10 @@ public struct ReadingSuggestionCycle: Codable, Sendable {
 /// No API keys are stored; identity includes the book/source/scope/model.
 public actor ReadingSuggestionCache {
     public static let shared = ReadingSuggestionCache()
+    static let directoryName = "ReadingSuggestions"
     public init() { }
     private func url(root: URL, identity: String) throws -> URL {
-        root.appendingPathComponent("ReadingSuggestions", isDirectory: true)
+        root.appendingPathComponent(Self.directoryName, isDirectory: true)
             .appendingPathComponent(try BookImporter.sha256(Data(identity.utf8)) + ".json")
     }
     public func read(root: URL, identity: String) -> ReadingSuggestionCycle? {

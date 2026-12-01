@@ -18,16 +18,76 @@
     if (/[\p{Pe}\p{Pf}。！？、，；：…]$/u.test(before) && cjkAfter.test(after)) result.can_close = true;
     return result;
   };
-  // Hide only ReadingBook's standalone provenance marker. HTML stays disabled;
+  // Hide only ReadingBook's standalone provenance markers. HTML stays disabled;
   // code blocks/inline code and every other user comment remain literal. Token
   // line/source offsets still refer to the original, unmodified Markdown.
+  const uuid = '[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}';
+  const provenanceMarker = new RegExp('^<!-- (?:conversation-message: [A-Za-z0-9][A-Za-z0-9_.:-]{0,127}' +
+    '|readingbook-comparison: ' + uuid + '|readingbook-reader-answer: ' + uuid + '/' + uuid + ') -->\\s*$');
   md.block.ruler.before('paragraph', 'readingbook_provenance', function (state, startLine, endLine, silent) {
     if (state.blkIndent !== 0 || state.parentType === 'blockquote' || state.sCount[startLine] >= 4) return false;
     const line = state.src.slice(state.bMarks[startLine] + state.tShift[startLine], state.eMarks[startLine]);
-    if (!/^<!-- conversation-message: [A-Za-z0-9][A-Za-z0-9_.:-]{0,127} -->\s*$/.test(line)) return false;
-    if (!silent) state.line = startLine + 1;
+    if (!provenanceMarker.test(line)) return false;
+    if (!silent) {
+      if (line.startsWith('<!-- readingbook-reader-answer: ')) {
+        const token = state.push('readingbook_reader_answer_end', '', 0);
+        token.content = line.slice('<!-- readingbook-reader-answer: '.length, line.indexOf(' -->'));
+      } else if (line.startsWith('<!-- conversation-message: ')) {
+        const token = state.push('readingbook_saved_answer_end', '', 0);
+        token.content = 'saved/' + line.slice('<!-- conversation-message: '.length, line.indexOf(' -->'));
+      }
+      state.line = startLine + 1;
+    }
     return true;
   }, { alt: ['paragraph'] });
+  md.renderer.rules.readingbook_reader_answer_end = md.renderer.rules.readingbook_saved_answer_end = () => '';
+
+  function identifyReaderAnswers(tokens, env) {
+    let start = -1, saved = -1;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.level !== 0) continue;
+      if (token.type === 'heading_open' && token.tag === 'h2' &&
+          /^\d+\. (?:完整回答|Markdown 原文片段|渲染区语义摘录)$/.test(tokens[i + 1]?.content) &&
+          tokens[i + 4]?.content === '对应问题') saved = i;
+      if (token.type === 'readingbook_saved_answer_end' && saved >= 0) {
+        tokens[saved].attrSet('data-reader-answer', token.content);
+        for (let j = saved; j < i; j++) {
+          if (tokens[j].level === 0 && (tokens[j].nesting === 1 || tokens[j].type === 'fence' || tokens[j].type === 'code_block')) tokens[j].attrSet('data-reader-answer-block', token.content);
+        }
+        saved = -1;
+      }
+      if (token.type === 'heading_open' && ['h1', 'h2'].includes(token.tag)) {
+        start = token.tag === 'h2' && tokens[i + 1]?.content === '书内追问' ? i : -1;
+      } else if (token.type === 'readingbook_reader_answer_end' && start >= 0) {
+        tokens[start].attrSet('data-reader-answer', token.content);
+        let field = '';
+        for (let j = start; j < i; j++) {
+          const block = tokens[j];
+          if (block.level === 0 && block.nesting === 1) block.attrSet('data-reader-answer-block', token.content);
+          if (block.type === 'heading_open') { field = tokens[j + 1]?.content; continue; }
+          if (block.type !== 'inline') continue;
+          if (field === 'AI 解读' && block.content.includes('**')) {
+            const children = [];
+            md.inline.parse(block.content, md, Object.assign({}, env, { answerEmphasis: true }), children);
+            block.children = children;
+          } else if (field === '原文引句' || field === '裁图转录') {
+            // In the host's citation label parentheses are escaped punctuation;
+            // the quoted source itself can still contain genuine inline math.
+            let sourceLink = false;
+            for (const child of block.children || []) {
+              if (child.type === 'link_open') sourceLink = /^readingbook:\/\/book\/[^/]+\/(unit|scan-review)\//i.test(child.attrGet('href') || '');
+              else if (child.type === 'link_close') sourceLink = false;
+              else if (sourceLink && child.type === 'readingbook_math' && child.meta?.original?.startsWith('\\(')) {
+                child.type = 'text'; child.content = md.utils.unescapeAll(child.meta.original); child.meta = null;
+              }
+            }
+          }
+        }
+        start = -1;
+      }
+    }
+  }
   const environments = '(?:equation|align|alignat|gather|multline|aligned|alignedat|gathered|split|cases|matrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|smallmatrix|CD)\\*?';
   const beginEnvironment = new RegExp('^\\\\begin\\{(' + environments + ')\\}');
   let currentRevision = 0;
@@ -256,6 +316,7 @@
     const env = { allowImages: !!settings.allowImages, revision: Number(settings.revision) || 0, headings: Object.create(null),
       answerEmphasis: settings.readingContext === 'conversation' || settings.readingContext === 'companion' };
     const tokens = md.parse(source, env);
+    if (settings.readingContext === 'notes' && (source.includes('<!-- readingbook-reader-answer: ') || source.includes('<!-- conversation-message: '))) identifyReaderAnswers(tokens, env);
     prepareSourceMap(tokens, source, typeof settings.sourceText === 'string' && settings.sourceText === source);
     let html = md.renderer.render(tokens, md.options, env);
     if (/\\documentclass(?:\[|\{)|\\begin\{document\}/.test(source)) html = '<p class="renderer-note">此处支持 Markdown 内的数学公式与 AMS 环境；完整 LaTeX 文档的宏包和页面排版不在本阅读器范围内。未识别内容保留原文。</p>' + html;
@@ -539,6 +600,73 @@
     // A later progressive batch applies this same revision-bound request.
     return true;
   }
+  // The SwiftUI article owns scrolling. Publish coordinates in this fitted
+  // document after its fonts settle; scrolling this WKWebView would do nothing.
+  async function locateReaderAnswer(key, field, needle, revision) {
+    if (revision !== currentRevision) return null;
+    const root = document.getElementById('content');
+    root.querySelectorAll('[data-located-answer], [data-answer-focus]').forEach(node => {
+      node.removeAttribute('data-located-answer'); node.removeAttribute('data-answer-focus');
+    });
+    global.CSS?.highlights?.delete('reader-answer-match');
+    if (!key) return null;
+    const starts = [...root.querySelectorAll('[data-reader-answer]')].filter(node => node.dataset.readerAnswer === key);
+    if (starts.length !== 1) return null;
+    const heading = starts[0];
+    heading.dataset.locatedAnswer = key;
+    const section = [...root.querySelectorAll('[data-reader-answer-block]')].filter(node => node.dataset.readerAnswerBlock === key);
+    const label = key.startsWith('saved/')
+      ? (field === 'interpretation' ? '回答内容' : '对应问题')
+      : (field === 'interpretation' ? 'AI 解读' : '读者提问');
+    const index = section.findIndex(node => node.tagName === 'H3' && node.textContent === label);
+    let target = section[index + 1] || heading;
+    let matchRange = null;
+    if (index >= 0 && needle) {
+      const contents = section.slice(index + 1);
+      const nextHeading = key.startsWith('saved/') && field === 'interpretation' ? -1 : contents.findIndex(node => node.tagName === 'H3');
+      const blocks = nextHeading < 0 ? contents : contents.slice(0, nextHeading);
+      const runs = [];
+      for (const block of blocks) {
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const node = walker.currentNode;
+          if (node.length && !node.parentElement.closest('.katex-mathml')) runs.push({ node, block });
+        }
+      }
+      // Search folds PDF line breaks and consecutive spaces. Keep the original
+      // node offsets so a match across formatting or paragraphs can be marked.
+      const pattern = new RegExp(needle.split(/\s+/u).map(md.utils.escapeRE).join('\\s+'), 'u');
+      for (const separator of ['\n', '']) {
+        let lastBlock = null, length = 0;
+        const parts = [];
+        for (const run of runs) {
+          if (lastBlock && run.block !== lastBlock) { parts.push(separator); length += separator.length; }
+          run.offset = length;
+          parts.push(run.node.data); length += run.node.length; lastBlock = run.block;
+        }
+        const found = pattern.exec(parts.join(''));
+        if (!found) continue;
+        const end = found.index + found[0].length;
+        const first = runs.find(run => run.offset + run.node.length > found.index);
+        const last = runs.find(run => run.offset + run.node.length >= end);
+        if (!first || !last) break;
+        target = first.block;
+        matchRange = document.createRange();
+        matchRange.setStart(first.node, Math.max(0, found.index - first.offset));
+        matchRange.setEnd(last.node, Math.max(0, end - last.offset));
+        break;
+      }
+    }
+    target.dataset.answerFocus = key;
+    if (matchRange && global.CSS?.highlights && global.Highlight) {
+      global.CSS.highlights.set('reader-answer-match', new Highlight(matchRange));
+    }
+    await document.fonts?.ready;
+    await new Promise(resolve => global.requestAnimationFrame(resolve));
+    if (revision !== currentRevision || !target.isConnected || target.dataset.answerFocus !== key) return null;
+    const rect = matchRange?.getClientRects()[0] ?? target.getBoundingClientRect();
+    return { y: rect.top + global.scrollY, height: rect.height };
+  }
   function contentHeight() {
     const rect = document.getElementById('content').getBoundingClientRect();
     return rect.width > 1 ? Math.ceil(rect.height + 2) : null;
@@ -585,7 +713,7 @@
     // the first size in the render result; observers can refine it later.
     return contentHeight();
   }
-  global.ReadingBookMarkdown = Object.freeze({ render, renderHTML, focusDecoration, updateDecorations, updatePresentation });
+  global.ReadingBookMarkdown = Object.freeze({ render, renderHTML, focusDecoration, locateReaderAnswer, updateDecorations, updatePresentation });
   if (global.document) {
     let selectionTimer = null;
     let lastSelectionKey = '';
@@ -622,10 +750,57 @@
       sourcePress = null;
       if (decorationsDeferred) applyDecorations();
     }
+    function selectionCitations(root, range) {
+      const selector = 'a[href^="readingbook://book/"][href*="/unit/"]';
+      const links = Array.from(root.querySelectorAll(selector));
+      const selected = links.filter(link => range.intersectsNode(link));
+      const nearestBlock = node => (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest?.('p,li,td,th,blockquote');
+      const withoutLocators = fragment => {
+        fragment.querySelectorAll(selector + ', a[href*="/quote-review/"], a[href*="/scan-review/"]').forEach(node => node.remove());
+        return fragment.textContent.trim();
+      };
+      const start = nearestBlock(range.startContainer), end = nearestBlock(range.endContainer);
+      if (start && start === end && root.contains(start)) {
+        const localLinks = links.filter(link => start.contains(link));
+        if (localLinks.length === 1) selected.push(localLinks[0]);
+        else {
+          const after = range.cloneRange();
+          after.collapse(false);
+          for (const link of localLinks) {
+            const gap = after.cloneRange(); gap.setEndBefore(link);
+            if (gap.compareBoundaryPoints(Range.START_TO_START, after) === 0 &&
+                /^[\s\p{P}]*$/u.test(withoutLocators(gap.cloneContents()))) selected.push(link);
+          }
+        }
+      }
+      // A sentence ending a paragraph can introduce the quotation blocks or
+      // the source-only footer immediately under it. Unrelated prose and a new
+      // heading end that group, even when they have citations of their own.
+      if (end?.matches('p,blockquote') && root.contains(end)) {
+        const tail = range.cloneRange(); tail.collapse(false); tail.setEnd(end, end.childNodes.length);
+        if (/^[\s\p{P}]*$/u.test(withoutLocators(tail.cloneContents()))) {
+          const sourcePrefix = /^(?:(?:原文|引文|出处|來源|来源|source|citation)(?:\s*[一二三四\d]+)?\s*[:：.、]?\s*)/iu;
+          const quoteOnly = /^(?:“[^”]+”|「[^」]+」|『[^』]+』|"[^"]+")[\s\p{P}]*$/su;
+          const quoteLabel = /^[^。！？“”「」『』"\n:：—–]{1,32}(?:[:：]|[—–]+)\s*/u;
+          let sibling = end.nextElementSibling;
+          for (let i = 0; i < 4 && sibling; i++, sibling = sibling.nextElementSibling) {
+            if (!sibling.matches('p,blockquote')) break;
+            const citations = Array.from(sibling.querySelectorAll(selector));
+            const blockText = withoutLocators(sibling.cloneNode(true)).replace(sourcePrefix, '');
+            const footer = citations.length && /^[\s\p{P}]*$/u.test(blockText);
+            const labelledQuote = citations.some(link => new URL(link.href).searchParams.has('quote')) &&
+              quoteOnly.test(blockText.replace(quoteLabel, ''));
+            if (!sibling.matches('blockquote') && !footer && !quoteOnly.test(blockText) && !labelledQuote) break;
+            selected.push(...citations);
+          }
+        }
+      }
+      return Array.from(new Set(selected.map(link => link.getAttribute('href')))).slice(0, 8);
+    }
     function reportSelection() {
       if (!selectionEnabled) return;
       const root = document.getElementById('content'), selection = global.getSelection();
-      let text = '', containsMath = false, sourceLocation = null, sourceLength = null;
+      let text = '', containsMath = false, sourceLocation = null, sourceLength = null, citationLinks = [];
       if (root && selection && selection.rangeCount === 1 && !selection.isCollapsed &&
           root.contains(selection.anchorNode) && root.contains(selection.focusNode)) {
         const range = selection.getRangeAt(0);
@@ -633,6 +808,7 @@
         // KaTeX has an accessible MathML copy and a visual HTML copy. Preserve the
         // selected semantic text once; exact TeX belongs to the source selector.
         const fragment = range.cloneContents();
+        fragment.querySelectorAll('a[href^="readingbook://book/"][href*="/quote-review/"]').forEach(node => node.remove());
         fragment.querySelectorAll('.source-paragraph-link, .source-location-note').forEach(node => node.remove());
         fragment.querySelectorAll('.katex-mathml').forEach(node => node.remove());
         const container = document.createElement('div'); container.appendChild(fragment);
@@ -640,6 +816,7 @@
         container.querySelectorAll('p,li,pre,tr,h1,h2,h3,h4,h5,h6,blockquote,.math-display').forEach(node => node.appendChild(document.createTextNode('\n')));
         text = container.textContent || '';
         if (text.length > 32_768) text = ''; // Never silently truncate a saved excerpt.
+        if (text && text.length <= 4096) citationLinks = selectionCitations(root, range);
         const sourcePoint = (node, offset) => {
           const parent = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
           const host = parent?.closest?.('[data-source-start]');
@@ -654,10 +831,10 @@
           }
         }
       }
-      const key = JSON.stringify([currentRevision, containsMath, text, sourceLocation, sourceLength]);
+      const key = JSON.stringify([currentRevision, containsMath, text, sourceLocation, sourceLength, citationLinks]);
       if (key === lastSelectionKey) return;
       lastSelectionKey = key;
-      global.webkit?.messageHandlers?.readingbookSelection?.postMessage({ text, containsMath, sourceLocation, sourceLength, revision: currentRevision });
+      global.webkit?.messageHandlers?.readingbookSelection?.postMessage({ text, containsMath, sourceLocation, sourceLength, citationLinks, revision: currentRevision });
     }
     document.addEventListener('selectionchange', () => {
       clearTimeout(selectionTimer);

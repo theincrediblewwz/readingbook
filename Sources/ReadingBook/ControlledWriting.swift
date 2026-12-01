@@ -139,7 +139,7 @@ struct PendingAIChange: Identifiable {
         if queryReviewContinuation != nil { resumeQueryReview(); return }
         guard queryAwaitingReview, pendingCurrentBookChanges.isEmpty, !isBusy,
               canStartQuery, queryInteractionMode == .functional, let question = queryRetryQuestion else { return }
-        ask(question, allowsOrganizing: true)
+        ask(question, allowsOrganizing: true, memorySelection: queryRetryReaderMemory, answerFocus: queryRetryAnswerFocus)
     }
     func undoLatestAIChange() async {
         guard !isBusy, let bookID, let change = latestAIChange else { return }
